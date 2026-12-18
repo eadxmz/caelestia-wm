@@ -1,0 +1,2698 @@
+#![allow(dead_code, non_snake_case)]
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::path::Path;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::gpu::{stroke_round, GpuSurface};
+use crate::win32::*;
+
+// ============================================================
+// Native Hyprland-style BSP Tiling Window Manager
+// ============================================================
+pub const WS_COUNT: usize = 5;
+const GAP_OUTER: i32 = 8;
+const GAP_INNER: i32 = 8;
+const ANIM_MS: f64 = 235.0;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum SplitAxis {
+    Vertical,   // left | right (split along X)
+    Horizontal, // top / bottom (split along Y)
+}
+
+impl SplitAxis {
+    fn flip(self) -> Self {
+        match self { SplitAxis::Vertical => SplitAxis::Horizontal, SplitAxis::Horizontal => SplitAxis::Vertical }
+    }
+}
+
+#[derive(Clone)]
+pub enum BspNode {
+    Leaf(isize),
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        a: Box<BspNode>,
+        b: Box<BspNode>,
+    },
+}
+
+impl BspNode {
+    fn contains(&self, target: isize) -> bool {
+        match self {
+            BspNode::Leaf(h) => *h == target,
+            BspNode::Split { a, b, .. } => a.contains(target) || b.contains(target),
+        }
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<isize>) {
+        match self {
+            BspNode::Leaf(h) => out.push(*h),
+            BspNode::Split { a, b, .. } => { a.collect_leaves(out); b.collect_leaves(out); }
+        }
+    }
+
+    fn insert(&mut self, new_hwnd: isize, focus_hwnd: Option<isize>, rect: Rect) {
+        match self {
+            BspNode::Leaf(existing) => {
+                let axis = if (rect.right - rect.left) >= (rect.bottom - rect.top) {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                let old = *existing;
+                *self = BspNode::Split {
+                    axis,
+                    ratio: 0.5,
+                    a: Box::new(BspNode::Leaf(old)),
+                    b: Box::new(BspNode::Leaf(new_hwnd)),
+                };
+            }
+            BspNode::Split { axis, ratio, a, b } => {
+                let (ra, rb) = split_rect(rect, *axis, *ratio, GAP_INNER);
+                let lc_a = a.leaf_count();
+                let lc_b = b.leaf_count();
+                let min_w = 240;
+                let min_h = 150;
+                if let Some(fh) = focus_hwnd {
+                    if a.contains(fh) && lc_a <= lc_b && (ra.right - ra.left >= min_w && ra.bottom - ra.top >= min_h) {
+                        a.insert(new_hwnd, Some(fh), ra);
+                        return;
+                    }
+                    if b.contains(fh) && lc_b <= lc_a && (rb.right - rb.left >= min_w && rb.bottom - rb.top >= min_h) {
+                        b.insert(new_hwnd, Some(fh), rb);
+                        return;
+                    }
+                }
+                if lc_b <= lc_a {
+                    b.insert(new_hwnd, focus_hwnd, rb);
+                } else {
+                    a.insert(new_hwnd, focus_hwnd, ra);
+                }
+            }
+        }
+    }
+
+    fn leaf_count(&self) -> usize {
+        match self {
+            BspNode::Leaf(_) => 1,
+            BspNode::Split { a, b, .. } => a.leaf_count() + b.leaf_count(),
+        }
+    }
+
+    fn remove(self, target: isize) -> Option<BspNode> {
+        match self {
+            BspNode::Leaf(h) => if h == target { None } else { Some(BspNode::Leaf(h)) },
+            BspNode::Split { axis, ratio, a, b } => {
+                let na = a.remove(target);
+                let nb = b.remove(target);
+                match (na, nb) {
+                    (Some(la), Some(lb)) => Some(BspNode::Split { axis, ratio, a: Box::new(la), b: Box::new(lb) }),
+                    (Some(la), None) => Some(la),
+                    (None, Some(lb)) => Some(lb),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    fn swap_leaves(&mut self, h1: isize, h2: isize) {
+        match self {
+            BspNode::Leaf(h) => {
+                if *h == h1 { *h = h2; }
+                else if *h == h2 { *h = h1; }
+            }
+            BspNode::Split { a, b, .. } => {
+                a.swap_leaves(h1, h2);
+                b.swap_leaves(h1, h2);
+            }
+        }
+    }
+
+    fn promote(&mut self, target: isize) {
+        let mut leaves = Vec::new();
+        self.collect_leaves(&mut leaves);
+        if let Some(&first) = leaves.first() {
+            if first != target && leaves.contains(&target) {
+                self.swap_leaves(first, target);
+            }
+        }
+    }
+
+    fn flip_at(&mut self, target: Option<isize>) {
+        if let BspNode::Split { axis, a, b, .. } = self {
+            let mut flipped = false;
+            if let Some(t) = target {
+                if matches!(&**a, BspNode::Leaf(h) if *h == t) || matches!(&**b, BspNode::Leaf(h) if *h == t) {
+                    *axis = axis.flip();
+                    return;
+                }
+                if a.contains(t) { a.flip_at(Some(t)); flipped = true; }
+                else if b.contains(t) { b.flip_at(Some(t)); flipped = true; }
+            }
+            if !flipped {
+                *axis = axis.flip();
+            }
+        }
+    }
+
+    fn resize_at(&mut self, target: isize, want_axis: SplitAxis, delta: f32) -> bool {
+        match self {
+            BspNode::Leaf(_) => false,
+            BspNode::Split { axis, ratio, a, b } => {
+                let in_a = a.contains(target);
+                let in_b = b.contains(target);
+                if in_a && a.resize_at(target, want_axis, delta) { return true; }
+                if in_b && b.resize_at(target, want_axis, delta) { return true; }
+                if *axis == want_axis && (in_a || in_b) {
+                    let sign = if in_a { 1.0 } else { -1.0 };
+                    *ratio = (*ratio + sign * delta).clamp(0.18, 0.82);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    fn compute_rects(&self, rect: Rect, min_sizes: &HashMap<isize, (i32, i32)>, out: &mut Vec<(isize, Rect)>) {
+        match self {
+            BspNode::Leaf(h) => out.push((*h, rect)),
+            BspNode::Split { axis, ratio, a, b } => {
+                let min_a = a.min_extent(*axis, min_sizes);
+                let min_b = b.min_extent(*axis, min_sizes);
+                let (ra, rb) = split_rect_clamped(rect, *axis, *ratio, GAP_INNER, min_a, min_b);
+                a.compute_rects(ra, min_sizes, out);
+                b.compute_rects(rb, min_sizes, out);
+            }
+        }
+    }
+
+    fn min_extent(&self, axis: SplitAxis, min_sizes: &HashMap<isize, (i32, i32)>) -> i32 {
+        match self {
+            BspNode::Leaf(h) => {
+                if let Some(&(mw, mh)) = min_sizes.get(h) {
+                    match axis { SplitAxis::Vertical => mw, SplitAxis::Horizontal => mh }
+                } else {
+                    0
+                }
+            }
+            BspNode::Split { axis: sa, a, b, .. } => {
+                let ma = a.min_extent(axis, min_sizes);
+                let mb = b.min_extent(axis, min_sizes);
+                if *sa == axis {
+                    if ma > 0 && mb > 0 { ma + GAP_INNER + mb } else { ma + mb }
+                } else {
+                    ma.max(mb)
+                }
+            }
+        }
+    }
+
+    fn split_overflow(a: &BspNode, b: &BspNode, axis: SplitAxis, ratio: f32, rect: Rect, min_sizes: &HashMap<isize, (i32, i32)>) -> (i32, Rect, Rect) {
+        let min_a = a.min_extent(axis, min_sizes);
+        let min_b = b.min_extent(axis, min_sizes);
+        let avail = match axis {
+            SplitAxis::Vertical => (rect.right - rect.left - GAP_INNER).max(20),
+            SplitAxis::Horizontal => (rect.bottom - rect.top - GAP_INNER).max(20),
+        };
+        let split_ov = if min_a > 0 && min_b > 0 { (min_a + min_b - avail).max(0) } else { 0 };
+        let (ra, rb) = split_rect_clamped(rect, axis, ratio, GAP_INNER, min_a, min_b);
+        let total = split_ov + a.overflow_sum(ra, min_sizes) + b.overflow_sum(rb, min_sizes);
+        (total, ra, rb)
+    }
+
+    fn overflow_sum(&self, rect: Rect, min_sizes: &HashMap<isize, (i32, i32)>) -> i32 {
+        match self {
+            BspNode::Leaf(h) => {
+                if let Some(&(mw, mh)) = min_sizes.get(h) {
+                    (mw - (rect.right - rect.left)).max(0) + (mh - (rect.bottom - rect.top)).max(0)
+                } else {
+                    0
+                }
+            }
+            BspNode::Split { axis, ratio, a, b } => Self::split_overflow(a, b, *axis, *ratio, rect, min_sizes).0,
+        }
+    }
+
+    fn rebalance_for_mins(&mut self, rect: Rect, min_sizes: &HashMap<isize, (i32, i32)>) {
+        if let BspNode::Split { axis, ratio, a, b } = self {
+            let (mut now_ov, _, _) = Self::split_overflow(a, b, *axis, *ratio, rect, min_sizes);
+            if now_ov > 0 {
+                // 1) Flip split axis when perpendicular orientation eliminates or reduces min-size conflict
+                let alt = axis.flip();
+                let (alt_ov, _, _) = Self::split_overflow(a, b, alt, 0.5, rect, min_sizes);
+                if alt_ov + 16 < now_ov {
+                    *axis = alt;
+                    *ratio = 0.5;
+                    now_ov = alt_ov;
+                }
+            }
+            if now_ov > 0 {
+                // 2) Swap a conflicted leaf across sibling branches (e.g. tall Snipping Tool -> full-height column)
+                let mut la = Vec::new();
+                let mut lb = Vec::new();
+                a.collect_leaves(&mut la);
+                b.collect_leaves(&mut lb);
+                if la.len() <= 4 && lb.len() <= 4 {
+                    let mut best = (now_ov, 0isize, 0isize);
+                    for &ha in &la {
+                        for &hb in &lb {
+                            a.swap_leaves(ha, hb);
+                            b.swap_leaves(ha, hb);
+                            let (cand_ov, _, _) = Self::split_overflow(a, b, *axis, *ratio, rect, min_sizes);
+                            a.swap_leaves(ha, hb);
+                            b.swap_leaves(ha, hb);
+                            if cand_ov + 16 < best.0 {
+                                best = (cand_ov, ha, hb);
+                            }
+                        }
+                    }
+                    if best.1 != 0 {
+                        a.swap_leaves(best.1, best.2);
+                        b.swap_leaves(best.1, best.2);
+                    }
+                }
+            }
+            let (_, ra, rb) = Self::split_overflow(a, b, *axis, *ratio, rect, min_sizes);
+            a.rebalance_for_mins(ra, min_sizes);
+            b.rebalance_for_mins(rb, min_sizes);
+        }
+    }
+}
+
+fn split_rect(r: Rect, axis: SplitAxis, ratio: f32, gap: i32) -> (Rect, Rect) {
+    split_rect_clamped(r, axis, ratio, gap, 0, 0)
+}
+
+fn split_rect_clamped(r: Rect, axis: SplitAxis, ratio: f32, gap: i32, min_a: i32, min_b: i32) -> (Rect, Rect) {
+    match axis {
+        SplitAxis::Vertical => {
+            let total = (r.right - r.left).max(40);
+            let avail = (total - gap).max(20);
+            let floor_w = (avail / 3).min(160).max(10);
+            let mut left_w = (avail as f32 * ratio).round() as i32;
+            if min_a + min_b <= avail {
+                left_w = left_w.clamp(min_a, (avail - min_b).max(min_a));
+            } else if min_a > 0 && min_b > 0 {
+                let tot = (min_a + min_b).max(1);
+                left_w = (avail * min_a / tot).clamp(floor_w, (avail - floor_w).max(floor_w));
+            } else if min_b > 0 && min_b < avail {
+                left_w = (avail - min_b).max(floor_w);
+            }
+            left_w = left_w.clamp(10, (avail - 10).max(10));
+            let a = Rect { left: r.left, top: r.top, right: r.left + left_w, bottom: r.bottom };
+            let b = Rect { left: (a.right + gap).min(r.right - 10), top: r.top, right: r.right, bottom: r.bottom };
+            (a, b)
+        }
+        SplitAxis::Horizontal => {
+            let total = (r.bottom - r.top).max(40);
+            let avail = (total - gap).max(20);
+            let floor_h = (avail / 3).min(140).max(10);
+            let mut top_h = (avail as f32 * ratio).round() as i32;
+            if min_a + min_b <= avail {
+                top_h = top_h.clamp(min_a, (avail - min_b).max(min_a));
+            } else if min_a > 0 && min_b > 0 {
+                let tot = (min_a + min_b).max(1);
+                top_h = (avail * min_a / tot).clamp(floor_h, (avail - floor_h).max(floor_h));
+            } else if min_b > 0 && min_b < avail {
+                top_h = (avail - min_b).max(floor_h);
+            }
+            top_h = top_h.clamp(10, (avail - 10).max(10));
+            let a = Rect { left: r.left, top: r.top, right: r.right, bottom: r.top + top_h };
+            let b = Rect { left: r.left, top: (a.bottom + gap).min(r.bottom - 10), right: r.right, bottom: r.bottom };
+            (a, b)
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Workspace {
+    pub tree: Option<BspNode>,
+    pub monocle: bool,
+    pub floating: Vec<isize>,
+    pub tab_parked: Vec<isize>,
+    pub focused: Option<isize>,
+}
+
+#[derive(Clone)]
+struct AnimPair {
+    hwnd: isize,
+    from: Rect,
+    to: Rect,
+    heavy: bool,
+    size_applied: bool,
+}
+
+#[derive(Clone)]
+pub struct DockAppInfo {
+    pub hwnd: Hwnd,
+    pub title: String,
+    pub exe_path: String,
+    pub ws_idx: usize,
+    pub active: bool,
+    pub minimized: bool,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Copy, Clone)]
+pub enum WmAction {
+    FocusWs(usize),
+    MoveToWs(usize),
+    CycleWs(i32),
+    FocusDir(Dir),
+    MoveDir(Dir),
+    CycleFocus(i32),
+    Promote,
+    FlipAxis(SplitAxis),
+    Resize(SplitAxis, f32),
+    ToggleFloat,
+    ToggleMonocle,
+    Retile,
+    CloseFocused,
+    MinimizeFocused,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum BorderPhase {
+    Idle,
+    FadeOut,
+    FadeIn,
+}
+
+pub struct BorderAnim {
+    pub from: Rect,
+    pub cur: Rect,
+    pub to: Rect,
+    pub start_ms: f64,
+    pub active: bool,
+}
+
+pub struct ActiveMorph {
+    pub hwnd: isize,
+    pub from_er: Rect,
+    pub to_er: Rect,
+    pub to_wr: Rect,
+    pub pad: Rect,
+    pub bmp: crate::gpu::GpuBmp,
+    pub uncloaked: bool,
+    pub is_ala: bool,
+    pub ux: i32,
+    pub uy: i32,
+    pub uw: i32,
+    pub uh: i32,
+}
+
+pub struct WmEngine {
+    pub workspaces: Vec<Workspace>,
+    pub active_ws: usize,
+    pub paused: bool,
+    pub last_rects: HashMap<isize, Rect>,
+    pub mru: Vec<isize>,
+    pub minimized_ws: HashMap<isize, usize>,
+    pub unhide_grace_until: HashMap<isize, f64>,
+    pub alacritty_wins: HashSet<isize>,
+    pub known_titlebar_stripped: HashMap<isize, bool>,
+    pub heavy_cache: HashMap<isize, bool>,
+    pub shadow_pad: HashMap<isize, Rect>,
+    pub min_sizes: HashMap<isize, (i32, i32)>,
+    pub hidden_by_ws: HashSet<isize>,
+    pub monocle_parked: HashSet<isize>,
+    pub uipi_blocked: HashSet<isize>,
+    pub fixed_sizes: HashMap<isize, (i32, i32)>,
+    pub auto_floated: HashSet<isize>,
+    pub morph_pool: Vec<(Hwnd, GpuSurface)>,
+    pub morphs: Vec<ActiveMorph>,
+    pub morph_cloaked: HashSet<isize>,
+    pub pal: Palette,
+    anim_list: Vec<AnimPair>,
+    anim_start_ms: f64,
+    anim_step_idx: u32,
+    pub animating: bool,
+    pub border_hwnd: Hwnd,
+    pub border_surf: Option<GpuSurface>,
+    pub border_anim: BorderAnim,
+    pub border_fg: isize,
+    pub border_ws: usize,
+    pub border_phase: BorderPhase,
+    pub border_opacity: f32,
+    pub border_fade_ms: f64,
+    last_border_rgn_size: (i32, i32),
+    last_border_color: u32,
+    pub suppressed_hide: bool,
+    pub pending_swipe_dx: i32,
+}
+
+pub static WM_SELF_MOVING: AtomicBool = AtomicBool::new(false);
+
+impl WmEngine {
+    pub fn new() -> Self {
+        Self {
+            workspaces: (0..WS_COUNT).map(|_| Workspace::default()).collect(),
+            active_ws: 0,
+            paused: false,
+            last_rects: HashMap::new(),
+            mru: Vec::new(),
+            minimized_ws: HashMap::new(),
+            unhide_grace_until: HashMap::new(),
+            alacritty_wins: HashSet::new(),
+            known_titlebar_stripped: HashMap::new(),
+            heavy_cache: HashMap::new(),
+            shadow_pad: HashMap::new(),
+            min_sizes: HashMap::new(),
+            hidden_by_ws: HashSet::new(),
+            monocle_parked: HashSet::new(),
+            uipi_blocked: HashSet::new(),
+            fixed_sizes: HashMap::new(),
+            auto_floated: HashSet::new(),
+            morph_pool: Vec::new(),
+            morphs: Vec::new(),
+            morph_cloaked: HashSet::new(),
+            pal: read_palette(),
+            anim_list: Vec::new(),
+            anim_start_ms: 0.0,
+            anim_step_idx: 0,
+            animating: false,
+            border_hwnd: null_mut(),
+            border_surf: None,
+            border_anim: BorderAnim { from: Rect::default(), cur: Rect::default(), to: Rect::default(), start_ms: 0.0, active: false },
+            border_fg: 0,
+            border_ws: 0,
+            border_phase: BorderPhase::Idle,
+            border_opacity: 0.0,
+            border_fade_ms: 0.0,
+            last_border_rgn_size: (0, 0),
+            last_border_color: 0,
+            suppressed_hide: false,
+            pending_swipe_dx: 0,
+        }
+    }
+
+    pub fn workspace_populated(&self) -> [bool; WS_COUNT] {
+        let mut p = [false; WS_COUNT];
+        for i in 0..WS_COUNT {
+            p[i] = self.workspaces[i].tree.is_some()
+                || !self.workspaces[i].floating.is_empty()
+                || !self.workspaces[i].tab_parked.is_empty();
+        }
+        p
+    }
+
+    pub fn workspace_bounds(&self, cfg: &BarConfig, dock_reserve_left: i32) -> Rect {
+        let mi = primary_monitor_info();
+        let m = mi.rc_monitor;
+        let h_res = cfg.thickness + cfg.outer_margin * 2;
+        let v_res = 48 + cfg.outer_margin * 2;
+        let mut r = Rect {
+            left: m.left + GAP_OUTER,
+            top: m.top + GAP_OUTER,
+            right: m.right - GAP_OUTER,
+            bottom: m.bottom - GAP_OUTER,
+        };
+        match cfg.position {
+            BarPos::Top => r.top = m.top + h_res + GAP_OUTER,
+            BarPos::Bottom => r.bottom = m.bottom - h_res - GAP_OUTER,
+            BarPos::Left => r.left = m.left + v_res + GAP_OUTER,
+            BarPos::Right => r.right = m.right - v_res - GAP_OUTER,
+        }
+        if cfg.position != BarPos::Left && dock_reserve_left > 0 {
+            r.left = r.left.max(m.left + dock_reserve_left);
+        }
+        r
+    }
+
+    fn is_manageable_hwnd(&mut self, hwnd: Hwnd) -> Option<(String, String, bool)> {
+        unsafe {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || is_caelestia_own_hwnd(hwnd) {
+                return None;
+            }
+            let hi = hwnd as isize;
+            let saved_ws = get_ws_prop(hwnd);
+            let ws_hidden = self.hidden_by_ws.contains(&hi) || self.monocle_parked.contains(&hi) || self.morph_cloaked.contains(&hi);
+            if !ws_hidden && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0) {
+                let is_dlg_cls = window_class(hwnd) == "#32770" || self.fixed_sizes.contains_key(&hi);
+                if saved_ws.is_some() && IsWindowVisible(hwnd) == 0 && IsIconic(hwnd) == 0 && !is_dlg_cls {
+                    // Recover window if an external process or prior run hid it (never re-open dismissed dialogs like Run)
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                } else {
+                    if is_dlg_cls && saved_ws.is_some() { clear_ws_prop(hwnd); }
+                    return None;
+                }
+            }
+            if ws_hidden && IsIconic(hwnd) != 0 {
+                return None;
+            }
+            if !ws_hidden && is_window_cloaked(hwnd) {
+                return None;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD) != 0 || (style & WS_DISABLED) != 0 {
+                return None;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 {
+                return None;
+            }
+            let uipi = is_uipi_blocked(hwnd);
+            if uipi {
+                self.uipi_blocked.insert(hi);
+            } else {
+                self.uipi_blocked.remove(&hi);
+            }
+            let cls = window_class(hwnd);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows.UI.Core.CoreWindow" | "TaskListThumbnailWnd" | "MultitaskingViewFrame"
+                    | "ForegroundStaging" | "ApplicationManager_DesktopShellWindow" | "#32768"
+                    | "Xaml_WindowedPopupClass"
+            ) || cls.starts_with("Caelestia") {
+                return None;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() { return None; }
+            let path = process_image_path(hwnd);
+            let exe_low = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(
+                exe_low.as_str(),
+                "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
+                    | "textinputhost.exe" | "lockapp.exe" | "screenclippinghost.exe"
+            ) {
+                return None;
+            }
+            let tlow = title.to_ascii_lowercase();
+            if tlow.contains("snipping tool overlay") || tlow.contains("screen clipping") {
+                return None;
+            }
+            // Float only UIPI-elevated apps or child modals owned by an already-managed user window.
+            // Standalone/desktop-owned dialogs (#32770 like winver, Explorer Run box) tile directly in BSP!
+            let owner = GetWindow(hwnd, GW_OWNER);
+            let owned_by_managed = !owner.is_null() && self.find_ws_for(owner as isize).is_some();
+            let is_dialog = uipi || owned_by_managed;
+            if (style & WS_THICKFRAME) == 0 {
+                let mut fwr = Rect::default();
+                if GetWindowRect(hwnd, &mut fwr) != 0 && (fwr.right - fwr.left) >= 120 && (fwr.bottom - fwr.top) >= 80 {
+                    self.fixed_sizes.insert(hi, (fwr.right - fwr.left, fwr.bottom - fwr.top));
+                }
+            } else {
+                self.fixed_sizes.remove(&hi);
+            }
+            let mut wr = Rect::default();
+            if GetWindowRect(hwnd, &mut wr) != 0 {
+                let w = wr.right - wr.left;
+                let h = wr.bottom - wr.top;
+                if w < 120 || h < 80 { return None; }
+                // Skip native fullscreen game/video windows cleanly
+                if is_true_fullscreen_hwnd(hwnd) && exe_low != "alacritty.exe" {
+                    return None;
+                }
+            }
+            Some((cls, path, is_dialog))
+        }
+    }
+
+    fn is_minimized_manageable(&self, hwnd: Hwnd) -> bool {
+        unsafe {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || is_caelestia_own_hwnd(hwnd) {
+                return false;
+            }
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) == 0 || is_window_cloaked(hwnd) {
+                return false;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD) != 0 || (style & WS_DISABLED) != 0 { return false; }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 { return false; }
+            let cls = window_class(hwnd);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows.UI.Core.CoreWindow" | "TaskListThumbnailWnd" | "MultitaskingViewFrame"
+                    | "ForegroundStaging" | "ApplicationManager_DesktopShellWindow" | "#32768"
+                    | "Xaml_WindowedPopupClass"
+            ) || cls.starts_with("Caelestia") {
+                return false;
+            }
+            let title = window_title(hwnd);
+            if title.is_empty() { return false; }
+            let path = process_image_path(hwnd);
+            let exe_low = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            !matches!(
+                exe_low.as_str(),
+                "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
+                    | "textinputhost.exe" | "lockapp.exe" | "screenclippinghost.exe"
+            )
+        }
+    }
+
+    fn refresh_shadow_pad(&mut self, hwnd: Hwnd) -> bool {
+        let hi = hwnd as isize;
+        let vright = virtual_screen_right();
+        let mut wr = Rect::default();
+        let mut er = Rect::default();
+        unsafe {
+            if !self.morph_cloaked.contains(&hi)
+                && IsWindowVisible(hwnd) != 0
+                && IsZoomed(hwnd) == 0
+                && IsIconic(hwnd) == 0
+                && GetWindowRect(hwnd, &mut wr) != 0
+                && wr.left < vright - 50
+                && DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut er as *mut Rect as *mut c_void, std::mem::size_of::<Rect>() as u32) == 0
+            {
+                let pad = Rect {
+                    left: (er.left - wr.left).clamp(0, 10),
+                    top: (er.top - wr.top).clamp(0, 2),
+                    right: (wr.right - er.right).clamp(0, 10),
+                    bottom: (wr.bottom - er.bottom).clamp(0, 10),
+                };
+                if self.shadow_pad.get(&hi).copied() != Some(pad) {
+                    self.shadow_pad.insert(hi, pad);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn apply_window_chrome(&mut self, hwnd: Hwnd, cls: &str, path: &str) -> bool {
+        let hi = hwnd as isize;
+        if self.known_titlebar_stripped.contains_key(&hi) {
+            return self.refresh_shadow_pad(hwnd);
+        }
+        apply_rounded_corners(hwnd);
+        let exe_low = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_ala = exe_low == "alacritty.exe";
+        if is_ala {
+            self.alacritty_wins.insert(hi);
+        }
+        let should_strip = !self.uipi_blocked.contains(&hi) && (cls == "CabinetWClass"
+            || is_ala
+            || matches!(
+                exe_low.as_str(),
+                "notepad.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe"
+                    | "7zfm.exe" | "taskmgr.exe" | "mspaint.exe" | "wordpad.exe"
+                    | "regedit.exe" | "mmc.exe" | "control.exe"
+            ));
+        self.known_titlebar_stripped.insert(hi, should_strip);
+        if should_strip {
+            unsafe {
+                let st = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                let clean = st & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+                if clean != st {
+                    let _ = SetWindowLongW(hwnd, GWL_STYLE, clean as i32);
+                    let _ = SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+            }
+        }
+        if is_ala {
+            let mut wr = Rect::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr) != 0 } {
+                set_window_round_rgn(hwnd, wr.right - wr.left, wr.bottom - wr.top, 9);
+            }
+        }
+        self.heavy_cache.insert(hi, false);
+        let changed = self.refresh_shadow_pad(hwnd);
+        unsafe {
+            if !self.uipi_blocked.contains(&hi) && !self.fixed_sizes.contains_key(&hi) && !self.min_sizes.contains_key(&hi) {
+                let mut mmi = MinMaxInfo {
+                    pt_max_track_size: Point { x: 9999, y: 9999 },
+                    ..Default::default()
+                };
+                let mut dummy = 0usize;
+                if SendMessageTimeoutW(hwnd, WM_GETMINMAXINFO, 0, &mut mmi as *mut MinMaxInfo as isize, 2, 12, &mut dummy) != 0 {
+                    let mw = if mmi.pt_min_track_size.x >= 180 && mmi.pt_min_track_size.x <= 760 { mmi.pt_min_track_size.x } else { 0 };
+                    let mh = if mmi.pt_min_track_size.y >= 180 && mmi.pt_min_track_size.y <= 580 { mmi.pt_min_track_size.y } else { 0 };
+                    if mw > 0 || mh > 0 {
+                        self.min_sizes.insert(hi, (mw, mh));
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn scan_and_reconcile(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool) {
+        if self.paused || self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+        let was_animating = self.animating;
+        let mut structure_changed = false;
+        let mut live_map: HashMap<isize, (String, String, bool)> = HashMap::new();
+        let mut discovered: Vec<isize> = Vec::new();
+        let mut minimized_live: HashSet<isize> = HashSet::new();
+        unsafe {
+            let mut raw = Vec::<Hwnd>::new();
+            unsafe extern "system" fn cb(h: Hwnd, lp: Lparam) -> Bool {
+                (*(lp as *mut Vec<Hwnd>)).push(h);
+                1
+            }
+            let _ = EnumWindows(cb, &mut raw as *mut Vec<Hwnd> as Lparam);
+            for h in raw {
+                if let Some(info) = self.is_manageable_hwnd(h) {
+                    let hi = h as isize;
+                    live_map.insert(hi, info);
+                    discovered.push(hi);
+                } else if self.is_minimized_manageable(h) {
+                    minimized_live.insert(h as isize);
+                }
+            }
+        }
+
+        // Apply rounded corners + chrome rules once & detect dynamic DWM pad changes (e.g. Electron/Chromium)
+        for (&hi, (cls, path, _)) in &live_map {
+            if self.apply_window_chrome(hi as Hwnd, cls, path) && self.find_ws_for(hi) == Some(self.active_ws) {
+                structure_changed = true;
+            }
+        }
+
+        let now = qpc_now_ms();
+        self.unhide_grace_until.retain(|_, &mut until| until > now);
+
+        for wi in 0..WS_COUNT {
+            let mut dead = Vec::new();
+            if let Some(t) = &self.workspaces[wi].tree {
+                let mut ls = Vec::new();
+                t.collect_leaves(&mut ls);
+                for h in ls {
+                    if !live_map.contains_key(&h) { dead.push(h); }
+                }
+            }
+        for dh in dead {
+            let valid_win = unsafe { IsWindow(dh as Hwnd) != 0 };
+            let is_min = valid_win && minimized_live.contains(&dh);
+            let keep_missing = valid_win && !is_min && (
+                wi != self.active_ws
+                    || self.unhide_grace_until.get(&dh).copied().unwrap_or(0.0) > now
+                    || is_window_cloaked(dh as Hwnd)
+                    || is_true_fullscreen_hwnd(dh as Hwnd)
+            );
+            if keep_missing { continue; }
+            if let Some(t) = self.workspaces[wi].tree.take() {
+                self.workspaces[wi].tree = t.remove(dh);
+            }
+            if wi == self.active_ws { structure_changed = true; }
+            if is_min {
+                self.minimized_ws.insert(dh, wi);
+            } else {
+                self.forget_hwnd_state(dh);
+            }
+        }
+        let mut dead_float = Vec::new();
+        let active_ws = self.active_ws;
+        let grace = &self.unhide_grace_until;
+        self.workspaces[wi].floating.retain(|h| {
+            if live_map.contains_key(h) { return true; }
+            let valid_win = unsafe { IsWindow(*h as Hwnd) != 0 };
+            let is_min = valid_win && minimized_live.contains(h);
+            if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || is_window_cloaked(*h as Hwnd)) {
+                return true;
+            }
+            dead_float.push(*h);
+            false
+        });
+        for df in dead_float {
+            if minimized_live.contains(&df) {
+                self.minimized_ws.insert(df, wi);
+            } else {
+                self.forget_hwnd_state(df);
+            }
+        }
+        let mut dead_parked = Vec::new();
+        let grace = &self.unhide_grace_until;
+        self.workspaces[wi].tab_parked.retain(|h| {
+            if live_map.contains_key(h) { return true; }
+            let valid_win = unsafe { IsWindow(*h as Hwnd) != 0 };
+            let is_min = valid_win && minimized_live.contains(h);
+            if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || is_window_cloaked(*h as Hwnd)) {
+                return true;
+            }
+            dead_parked.push(*h);
+            false
+        });
+        for dp in dead_parked {
+            if minimized_live.contains(&dp) {
+                self.minimized_ws.insert(dp, wi);
+            } else {
+                self.forget_hwnd_state(dp);
+            }
+        }
+            if let Some(fh) = self.workspaces[wi].focused {
+                if !live_map.contains_key(&fh) && !self.find_ws_for(fh).is_some() {
+                    self.workspaces[wi].focused = None;
+                }
+            }
+        }
+
+        // Keep any newly detected pre-minimized user windows tracked on active workspace
+        for &mh in &minimized_live {
+            if !self.minimized_ws.contains_key(&mh) && self.find_ws_for(mh).is_none() {
+                self.minimized_ws.insert(mh, self.active_ws);
+                if !self.mru.contains(&mh) { self.mru.push(mh); }
+            }
+        }
+        // Clean up minimized entries that were closed; remember original workspace of restored ones
+        let mut restored_target: HashMap<isize, usize> = HashMap::new();
+        self.minimized_ws.retain(|&h, &mut wi| {
+            if live_map.contains_key(&h) {
+                restored_target.insert(h, wi);
+                false
+            } else {
+                minimized_live.contains(&h) && unsafe { IsWindow(h as Hwnd) != 0 }
+            }
+        });
+        self.mru.retain(|h| live_map.contains_key(h) || self.minimized_ws.contains_key(h));
+
+        // Track foreground MRU on active workspace
+        let fg = unsafe { GetForegroundWindow() as isize };
+        if live_map.contains_key(&fg) {
+            self.mru.retain(|&x| x != fg);
+            self.mru.insert(0, fg);
+            if self.mru.len() > 48 { self.mru.truncate(48); }
+            let owner_ws = self.find_ws_for(fg);
+            if let Some(ows) = owner_ws {
+                self.workspaces[ows].focused = Some(fg);
+            }
+        }
+
+        // Assign newly discovered / restored / reclaimed windows into their workspace
+        for &hi in &discovered {
+            if self.find_ws_for(hi).is_none() {
+                let (cls, _, is_dlg) = &live_map[&hi];
+                let is_dlg_cls = cls == "#32770" || self.fixed_sizes.contains_key(&hi);
+                let tws = if (restored_target.contains_key(&hi) && (hi == fg || animate))
+                    || (!restored_target.contains_key(&hi) && is_dlg_cls)
+                {
+                    self.active_ws
+                } else {
+                    restored_target
+                        .get(&hi)
+                        .copied()
+                        .or_else(|| get_ws_prop(hi as Hwnd))
+                        .unwrap_or(self.active_ws)
+                        .min(WS_COUNT - 1)
+                };
+                set_ws_prop(hi as Hwnd, tws);
+                if restored_target.contains_key(&hi) && tws == self.active_ws { structure_changed = true; }
+                let ws_rect = self.workspace_bounds(cfg, dock_reserve_left);
+                if self.insert_window_into_ws(tws, hi, ws_rect, *is_dlg, hi == fg) {
+                    if tws == self.active_ws { structure_changed = true; }
+                }
+                if restored_target.contains_key(&hi) && tws == self.active_ws { structure_changed = true; }
+            }
+        }
+
+        if self.workspaces[self.active_ws].focused.is_none() {
+            let mut leaves = Vec::new();
+            if let Some(t) = &self.workspaces[self.active_ws].tree { t.collect_leaves(&mut leaves); }
+            if let Some(&first) = leaves.first().or(self.workspaces[self.active_ws].floating.first()) {
+                self.workspaces[self.active_ws].focused = Some(first);
+            }
+        }
+
+        self.apply_cloak_state();
+        if !was_animating || structure_changed || !animate {
+            self.apply_layout(cfg, dock_reserve_left, animate);
+        }
+    }
+
+    pub fn find_ws_for(&self, hi: isize) -> Option<usize> {
+        for wi in 0..WS_COUNT {
+            if self.workspaces[wi].tree.as_ref().map(|t| t.contains(hi)).unwrap_or(false)
+                || self.workspaces[wi].floating.contains(&hi)
+                || self.workspaces[wi].tab_parked.contains(&hi)
+            {
+                return Some(wi);
+            }
+        }
+        None
+    }
+
+    pub fn apply_cloak_state(&mut self) {
+        WM_SELF_MOVING.store(true, Ordering::Relaxed);
+        let vright = virtual_screen_right();
+        let monocle_focus = if self.workspaces[self.active_ws].monocle {
+            self.workspaces[self.active_ws].focused.or_else(|| {
+                let mut ls = Vec::new();
+                if let Some(t) = &self.workspaces[self.active_ws].tree { t.collect_leaves(&mut ls); }
+                ls.first().copied()
+            })
+        } else {
+            None
+        };
+
+        for wi in 0..WS_COUNT {
+            let ws_inactive = wi != self.active_ws;
+            let mut ws_hwnds = Vec::new();
+            if let Some(t) = &self.workspaces[wi].tree {
+                t.collect_leaves(&mut ws_hwnds);
+            }
+            ws_hwnds.extend_from_slice(&self.workspaces[wi].floating);
+            ws_hwnds.extend_from_slice(&self.workspaces[wi].tab_parked);
+            for hi in ws_hwnds {
+                let h = hi as Hwnd;
+                if unsafe { IsWindow(h) == 0 } {
+                    self.hidden_by_ws.remove(&hi);
+                    self.monocle_parked.remove(&hi);
+                    continue;
+                }
+                set_ws_prop(h, wi);
+                if self.uipi_blocked.contains(&hi) {
+                    continue;
+                }
+                let is_tab_parked = self.workspaces[wi].tab_parked.contains(&hi);
+                let park_on_active = !ws_inactive && ((monocle_focus.is_some() && monocle_focus != Some(hi)) || is_tab_parked);
+                if ws_inactive || park_on_active {
+                    let park_x = vright + 2200 + (wi as i32) * 1800;
+                    if ws_inactive { self.hidden_by_ws.insert(hi); } else { self.hidden_by_ws.remove(&hi); }
+                    if park_on_active { self.monocle_parked.insert(hi); } else { self.monocle_parked.remove(&hi); }
+                    let mut wr = Rect::default();
+                    unsafe {
+                        if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
+                            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                        }
+                        if GetWindowRect(h, &mut wr) != 0 && wr.left < vright + 500 {
+                            let _ = SetWindowPos(h, null_mut(), park_x, wr.top.clamp(40, 220), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        }
+                    }
+                } else {
+                    let was_parked = self.hidden_by_ws.remove(&hi) | self.monocle_parked.remove(&hi);
+                    if was_parked {
+                        self.unhide_grace_until.insert(hi, qpc_now_ms() + 900.0);
+                    }
+                    unsafe {
+                        if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
+                            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+        WM_SELF_MOVING.store(false, Ordering::Relaxed);
+    }
+
+    fn forget_hwnd_state(&mut self, dh: isize) {
+        self.last_rects.remove(&dh);
+        self.min_sizes.remove(&dh);
+        self.alacritty_wins.remove(&dh);
+        self.known_titlebar_stripped.remove(&dh);
+        self.heavy_cache.remove(&dh);
+        self.shadow_pad.remove(&dh);
+        self.unhide_grace_until.remove(&dh);
+        self.hidden_by_ws.remove(&dh);
+        self.monocle_parked.remove(&dh);
+        self.uipi_blocked.remove(&dh);
+        self.fixed_sizes.remove(&dh);
+        self.auto_floated.remove(&dh);
+        self.morph_cloaked.remove(&dh);
+        let h = dh as Hwnd;
+        if unsafe { IsWindow(h) != 0 } {
+            clear_ws_prop(h);
+        }
+    }
+
+    fn fixed_dialog_fits_in_split(&self, tree: &BspNode, focus_h: Option<isize>, bounds: Rect, fw: i32, fh: i32) -> bool {
+        let mut pre = Vec::new();
+        tree.compute_rects(bounds, &self.min_sizes, &mut pre);
+        if pre.is_empty() { return true; }
+        let idx = focus_h.and_then(|f| pre.iter().position(|&(h, _)| h == f)).unwrap_or(0);
+        let (sib_h, cell) = pre[idx];
+        let cw = cell.right - cell.left;
+        let ch = cell.bottom - cell.top;
+        let (sib_mw, sib_mh) = self.fixed_sizes.get(&sib_h).copied()
+            .or_else(|| self.min_sizes.get(&sib_h).copied())
+            .unwrap_or((380, 220));
+        if cw >= ch {
+            let half_w = (cw - GAP_INNER) / 2;
+            half_w >= fw && ch >= fh && (cw - GAP_INNER) >= (fw + sib_mw)
+        } else {
+            let half_h = (ch - GAP_INNER) / 2;
+            cw >= fw && half_h >= fh && (ch - GAP_INNER) >= (fh + sib_mh)
+        }
+    }
+
+    fn center_floating_window(&mut self, hi: isize, bounds: Rect) {
+        if self.uipi_blocked.contains(&hi) { return; }
+        let h = hi as Hwnd;
+        let mut wr = Rect::default();
+        if unsafe { GetWindowRect(h, &mut wr) == 0 } { return; }
+        let w = (wr.right - wr.left).max(160);
+        let ht = (wr.bottom - wr.top).max(100);
+        let bw = (bounds.right - bounds.left).max(w);
+        let bh = (bounds.bottom - bounds.top).max(ht);
+        let nx = bounds.left + (bw - w) / 2;
+        let ny = bounds.top + (bh - ht) / 2;
+        unsafe {
+            WM_SELF_MOVING.store(true, Ordering::Relaxed);
+            let _ = SetWindowPos(h, HWND_TOP, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            WM_SELF_MOVING.store(false, Ordering::Relaxed);
+        }
+        self.last_rects.insert(hi, Rect { left: nx, top: ny, right: nx + w, bottom: ny + ht });
+    }
+
+    fn tree_overcrowded(&self, t: &BspNode, bounds: Rect) -> bool {
+        const MIN_TILE_W: i32 = 240;
+        const MIN_TILE_H: i32 = 170;
+        const MAX_READABLE_TILES: usize = 8;
+        let mut pre = Vec::new();
+        t.compute_rects(bounds, &self.min_sizes, &mut pre);
+        if pre.len() > MAX_READABLE_TILES {
+            return true;
+        }
+        if pre.len() > 4 {
+            for &(lh, r) in &pre {
+                let (mw, mh) = self.min_sizes.get(&lh).copied().unwrap_or((0, 0));
+                if (r.right - r.left) < MIN_TILE_W.max(mw) || (r.bottom - r.top) < MIN_TILE_H.max(mh) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn pick_park_victim(&self, wi: usize, t: &BspNode, bounds: Rect, incoming: isize) -> Option<isize> {
+        let mut leaves = Vec::new();
+        t.collect_leaves(&mut leaves);
+        if leaves.len() <= 1 { return None; }
+        let focused = self.workspaces[wi].focused;
+        let (in_mw, in_mh) = self.min_sizes.get(&incoming).copied().unwrap_or((0, 0));
+        let mut rects = Vec::new();
+        t.compute_rects(bounds, &self.min_sizes, &mut rects);
+
+        // Count duplicate processes (e.g. burst of 20 Alacritty tabs) so excess duplicates park before unique apps (IDE/browser)
+        let mut proc_names: HashMap<isize, String> = HashMap::new();
+        let mut proc_counts: HashMap<String, i32> = HashMap::new();
+        for &cand in &leaves {
+            let exe = if self.alacritty_wins.contains(&cand) {
+                "alacritty.exe".to_string()
+            } else {
+                Path::new(&process_image_path(cand as Hwnd))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            };
+            *proc_counts.entry(exe.clone()).or_insert(0) += 1;
+            proc_names.insert(cand, exe);
+        }
+
+        let mut best: Option<(i32, isize)> = None;
+        for (idx, &cand) in leaves.iter().enumerate() {
+            let mru_pos = self.mru.iter().position(|&h| h == cand).unwrap_or(999) as i32;
+            let is_focused = if Some(cand) == focused { 1 } else { 0 };
+            let dup_extra = proc_names.get(&cand).and_then(|n| proc_counts.get(n)).copied().unwrap_or(1) - 1;
+            let is_dup = if dup_extra > 0 { 1 } else { 0 };
+            let has_min = if self.min_sizes.contains_key(&cand) { 1 } else { 0 };
+            let cell = rects.iter().find(|&&(h, _)| h == cand).map(|&(_, r)| r).unwrap_or(bounds);
+            let fits_in = if (cell.right - cell.left) >= in_mw && (cell.bottom - cell.top) >= in_mh { 0 } else { 1 };
+            // Highest score gets parked: never park focused window; park duplicate burst tabs before unique single-instance apps
+            let park_score = (1 - is_focused) * 40_000
+                + is_dup * 20_000
+                + (1 - has_min) * 2_000
+                + (1 - fits_in) * 500
+                + mru_pos
+                + (idx as i32);
+            if best.map(|(bs, _)| park_score > bs).unwrap_or(true) {
+                best = Some((park_score, cand));
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+
+    /// Inserts a window into workspace `wi` (tiling in BSP if readable & fits without overlap; parks displaced excess tab or auto-floats fixed dialogs cleanly). Returns true if the BSP tree changed.
+    fn insert_window_into_ws(&mut self, wi: usize, hi: isize, bounds: Rect, force_float: bool, focus_if_float: bool) -> bool {
+        let auto_float = if force_float {
+            true
+        } else if let Some(&(fw, fh)) = self.fixed_sizes.get(&hi) {
+            if let Some(ref t) = self.workspaces[wi].tree {
+                !self.fixed_dialog_fits_in_split(t, self.workspaces[wi].focused, bounds, fw, fh)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if auto_float {
+            let is_fixed = self.fixed_sizes.contains_key(&hi);
+            let ws = &mut self.workspaces[wi];
+            if !ws.floating.contains(&hi) {
+                ws.floating.push(hi);
+            }
+            if focus_if_float || ws.focused.is_none() {
+                ws.focused = Some(hi);
+            }
+            if is_fixed {
+                self.center_floating_window(hi, bounds);
+            }
+            return false;
+        }
+        let focus_h = self.workspaces[wi].focused;
+        if let Some(base) = self.workspaces[wi].tree.as_ref() {
+            let mut trial = base.clone();
+            trial.insert(hi, focus_h, bounds);
+            trial.rebalance_for_mins(bounds, &self.min_sizes);
+            if self.tree_overcrowded(&trial, bounds) {
+                if let Some(victim) = self.pick_park_victim(wi, base, bounds, hi) {
+                    if let Some(ref mut t) = self.workspaces[wi].tree {
+                        t.swap_leaves(victim, hi);
+                    }
+                    let ws = &mut self.workspaces[wi];
+                    if !ws.tab_parked.contains(&victim) {
+                        ws.tab_parked.push(victim);
+                    }
+                    ws.focused = Some(hi);
+                    return true;
+                }
+            }
+        }
+        let ws = &mut self.workspaces[wi];
+        if let Some(ref mut t) = ws.tree {
+            t.insert(hi, focus_h, bounds);
+        } else {
+            ws.tree = Some(BspNode::Leaf(hi));
+        }
+        ws.focused = Some(hi);
+        true
+    }
+
+    pub fn is_anim_stalled(&self, now_ms: f64, max_ms: f64) -> bool {
+        self.animating && (now_ms - self.anim_start_ms) > max_ms
+    }
+
+    pub fn has_visible_morph(&self) -> bool {
+        self.morph_pool.iter().any(|(mph, _)| !mph.is_null() && unsafe { IsWindowVisible(*mph) != 0 })
+    }
+
+    pub fn cancel_all_morphs(&mut self) {
+        if self.morphs.is_empty() && self.morph_cloaked.is_empty() && !self.has_visible_morph() {
+            return;
+        }
+        let morphs = std::mem::take(&mut self.morphs);
+        let vright = virtual_screen_right();
+        WM_SELF_MOVING.store(true, Ordering::Relaxed);
+        for m in morphs {
+            let h = m.hwnd as Hwnd;
+            self.morph_cloaked.remove(&m.hwnd);
+            if unsafe { IsWindow(h) != 0 } {
+                let w = (m.to_wr.right - m.to_wr.left).max(100);
+                let ht = (m.to_wr.bottom - m.to_wr.top).max(80);
+                unsafe {
+                    let _ = SetWindowPos(h, null_mut(), m.to_wr.left, m.to_wr.top, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+                    apply_rounded_corners(h);
+                    if m.is_ala { set_window_round_rgn(h, w, ht, 9); }
+                    let _ = RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                }
+                self.last_rects.insert(m.hwnd, m.to_wr);
+            }
+            drop(m.bmp);
+        }
+        for mh in self.morph_cloaked.drain().collect::<Vec<_>>() {
+            let h = mh as Hwnd;
+            if unsafe { IsWindow(h) != 0 } {
+                let mut r = Rect::default();
+                if unsafe { GetWindowRect(h, &mut r) != 0 } && r.left >= vright {
+                    let _ = unsafe { SetWindowPos(h, null_mut(), 48, 48, (r.right - r.left).max(400), (r.bottom - r.top).max(300), SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+                }
+                apply_rounded_corners(h);
+            }
+        }
+        for (mph, surf) in &self.morph_pool {
+            if !mph.is_null() { unsafe { let _ = ShowWindow(*mph, SW_HIDE); } }
+            surf.release_backing();
+        }
+        WM_SELF_MOVING.store(false, Ordering::Relaxed);
+    }
+
+    pub fn restore_all_hidden(&mut self) {
+        self.cancel_all_morphs();
+        let mut hs: Vec<isize> = self.hidden_by_ws.drain().collect();
+        hs.extend(self.monocle_parked.drain());
+        let vright = virtual_screen_right();
+        unsafe {
+            for hi in hs {
+                let h = hi as Hwnd;
+                if IsWindow(h) != 0 {
+                    clear_ws_prop(h);
+                    let mut wr = Rect::default();
+                    if GetWindowRect(h, &mut wr) != 0 && wr.left >= vright {
+                        let _ = SetWindowPos(h, null_mut(), 60, 60, (wr.right - wr.left).max(400), (wr.bottom - wr.top).max(300), SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    if IsWindowVisible(h) == 0 { let _ = ShowWindow(h, SW_SHOWNOACTIVATE); }
+                }
+            }
+        }
+    }
+
+    fn fit_auto_float_window(&mut self, hi: isize, bounds: Rect) {
+        let h = hi as Hwnd;
+        if unsafe { IsWindow(h) == 0 } { return; }
+        let _ = self.refresh_shadow_pad(h);
+        let pad = self.shadow_pad.get(&hi).copied().unwrap_or_default();
+        let mut wr = Rect::default();
+        if unsafe { GetWindowRect(h, &mut wr) == 0 } { return; }
+        let (mw, mh) = self.min_sizes.get(&hi).copied().unwrap_or((360, 300));
+        let bw = (bounds.right - bounds.left).max(400);
+        let bh = (bounds.bottom - bounds.top).max(300);
+        let vis_w = (wr.right - wr.left - pad.left - pad.right).max(mw);
+        let vis_h = (wr.bottom - wr.top - pad.top - pad.bottom).max(mh);
+        let tw = vis_w.min((bw - 40).max(mw)).max(mw.min(bw));
+        let th = vis_h.min((bh - 36).max(mh)).max(mh.min(bh));
+        let nx = bounds.left + (bw - tw) / 2 - pad.left;
+        let ny = bounds.top + (bh - th) / 2 - pad.top;
+        let ww = tw + pad.left + pad.right;
+        let wh = th + pad.top + pad.bottom;
+        unsafe {
+            WM_SELF_MOVING.store(true, Ordering::Relaxed);
+            let _ = SetWindowPos(h, HWND_TOP, nx, ny, ww, wh, SWP_NOACTIVATE);
+            let _ = RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            WM_SELF_MOVING.store(false, Ordering::Relaxed);
+        }
+        self.last_rects.insert(hi, Rect { left: nx, top: ny, right: nx + ww, bottom: ny + wh });
+    }
+
+    pub fn detect_active_mouse_drag(&self) -> Option<isize> {
+        if unsafe { GetAsyncKeyState(0x01) >= 0 } { return None; }
+        let ws = &self.workspaces[self.active_ws];
+        let mut cands = Vec::new();
+        if let Some(ref t) = ws.tree {
+            t.collect_leaves(&mut cands);
+        }
+        cands.extend_from_slice(&ws.floating);
+        let fg = unsafe { GetForegroundWindow() as isize };
+        if let Some(pos) = cands.iter().position(|&h| h == fg) {
+            cands.swap(0, pos);
+        }
+        for hi in cands {
+            let Some(old) = self.last_rects.get(&hi) else { continue; };
+            let mut cur = Rect::default();
+            if unsafe { GetWindowRect(hi as Hwnd, &mut cur) == 0 } { continue; }
+            if (cur.left - old.left).abs() > 3
+                || (cur.top - old.top).abs() > 3
+                || (cur.right - old.right).abs() > 3
+                || (cur.bottom - old.bottom).abs() > 3
+            {
+                return Some(hi);
+            }
+        }
+        None
+    }
+
+    pub fn apply_layout(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool) {
+        self.cancel_all_morphs();
+        let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+        if !self.workspaces[self.active_ws].monocle {
+            // Re-tile auto-floated windows cleanly when another pane closes and opens enough space
+            let recheck: Vec<isize> = self.workspaces[self.active_ws]
+                .floating
+                .iter()
+                .copied()
+                .filter(|hi| self.auto_floated.contains(hi) && !self.fixed_sizes.contains_key(hi) && !self.uipi_blocked.contains(hi) && unsafe { IsWindow(*hi as Hwnd) != 0 })
+                .collect();
+            for hi in recheck {
+                let fits = if let Some(ref base) = self.workspaces[self.active_ws].tree {
+                    let mut trial = base.clone();
+                    trial.insert(hi, self.workspaces[self.active_ws].focused, bounds);
+                    trial.rebalance_for_mins(bounds, &self.min_sizes);
+                    !self.tree_overcrowded(&trial, bounds) && trial.overflow_sum(bounds, &self.min_sizes) <= 16
+                } else {
+                    true
+                };
+                if fits {
+                    let focus_h = self.workspaces[self.active_ws].focused;
+                    if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                        t.insert(hi, focus_h, bounds);
+                    } else {
+                        self.workspaces[self.active_ws].tree = Some(BspNode::Leaf(hi));
+                    }
+                    self.workspaces[self.active_ws].floating.retain(|&x| x != hi);
+                    self.auto_floated.remove(&hi);
+                }
+            }
+
+            // Re-promote parked tabs when closing/moving a pane freed readable grid capacity
+            while let Some(cand) = self.workspaces[self.active_ws].tab_parked.last().copied() {
+                if unsafe { IsWindow(cand as Hwnd) == 0 } {
+                    self.workspaces[self.active_ws].tab_parked.pop();
+                    continue;
+                }
+                let fits = if let Some(ref base) = self.workspaces[self.active_ws].tree {
+                    let mut trial = base.clone();
+                    trial.insert(cand, self.workspaces[self.active_ws].focused, bounds);
+                    trial.rebalance_for_mins(bounds, &self.min_sizes);
+                    !self.tree_overcrowded(&trial, bounds) && trial.overflow_sum(bounds, &self.min_sizes) <= 16
+                } else {
+                    true
+                };
+                if !fits { break; }
+                self.workspaces[self.active_ws].tab_parked.pop();
+                self.monocle_parked.remove(&cand);
+                self.unhide_grace_until.insert(cand, qpc_now_ms() + 900.0);
+                let focus_h = self.workspaces[self.active_ws].focused;
+                if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                    t.insert(cand, focus_h, bounds);
+                } else {
+                    self.workspaces[self.active_ws].tree = Some(BspNode::Leaf(cand));
+                }
+            }
+
+            if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                t.rebalance_for_mins(bounds, &self.min_sizes);
+            }
+            let mut pop_to_float = Vec::new();
+            if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                let mut pre = Vec::new();
+                t.compute_rects(bounds, &self.min_sizes, &mut pre);
+                if pre.len() > 1 {
+                    for &(hi, r) in &pre {
+                        if let Some(&(fw, fh)) = self.fixed_sizes.get(&hi) {
+                            if (r.right - r.left) < fw || (r.bottom - r.top) < fh {
+                                pop_to_float.push(hi);
+                            }
+                        }
+                    }
+                }
+            }
+            for hi in pop_to_float {
+                if let Some(t) = self.workspaces[self.active_ws].tree.take() {
+                    self.workspaces[self.active_ws].tree = t.remove(hi);
+                }
+                if !self.workspaces[self.active_ws].floating.contains(&hi) {
+                    self.workspaces[self.active_ws].floating.push(hi);
+                }
+                self.center_floating_window(hi, bounds);
+            }
+
+            // If crowded (> 4 tiles & min-size/floor exceeded), park surplus non-focused tiles into tab_parked cleanly.
+            // If small pack (<= 4 tiles, e.g. Calculator + Settings + Paint), auto-float overflowing pane cleanly centered.
+            loop {
+                let mut leaves = Vec::new();
+                if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                    t.collect_leaves(&mut leaves);
+                }
+                if leaves.len() <= 1 { break; }
+                let cur_ov = self.workspaces[self.active_ws].tree.as_ref().map(|t| t.overflow_sum(bounds, &self.min_sizes)).unwrap_or(0);
+                let crowded = self.workspaces[self.active_ws].tree.as_ref().map(|t| self.tree_overcrowded(t, bounds)).unwrap_or(false);
+                if cur_ov <= 16 && !crowded { break; }
+                let focused_hi = self.workspaces[self.active_ws].focused;
+
+                if leaves.len() > 4 {
+                    let wi = self.active_ws;
+                    let victim_opt = self.workspaces[wi].tree.as_ref().and_then(|t| self.pick_park_victim(wi, t, bounds, 0));
+                    let Some(victim) = victim_opt else { break; };
+                    if let Some(t) = self.workspaces[wi].tree.take() {
+                        self.workspaces[wi].tree = t.remove(victim);
+                    }
+                    if let Some(ref mut t) = self.workspaces[wi].tree {
+                        t.rebalance_for_mins(bounds, &self.min_sizes);
+                    }
+                    if !self.workspaces[wi].tab_parked.contains(&victim) {
+                        self.workspaces[wi].tab_parked.push(victim);
+                    }
+                    self.monocle_parked.insert(victim);
+                    let vright = virtual_screen_right();
+                    let park_x = vright + 2200 + (wi as i32) * 1800;
+                    unsafe {
+                        WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                        let _ = SetWindowPos(victim as Hwnd, null_mut(), park_x, 80, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+
+                let mut best_cand: Option<(i32, i32, isize)> = None;
+                if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                    for &cand in &leaves {
+                        if let Some(mut rem) = t.clone().remove(cand) {
+                            rem.rebalance_for_mins(bounds, &self.min_sizes);
+                            let rem_ov = rem.overflow_sum(bounds, &self.min_sizes);
+                            let prio = if Some(cand) == focused_hi { 0 } else { 1 };
+                            if best_cand.map(|(bo, bp, _)| (rem_ov, prio) < (bo, bp)).unwrap_or(true) {
+                                best_cand = Some((rem_ov, prio, cand));
+                            }
+                        }
+                    }
+                }
+                let Some((_, _, victim)) = best_cand else { break; };
+                if let Some(t) = self.workspaces[self.active_ws].tree.take() {
+                    self.workspaces[self.active_ws].tree = t.remove(victim);
+                }
+                if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                    t.rebalance_for_mins(bounds, &self.min_sizes);
+                }
+                if !self.workspaces[self.active_ws].floating.contains(&victim) {
+                    self.workspaces[self.active_ws].floating.push(victim);
+                }
+                self.auto_floated.insert(victim);
+                self.fit_auto_float_window(victim, bounds);
+            }
+        }
+        let ws = &self.workspaces[self.active_ws];
+        let mut targets = Vec::<(isize, Rect)>::new();
+        if ws.monocle {
+            if let Some(fh) = ws.focused {
+                if !self.uipi_blocked.contains(&fh) && !self.monocle_parked.contains(&fh) {
+                    targets.push((fh, bounds));
+                }
+            }
+        } else if let Some(t) = &ws.tree {
+            t.compute_rects(bounds, &self.min_sizes, &mut targets);
+        }
+        targets.retain(|&(hi, _)| !self.uipi_blocked.contains(&hi));
+
+        if targets.is_empty() {
+            self.animating = false;
+            self.anim_list.clear();
+            self.update_border_target(cfg, cfg.enable_animations);
+            return;
+        }
+
+        if ws.monocle {
+            if let Some(fh) = ws.focused {
+                if !self.uipi_blocked.contains(&fh) {
+                    unsafe { let _ = BringWindowToTop(fh as Hwnd); }
+                }
+            }
+        }
+
+        self.animating = false;
+        let vright = virtual_screen_right();
+        let swipe_dx = std::mem::take(&mut self.pending_swipe_dx);
+
+        if !animate || !cfg.enable_animations {
+            self.anim_list.clear();
+            let mut round_updates = Vec::new();
+            let adj: Vec<(isize, Rect)> = targets.iter().map(|&(hi, to)| {
+                let r = self.adjusted_target_rect(hi, to, bounds);
+                if self.alacritty_wins.contains(&hi) { round_updates.push((hi, r)); }
+                (hi, r)
+            }).collect();
+            self.commit_window_rects(&adj, true);
+            for &(hi, req) in &adj {
+                self.record_actual_min_size(hi, req);
+                self.last_rects.insert(hi, req);
+            }
+            for (hi, r) in round_updates {
+                set_window_round_rgn(hi as Hwnd, (r.right - r.left).max(100), (r.bottom - r.top).max(80), 9);
+            }
+            self.update_border_target(cfg, false);
+            return;
+        }
+
+        let all_already_tracked = targets.iter().all(|&(hi, _)| self.last_rects.contains_key(&hi));
+        let overlays_clear = !POPUP_OPEN_FLAG.load(Ordering::Relaxed)
+            && !DRAWER_OPEN_FLAG.load(Ordering::Relaxed)
+            && !SWITCHER_OPEN_FLAG.load(Ordering::Relaxed)
+            && self.workspaces[self.active_ws].floating.is_empty()
+            && self.uipi_blocked.is_empty();
+
+        let max_morphs = if targets.len() > 4 { 2.min(self.morph_pool.len()) } else { self.morph_pool.len() };
+        self.anim_list.clear();
+        for (hi, to) in targets {
+            let adj_to = self.adjusted_target_rect(hi, to, bounds);
+            let target_w = (adj_to.right - adj_to.left).max(100);
+            let target_h = (adj_to.bottom - adj_to.top).max(80);
+            let zoomed = unsafe { IsZoomed(hi as Hwnd) != 0 };
+
+            let mut os_r = Rect::default();
+            let has_os = unsafe { GetWindowRect(hi as Hwnd, &mut os_r) != 0 && (os_r.right - os_r.left) > 0 };
+            let was_parked = !has_os || os_r.left >= vright - 50;
+            let known_before = self.last_rects.contains_key(&hi);
+            let is_fixed = self.fixed_sizes.contains_key(&hi);
+
+            let from = if was_parked || swipe_dx != 0 || (!known_before && !is_fixed) {
+                // New or workspace-parked window enters at final target size and glides cleanly at VSync with 0 reflow
+                let start_dx = if swipe_dx != 0 {
+                    swipe_dx
+                } else if adj_to.right >= bounds.right - 20 {
+                    -22
+                } else {
+                    28
+                };
+                let start_dy = if swipe_dx == 0 && !was_parked && !known_before && adj_to.bottom < bounds.bottom - 20 { 12 } else { 0 };
+                let sx = adj_to.left + start_dx;
+                let sy = adj_to.top + start_dy;
+                unsafe {
+                    WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                    if zoomed { let _ = ShowWindow(hi as Hwnd, SW_RESTORE); }
+                    let _ = SetWindowPos(hi as Hwnd, null_mut(), sx, sy, target_w, target_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                }
+                if self.alacritty_wins.contains(&hi) {
+                    set_window_round_rgn(hi as Hwnd, target_w, target_h, 9);
+                }
+                Rect { left: sx, top: sy, right: sx + target_w, bottom: sy + target_h }
+            } else {
+                self.last_rects.get(&hi).copied().filter(|r| r.left < vright && r.right - r.left > 0).unwrap_or(os_r)
+            };
+
+            let from_w = (from.right - from.left).max(1);
+            let from_h = (from.bottom - from.top).max(1);
+            let pure_slide = from_w == target_w && from_h == target_h && !zoomed;
+            let sig_resize = (target_w - from_w).abs() >= 12 || (target_h - from_h).abs() >= 12;
+            let os_mismatch = has_os && os_r != adj_to;
+
+            if sig_resize && known_before && !is_fixed && !zoomed && self.morphs.len() < max_morphs {
+                let pad = self.shadow_pad.get(&hi).copied().unwrap_or_default();
+                let from_er = Rect { left: from.left + pad.left, top: from.top + pad.top, right: from.right - pad.right, bottom: from.bottom - pad.bottom };
+                let to_er = Rect { left: adj_to.left + pad.left, top: adj_to.top + pad.top, right: adj_to.right - pad.right, bottom: adj_to.bottom - pad.bottom };
+                let fer_w = (from_er.right - from_er.left).max(0);
+                let fer_h = (from_er.bottom - from_er.top).max(0);
+                let ter_w = (to_er.right - to_er.left).max(0);
+                let ter_h = (to_er.bottom - to_er.top).max(0);
+                if fer_w >= 80 && fer_h >= 60 && ter_w >= 80 && ter_h >= 60 {
+                    let is_grow = all_already_tracked && target_w >= from_w && target_h >= from_h && overlays_clear;
+                    if let Some(bmp) = crate::gpu::GpuBmp::capture_hwnd(hi as Hwnd, pad, fer_w, fer_h, is_grow, from_er.left, from_er.top) {
+                        let ux = from_er.left.min(to_er.left);
+                        let uy = from_er.top.min(to_er.top);
+                        let uw = (from_er.right.max(to_er.right) - ux).max(1);
+                        let uh = (from_er.bottom.max(to_er.bottom) - uy).max(1);
+                        let slot = self.morphs.len();
+                        let (mph, ref surf) = self.morph_pool[slot];
+                        if !mph.is_null() {
+                            if surf.begin(uw, uh) {
+                                crate::gpu::draw_bmp_rounded(&bmp, (from_er.left - ux) as f32, (from_er.top - uy) as f32, fer_w as f32, fer_h as f32, 9.0, 1.0);
+                                surf.end();
+                            }
+                            unsafe {
+                                let _ = SetWindowPos(mph, HWND_TOP, ux, uy, uw, uh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            }
+                        }
+                        // Park real window temporarily offscreen & issue 1 async final resize so it lays out cleanly with zero grey bars on screen
+                        let park_x = vright + 2200 + (slot as i32) * 1600;
+                        unsafe {
+                            WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                            let _ = SetWindowPos(hi as Hwnd, null_mut(), park_x, adj_to.top, target_w, target_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                            WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                        }
+                        self.morph_cloaked.insert(hi);
+                        self.last_rects.insert(hi, from);
+                        let is_ala = self.alacritty_wins.contains(&hi);
+                        if is_ala { set_window_round_rgn(hi as Hwnd, target_w, target_h, 9); }
+                        self.morphs.push(ActiveMorph {
+                            hwnd: hi, from_er, to_er, to_wr: adj_to, pad, bmp,
+                            uncloaked: false, is_ala, ux, uy, uw, uh,
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            if from != adj_to || zoomed || os_mismatch {
+                if !pure_slide {
+                    unsafe { let _ = PostMessageW(hi as Hwnd, WM_ENTERSIZEMOVE, 0, 0); }
+                }
+                self.anim_list.push(AnimPair { hwnd: hi, from, to: adj_to, heavy: false, size_applied: pure_slide });
+            } else {
+                self.last_rects.insert(hi, adj_to);
+            }
+        }
+        if self.anim_list.is_empty() && self.morphs.is_empty() {
+            self.animating = false;
+        } else {
+            self.anim_start_ms = qpc_now_ms();
+            self.anim_step_idx = 0;
+            self.animating = true;
+        }
+        self.update_border_target(cfg, cfg.enable_animations);
+    }
+
+    fn adjusted_target_rect(&self, hi: isize, to: Rect, bounds: Rect) -> Rect {
+        let pad = self.shadow_pad.get(&hi).copied().unwrap_or_default();
+        if let Some(&(fw, fh)) = self.fixed_sizes.get(&hi) {
+            let cw = to.right - to.left;
+            let ch = to.bottom - to.top;
+            let min_l = bounds.left - pad.left;
+            let max_l = (bounds.right + pad.right - fw).max(min_l);
+            let min_t = bounds.top - pad.top;
+            let max_t = (bounds.bottom + pad.bottom - fh).max(min_t);
+            let x = (to.left + (cw - fw) / 2).clamp(min_l, max_l);
+            let y = (to.top + (ch - fh) / 2).clamp(min_t, max_t);
+            return Rect { left: x, top: y, right: x + fw, bottom: y + fh };
+        }
+        let (mw, mh) = self.min_sizes.get(&hi).copied().unwrap_or((0, 0));
+        let mut r = Rect {
+            left: to.left - pad.left,
+            top: to.top - pad.top,
+            right: to.right + pad.right,
+            bottom: to.bottom + pad.bottom,
+        };
+        if mw > 0 && (r.right - r.left) < mw {
+            let max_r = bounds.right + pad.right;
+            let min_l = bounds.left - pad.left;
+            if r.left + mw > max_r {
+                r.left = (max_r - mw).max(min_l);
+            }
+            r.right = (r.left + mw).min(max_r.max(r.left + mw));
+        }
+        if mh > 0 && (r.bottom - r.top) < mh {
+            let max_b = bounds.bottom + pad.bottom;
+            let min_t = bounds.top - pad.top;
+            if r.top + mh > max_b {
+                r.top = (max_b - mh).max(min_t);
+            }
+            r.bottom = r.top + mh;
+        }
+        r
+    }
+
+    fn record_actual_min_size(&mut self, hi: isize, req: Rect) -> bool {
+        if self.fixed_sizes.contains_key(&hi) { return false; }
+        let h = hi as Hwnd;
+        if unsafe { IsWindow(h) == 0 || IsZoomed(h) != 0 || IsIconic(h) != 0 } { return false; }
+        let mut os_r = Rect::default();
+        if unsafe { GetWindowRect(h, &mut os_r) == 0 } { return false; }
+        if os_r.left >= virtual_screen_right() - 50 { return false; }
+        let req_w = (req.right - req.left).max(100);
+        let req_h = (req.bottom - req.top).max(80);
+        let act_w = os_r.right - os_r.left;
+        let act_h = os_r.bottom - os_r.top;
+        let cur = self.min_sizes.get(&hi).copied().unwrap_or((0, 0));
+        let nw = if act_w > req_w + 4 { act_w.min(740) } else { cur.0 };
+        let nh = if act_h > req_h + 4 { act_h.min(560) } else { cur.1 };
+        if (nw, nh) != cur {
+            self.min_sizes.insert(hi, (nw, nh));
+            return true;
+        }
+        false
+    }
+
+    pub fn step_animations(&mut self, cfg: &BarConfig, pal: Palette) -> bool {
+        let mut now = qpc_now_ms();
+        let mut need_more = false;
+
+        if !self.animating && (!self.morphs.is_empty() || !self.morph_cloaked.is_empty() || self.has_visible_morph()) {
+            self.cancel_all_morphs();
+        }
+
+        if self.animating && (!self.anim_list.is_empty() || !self.morphs.is_empty()) {
+            if self.anim_step_idx == 0 && (now - self.anim_start_ms) > 22.0 {
+                self.anim_start_ms = now - 4.0;
+            }
+            let p = if (now - self.anim_start_ms) > (ANIM_MS + 350.0) {
+                1.0
+            } else {
+                ((now - self.anim_start_ms) / ANIM_MS).clamp(0.0, 1.0) as f32
+            };
+            let e = ease_out_quint(p);
+            let mut batch = Vec::with_capacity(self.anim_list.len() + 1);
+            let mut tracked_border: Option<Rect> = None;
+
+            for item in &self.anim_list {
+                let cur = if p >= 1.0 {
+                    item.to
+                } else {
+                    let l = lerp_i32(item.from.left, item.to.left, e);
+                    let t = lerp_i32(item.from.top, item.to.top, e);
+                    let r = if item.size_applied { l + (item.to.right - item.to.left) } else { lerp_i32(item.from.right, item.to.right, e) };
+                    let b = if item.size_applied { t + (item.to.bottom - item.to.top) } else { lerp_i32(item.from.bottom, item.to.bottom, e) };
+                    Rect { left: l, top: t, right: r, bottom: b }
+                };
+                self.last_rects.insert(item.hwnd, cur);
+                batch.push((item.hwnd, cur, p < 1.0 && item.size_applied));
+                if item.hwnd == self.border_fg && self.border_fg != 0 && self.border_phase != BorderPhase::FadeOut {
+                    let pad = self.shadow_pad.get(&item.hwnd).copied().unwrap_or_default();
+                    tracked_border = Some(Rect {
+                        left: cur.left + pad.left - 4,
+                        top: cur.top + pad.top - 4,
+                        right: cur.right - pad.right + 4,
+                        bottom: cur.bottom - pad.bottom + 4,
+                    });
+                }
+            }
+
+            if !self.morphs.is_empty() {
+                WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                for idx in 0..self.morphs.len() {
+                    let m = &mut self.morphs[idx];
+                    let cur_er = if p >= 1.0 {
+                        m.to_er
+                    } else {
+                        Rect {
+                            left: lerp_i32(m.from_er.left, m.to_er.left, e),
+                            top: lerp_i32(m.from_er.top, m.to_er.top, e),
+                            right: lerp_i32(m.from_er.right, m.to_er.right, e),
+                            bottom: lerp_i32(m.from_er.bottom, m.to_er.bottom, e),
+                        }
+                    };
+                    let cur_wr = Rect {
+                        left: cur_er.left - m.pad.left,
+                        top: cur_er.top - m.pad.top,
+                        right: cur_er.right + m.pad.right,
+                        bottom: cur_er.bottom + m.pad.bottom,
+                    };
+                    self.last_rects.insert(m.hwnd, cur_wr);
+                    if m.hwnd == self.border_fg && self.border_fg != 0 && self.border_phase != BorderPhase::FadeOut {
+                        tracked_border = Some(Rect {
+                            left: cur_er.left - 4,
+                            top: cur_er.top - 4,
+                            right: cur_er.right + 4,
+                            bottom: cur_er.bottom + 4,
+                        });
+                    }
+                    let h = m.hwnd as Hwnd;
+                    let mph = self.morph_pool.get(idx).map(|x| x.0).unwrap_or(null_mut());
+                    if unsafe { IsWindow(h) == 0 } {
+                        self.morph_cloaked.remove(&m.hwnd);
+                        if !mph.is_null() {
+                            unsafe { let _ = ShowWindow(mph, SW_HIDE); }
+                            if let Some((_, ref surf)) = self.morph_pool.get(idx) {
+                                surf.release_backing();
+                            }
+                        }
+                        continue;
+                    }
+                    if p >= 0.44 && p < 1.0 && !m.uncloaked {
+                        // Reveal live resized window behind morph overlay & verify actual size (re-syncing if async resize hadn't landed)
+                        unsafe {
+                            sync_place_morph_target(h, mph, m.to_wr, true);
+                        }
+                        m.uncloaked = true;
+                        self.morph_cloaked.remove(&m.hwnd);
+                    }
+                    if p < 1.0 {
+                        let fade = if p < 0.44 {
+                            1.0
+                        } else {
+                            (1.0 - ease_out_cubic(((p - 0.44) / 0.56).clamp(0.0, 1.0))).max(0.0)
+                        };
+                        if let Some((_, ref surf)) = self.morph_pool.get(idx) {
+                            if fade <= 0.02 {
+                                if !mph.is_null() { unsafe { let _ = ShowWindow(mph, SW_HIDE); } }
+                                surf.release_backing();
+                            } else if surf.begin(m.uw, m.uh) {
+                                crate::gpu::draw_bmp_rounded(
+                                    &m.bmp,
+                                    (cur_er.left - m.ux) as f32,
+                                    (cur_er.top - m.uy) as f32,
+                                    (cur_er.right - cur_er.left).max(1) as f32,
+                                    (cur_er.bottom - cur_er.top).max(1) as f32,
+                                    9.0,
+                                    fade,
+                                );
+                                surf.end();
+                            }
+                        }
+                    }
+                }
+                WM_SELF_MOVING.store(false, Ordering::Relaxed);
+            }
+
+            // Prepare border frame & region BEFORE atomic EndDeferWindowPos so border moves in exact same VSync frame as window!
+            if let Some(br) = tracked_border {
+                self.border_anim.cur = br;
+                self.border_anim.to = br;
+                self.border_anim.active = false;
+                if !self.border_hwnd.is_null() && !self.suppressed_hide {
+                    let bw = br.right - br.left;
+                    let bh = br.bottom - br.top;
+                    if bw >= 20 && bh >= 20 {
+                        self.prepare_border_surface(pal, bw, bh);
+                        batch.push((self.border_hwnd as isize, br, false));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let t_c0 = qpc_now_ms();
+                self.commit_window_rects_mode(&batch, false);
+                let t_c1 = qpc_now_ms();
+                let dt_commit = t_c1 - t_c0;
+                if self.anim_step_idx == 0 && dt_commit > 22.0 && p < 1.0 {
+                    self.anim_start_ms = (self.anim_start_ms + dt_commit - 16.67).min(t_c1);
+                }
+                now = t_c1;
+            }
+            self.anim_step_idx += 1;
+            if tracked_border.is_some() && !self.border_hwnd.is_null() && !self.suppressed_hide {
+                unsafe {
+                    if IsWindowVisible(self.border_hwnd) == 0 {
+                        let _ = ShowWindow(self.border_hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+            if p >= 1.0 {
+                let mut learned_min = false;
+                if !self.morphs.is_empty() {
+                    let done_m = std::mem::take(&mut self.morphs);
+                    WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                    for m in done_m {
+                        let h = m.hwnd as Hwnd;
+                        self.morph_cloaked.remove(&m.hwnd);
+                        if unsafe { IsWindow(h) != 0 } {
+                            let w = (m.to_wr.right - m.to_wr.left).max(100);
+                            let ht = (m.to_wr.bottom - m.to_wr.top).max(80);
+                            unsafe {
+                                let mut os_r = Rect::default();
+                                let needs_sync = !m.uncloaked
+                                    || GetWindowRect(h, &mut os_r) == 0
+                                    || (os_r.left - m.to_wr.left).abs() > 2
+                                    || (os_r.top - m.to_wr.top).abs() > 2
+                                    || (os_r.right - os_r.left - w).abs() > 2
+                                    || (os_r.bottom - os_r.top - ht).abs() > 2;
+                                if needs_sync {
+                                    sync_place_morph_target(h, null_mut(), m.to_wr, true);
+                                    let _ = RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                                }
+                                apply_rounded_corners(h);
+                                if m.is_ala { set_window_round_rgn(h, w, ht, 9); }
+                            }
+                            self.last_rects.insert(m.hwnd, m.to_wr);
+                            if self.record_actual_min_size(m.hwnd, m.to_wr) { learned_min = true; }
+                        }
+                        drop(m.bmp);
+                    }
+                    for (mph, surf) in &self.morph_pool {
+                        if !mph.is_null() { unsafe { let _ = ShowWindow(*mph, SW_HIDE); } }
+                        surf.release_backing();
+                    }
+                    WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                }
+                let done: Vec<(isize, Rect, bool)> = self.anim_list.iter().map(|i| (i.hwnd, i.to, i.size_applied)).collect();
+                for (hi, r, was_pure_slide) in &done {
+                    if !*was_pure_slide {
+                        unsafe {
+                            let h = *hi as Hwnd;
+                            let _ = PostMessageW(h, WM_EXITSIZEMOVE, 0, 0);
+                            let _ = RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                        }
+                    }
+                    if self.record_actual_min_size(*hi, *r) { learned_min = true; }
+                    if self.alacritty_wins.contains(hi) {
+                        set_window_round_rgn(*hi as Hwnd, (r.right - r.left).max(100), (r.bottom - r.top).max(80), 9);
+                    }
+                }
+                self.anim_list.clear();
+                self.animating = false;
+                if learned_min {
+                    let dl = if !self.suppressed_hide && cfg.position != BarPos::Left { 42 } else { 0 };
+                    self.apply_layout(cfg, dl, false);
+                } else if self.border_phase == BorderPhase::Idle {
+                    self.update_border_target(cfg, false);
+                } else if let Some((fg, target)) = self.live_border_target() {
+                    if fg == self.border_fg {
+                        self.border_anim.cur = target;
+                        self.border_anim.to = target;
+                        self.render_border(pal);
+                    }
+                }
+            } else {
+                need_more = true;
+            }
+        }
+
+        if self.border_phase == BorderPhase::FadeOut {
+            let bp = ((now - self.border_fade_ms) / 85.0).clamp(0.0, 1.0) as f32;
+            let e = ease_out_expo(bp);
+            let op = 1.0 - e;
+            let sc = 1.0 - 0.015 * e;
+            self.border_opacity = op;
+            let w = (self.border_anim.cur.right - self.border_anim.cur.left).max(20) as f32;
+            let h = (self.border_anim.cur.bottom - self.border_anim.cur.top).max(20) as f32;
+            if let Some(ref s) = self.border_surf {
+                s.set_transform(op, sc, w * 0.5, h * 0.5, 0.0, 0.0);
+            }
+            if bp >= 1.0 {
+                if let Some((fg, target)) = self.live_border_target() {
+                    self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: true };
+                    self.border_fg = fg;
+                    self.border_ws = self.active_ws;
+                    self.border_phase = BorderPhase::FadeIn;
+                    self.border_fade_ms = now;
+                    self.border_opacity = 0.0;
+                    self.render_border(pal);
+                    let nw = (target.right - target.left).max(20) as f32;
+                    let nh = (target.bottom - target.top).max(20) as f32;
+                    if let Some(ref s) = self.border_surf {
+                        s.set_transform(0.0, 0.985, nw * 0.5, nh * 0.5, 0.0, 0.0);
+                    }
+                    need_more = true;
+                } else {
+                    self.border_phase = BorderPhase::Idle;
+                    self.border_opacity = 0.0;
+                    self.border_fg = 0;
+                    self.border_anim.active = false;
+                    if !self.border_hwnd.is_null() {
+                        unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
+                        self.last_border_rgn_size = (0, 0);
+                    }
+                }
+            } else {
+                need_more = true;
+            }
+        } else if self.border_phase == BorderPhase::FadeIn {
+            let bp = ((now - self.border_fade_ms) / 135.0).clamp(0.0, 1.0) as f32;
+            let e = ease_out_expo(bp);
+            self.border_opacity = e;
+            let sc = 0.985 + 0.015 * e;
+            let w = (self.border_anim.cur.right - self.border_anim.cur.left).max(20) as f32;
+            let h = (self.border_anim.cur.bottom - self.border_anim.cur.top).max(20) as f32;
+            if let Some(ref s) = self.border_surf {
+                s.set_transform(e, sc, w * 0.5, h * 0.5, 0.0, 0.0);
+            }
+            if bp >= 1.0 {
+                self.border_opacity = 1.0;
+                self.border_phase = BorderPhase::Idle;
+                if let Some(ref s) = self.border_surf {
+                    s.set_transform(1.0, 1.0, w * 0.5, h * 0.5, 0.0, 0.0);
+                }
+                if self.border_anim.cur == self.border_anim.to {
+                    self.border_anim.active = false;
+                }
+            } else {
+                need_more = true;
+            }
+        } else if self.border_anim.active {
+            let bp = ((now - self.border_anim.start_ms) / ANIM_MS).clamp(0.0, 1.0) as f32;
+            let be = ease_out_expo(bp);
+            let r = Rect {
+                left: lerp_i32(self.border_anim.from.left, self.border_anim.to.left, be),
+                top: lerp_i32(self.border_anim.from.top, self.border_anim.to.top, be),
+                right: lerp_i32(self.border_anim.from.right, self.border_anim.to.right, be),
+                bottom: lerp_i32(self.border_anim.from.bottom, self.border_anim.to.bottom, be),
+            };
+            self.border_anim.cur = r;
+            self.render_border(pal);
+            if bp >= 1.0 {
+                self.border_anim.cur = self.border_anim.to;
+                self.border_anim.active = false;
+            } else {
+                need_more = true;
+            }
+        }
+
+        need_more
+    }
+
+    fn commit_window_rects(&self, rects: &[(isize, Rect)], force_size: bool) {
+        let batch: Vec<(isize, Rect, bool)> = rects.iter().map(|&(h, r)| (h, r, !force_size)).collect();
+        self.commit_window_rects_mode(&batch, false);
+    }
+
+    fn commit_window_rects_mode(&self, batch: &[(isize, Rect, bool)], async_pos: bool) {
+        if batch.is_empty() { return; }
+        unsafe {
+            WM_SELF_MOVING.store(true, Ordering::Relaxed);
+            for &(hi, _, _) in batch {
+                let h = hi as Hwnd;
+                if IsWindow(h) != 0 && IsZoomed(h) != 0 {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+            }
+            let hdwp = BeginDeferWindowPos(batch.len() as i32);
+            if !hdwp.is_null() {
+                let mut cur = hdwp;
+                for &(hi, r, no_size) in batch {
+                    let h = hi as Hwnd;
+                    if IsWindow(h) == 0 { continue; }
+                    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE;
+                    if no_size { fl |= SWP_NOSIZE; }
+                    if async_pos { fl |= SWP_ASYNCWINDOWPOS; }
+                    let next = DeferWindowPos(cur, h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
+                    if !next.is_null() { cur = next; }
+                }
+                let _ = EndDeferWindowPos(cur);
+            }
+            WM_SELF_MOVING.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn live_border_target(&self) -> Option<(isize, Rect)> {
+        if self.suppressed_hide { return None; }
+        let fg = unsafe { GetForegroundWindow() as isize };
+        let valid = fg != 0
+            && !is_caelestia_own_hwnd(fg as Hwnd)
+            && self.find_ws_for(fg) == Some(self.active_ws)
+            && unsafe { IsWindowVisible(fg as Hwnd) != 0 && IsIconic(fg as Hwnd) == 0 }
+            && (!is_window_cloaked(fg as Hwnd) || self.morph_cloaked.contains(&fg));
+        if !valid { return None; }
+        let mut r = Rect::default();
+        if self.animating {
+            if let Some(wr) = self.last_rects.get(&fg).copied() {
+                let pad = self.shadow_pad.get(&fg).copied().unwrap_or_default();
+                r = Rect {
+                    left: wr.left + pad.left,
+                    top: wr.top + pad.top,
+                    right: wr.right - pad.right,
+                    bottom: wr.bottom - pad.bottom,
+                };
+            }
+        }
+        if r.right - r.left <= 0 {
+            unsafe {
+                if DwmGetWindowAttribute(fg as Hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut Rect as *mut c_void, std::mem::size_of::<Rect>() as u32) != 0 {
+                    let _ = GetWindowRect(fg as Hwnd, &mut r);
+                }
+            }
+        }
+        if r.right - r.left < 60 || r.bottom - r.top < 60 { return None; }
+        Some((fg, Rect { left: r.left - 4, top: r.top - 4, right: r.right + 4, bottom: r.bottom + 4 }))
+    }
+
+    pub fn update_border_target(&mut self, cfg: &BarConfig, animate: bool) {
+        let pal = self.pal;
+        let live = self.live_border_target();
+
+        if !animate || !cfg.enable_animations {
+            if let Some((fg, target)) = live {
+                self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: false };
+                self.border_fg = fg;
+                self.border_ws = self.active_ws;
+                self.border_phase = BorderPhase::Idle;
+                self.border_opacity = 1.0;
+                self.render_border(pal);
+                let w = (target.right - target.left).max(20) as f32;
+                let h = (target.bottom - target.top).max(20) as f32;
+                if let Some(ref s) = self.border_surf { s.set_transform(1.0, 1.0, w * 0.5, h * 0.5, 0.0, 0.0); }
+            } else {
+                self.border_phase = BorderPhase::Idle;
+                self.border_opacity = 0.0;
+                self.border_fg = 0;
+                self.border_anim.active = false;
+                if !self.border_hwnd.is_null() {
+                    unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
+                    self.last_border_rgn_size = (0, 0);
+                }
+            }
+            return;
+        }
+
+        let switched = match live {
+            None => self.border_opacity > 0.05,
+            Some((fg, _)) => fg != self.border_fg || self.active_ws != self.border_ws || self.border_opacity <= 0.05,
+        };
+
+        if switched {
+            // Focus/workspace changed: fade out old border ONLY if old window still lives on active workspace;
+            // otherwise skip straight to FadeIn on extending/new window so border tracks immediately!
+            let old_alive = self.border_fg != 0
+                && self.active_ws == self.border_ws
+                && self.find_ws_for(self.border_fg) == Some(self.active_ws)
+                && unsafe { IsWindow(self.border_fg as Hwnd) != 0 && IsWindowVisible(self.border_fg as Hwnd) != 0 && IsIconic(self.border_fg as Hwnd) == 0 };
+            if old_alive && self.border_opacity > 0.05 && self.border_anim.cur.right - self.border_anim.cur.left > 0 {
+                if self.border_phase != BorderPhase::FadeOut {
+                    self.border_phase = BorderPhase::FadeOut;
+                    self.border_fade_ms = qpc_now_ms();
+                    self.border_anim.active = true;
+                }
+            } else if let Some((fg, target)) = live {
+                self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: true };
+                self.border_fg = fg;
+                self.border_ws = self.active_ws;
+                self.border_phase = BorderPhase::FadeIn;
+                self.border_fade_ms = qpc_now_ms();
+                self.border_opacity = 0.0;
+                self.render_border(pal);
+                let w = (target.right - target.left).max(20) as f32;
+                let h = (target.bottom - target.top).max(20) as f32;
+                if let Some(ref s) = self.border_surf { s.set_transform(0.0, 0.985, w * 0.5, h * 0.5, 0.0, 0.0); }
+            } else {
+                self.border_phase = BorderPhase::Idle;
+                self.border_opacity = 0.0;
+                self.border_fg = 0;
+                self.border_anim.active = false;
+                if !self.border_hwnd.is_null() {
+                    unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
+                    self.last_border_rgn_size = (0, 0);
+                }
+            }
+        } else if let Some((_, target)) = live {
+            // Same focused window moving/resizing (e.g. BSP layout or theme refresh)
+            if self.border_phase == BorderPhase::FadeOut {
+                // Reverted focus back to same window before FadeOut completed -> fade cleanly back in
+                self.border_phase = BorderPhase::FadeIn;
+                self.border_fade_ms = qpc_now_ms();
+                self.border_anim.active = true;
+            }
+            if !self.animating && self.border_phase == BorderPhase::Idle {
+                self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: false };
+                self.render_border(pal);
+                let w = (target.right - target.left).max(20) as f32;
+                let h = (target.bottom - target.top).max(20) as f32;
+                if let Some(ref s) = self.border_surf { s.set_transform(1.0, 1.0, w * 0.5, h * 0.5, 0.0, 0.0); }
+            } else if self.border_anim.to != target {
+                if self.border_phase == BorderPhase::FadeIn {
+                    self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: true };
+                    self.render_border(pal);
+                } else {
+                    self.border_anim = BorderAnim { from: self.border_anim.cur, cur: self.border_anim.cur, to: target, start_ms: qpc_now_ms(), active: true };
+                }
+            }
+        }
+    }
+
+    fn prepare_border_surface(&mut self, pal: Palette, w: i32, h: i32) {
+        if self.border_hwnd.is_null() || w < 20 || h < 20 { return; }
+        let need_rebuild = (w, h) != self.last_border_rgn_size || self.last_border_color != pal.primary;
+        if !need_rebuild { return; }
+        if (w, h) != self.last_border_rgn_size {
+            set_hollow_border_region(self.border_hwnd, w, h, 4, 13);
+            self.last_border_rgn_size = (w, h);
+        }
+        self.last_border_color = pal.primary;
+        if let Some(ref s) = self.border_surf {
+            if s.begin(w, h) {
+                stroke_round(1.25, 1.25, (w as f32 - 2.5).max(8.0), (h as f32 - 2.5).max(8.0), 11.0, 0x4200_0000 | pal.primary, 1.5);
+                stroke_round(2.5, 2.5, (w as f32 - 5.0).max(8.0), (h as f32 - 5.0).max(8.0), 9.5, 0xFF00_0000 | pal.primary, 2.0);
+                s.end();
+            }
+        }
+    }
+
+    pub fn render_border(&mut self, pal: Palette) {
+        if self.border_hwnd.is_null() || self.suppressed_hide { return; }
+        let r = self.border_anim.cur;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w < 20 || h < 20 { return; }
+        self.prepare_border_surface(pal, w, h);
+        unsafe {
+            let mut fl = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if POPUP_OPEN_FLAG.load(Ordering::Relaxed) || SWITCHER_OPEN_FLAG.load(Ordering::Relaxed) {
+                fl |= SWP_NOZORDER;
+            }
+            let _ = SetWindowPos(self.border_hwnd, HWND_TOPMOST, r.left, r.top, w, h, fl);
+        }
+    }
+
+    pub fn execute_action(&mut self, act: WmAction, cfg: &BarConfig, dock_reserve_left: i32) {
+        match act {
+            WmAction::FocusWs(wi) if wi < WS_COUNT => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                if self.active_ws == wi { return; }
+                let old_ws = self.active_ws;
+                let dir: i32 = if wi > old_ws { 1 } else { -1 };
+                self.active_ws = wi;
+                self.pending_swipe_dx = if cfg.enable_animations { dir * 56 } else { 0 };
+                self.apply_cloak_state();
+                self.apply_layout(cfg, dock_reserve_left, true);
+                if self.workspaces[wi].tree.is_none() && self.workspaces[wi].floating.is_empty() && self.workspaces[wi].tab_parked.is_empty() {
+                    self.scan_and_reconcile(cfg, dock_reserve_left, false);
+                }
+                if let Some(fh) = self.valid_ws_focus(wi) {
+                    self.workspaces[wi].focused = Some(fh);
+                    focus_hwnd_clean(fh as Hwnd);
+                } else {
+                    focus_desktop_clean();
+                }
+                self.update_border_target(cfg, cfg.enable_animations);
+            }
+            WmAction::CycleWs(delta) => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                let next = ((self.active_ws as i32 + delta).rem_euclid(WS_COUNT as i32)) as usize;
+                self.execute_action(WmAction::FocusWs(next), cfg, dock_reserve_left);
+            }
+            WmAction::MoveToWs(target_ws) if target_ws < WS_COUNT => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                if target_ws == self.active_ws { return; }
+                let fg = self.focused_managed_hwnd();
+                if let Some(hi) = fg {
+                    let was_float = self.workspaces[self.active_ws].floating.contains(&hi);
+                    self.remove_hwnd_everywhere(hi);
+                    let r = self.workspace_bounds(cfg, dock_reserve_left);
+                    self.insert_window_into_ws(target_ws, hi, r, self.uipi_blocked.contains(&hi) || was_float, true);
+                    self.workspaces[target_ws].focused = Some(hi);
+                    set_ws_prop(hi as Hwnd, target_ws);
+
+                    let cur_ws = self.active_ws;
+                    let next_fh = self.valid_ws_focus(cur_ws);
+                    self.workspaces[cur_ws].focused = next_fh;
+                    self.apply_cloak_state();
+                    self.apply_layout(cfg, dock_reserve_left, true);
+                    if let Some(nf) = next_fh {
+                        focus_hwnd_clean(nf as Hwnd);
+                    } else {
+                        focus_desktop_clean();
+                    }
+                    self.update_border_target(cfg, cfg.enable_animations);
+                }
+            }
+            WmAction::FocusDir(dir) => {
+                if let Some(nb) = self.find_neighbor(dir) {
+                    self.workspaces[self.active_ws].focused = Some(nb);
+                    if self.workspaces[self.active_ws].monocle {
+                        self.apply_cloak_state();
+                        self.apply_layout(cfg, dock_reserve_left, false);
+                    }
+                    focus_hwnd_clean(nb as Hwnd);
+                    self.update_border_target(cfg, true);
+                }
+            }
+            WmAction::MoveDir(dir) => {
+                if let (Some(cur), Some(nb)) = (self.focused_managed_hwnd(), self.find_neighbor(dir)) {
+                    if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                        t.swap_leaves(cur, nb);
+                        self.apply_layout(cfg, dock_reserve_left, true);
+                    }
+                }
+            }
+            WmAction::CycleFocus(delta) => {
+                let mut leaves = Vec::new();
+                if let Some(t) = &self.workspaces[self.active_ws].tree { t.collect_leaves(&mut leaves); }
+                if !leaves.is_empty() {
+                    let cur = self.focused_managed_hwnd().unwrap_or(leaves[0]);
+                    let idx = leaves.iter().position(|&h| h == cur).unwrap_or(0);
+                    let nxt = leaves[((idx as i32 + delta).rem_euclid(leaves.len() as i32)) as usize];
+                    self.workspaces[self.active_ws].focused = Some(nxt);
+                    if self.workspaces[self.active_ws].monocle {
+                        self.apply_cloak_state();
+                        self.apply_layout(cfg, dock_reserve_left, false);
+                    }
+                    focus_hwnd_clean(nxt as Hwnd);
+                    self.update_border_target(cfg, true);
+                }
+            }
+            WmAction::Promote => {
+                if let Some(cur) = self.focused_managed_hwnd() {
+                    if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                        t.promote(cur);
+                        self.apply_layout(cfg, dock_reserve_left, true);
+                    }
+                }
+            }
+            WmAction::FlipAxis(_axis) => {
+                let cur = self.focused_managed_hwnd();
+                if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                    t.flip_at(cur);
+                    self.apply_layout(cfg, dock_reserve_left, true);
+                }
+            }
+            WmAction::Resize(axis, delta) => {
+                if let Some(cur) = self.focused_managed_hwnd() {
+                    if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                        if t.resize_at(cur, axis, delta) {
+                            self.apply_layout(cfg, dock_reserve_left, false);
+                        }
+                    }
+                }
+            }
+            WmAction::ToggleFloat => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                if let Some(cur) = self.focused_managed_hwnd() {
+                    if self.uipi_blocked.contains(&cur) { return; }
+                    self.auto_floated.remove(&cur);
+                    let r = self.workspace_bounds(cfg, dock_reserve_left);
+                    let wi = self.active_ws;
+                    if let Some(pos) = self.workspaces[wi].floating.iter().position(|&h| h == cur) {
+                        self.workspaces[wi].floating.remove(pos);
+                        let _ = self.insert_window_into_ws(wi, cur, r, false, true);
+                    } else if let Some(t) = self.workspaces[wi].tree.take() {
+                        let ws = &mut self.workspaces[wi];
+                        ws.tree = t.remove(cur);
+                        ws.floating.push(cur);
+                        let mi = primary_monitor_info();
+                        let m = mi.rc_monitor;
+                        let fw = ((m.right - m.left) * 62 / 100).max(520);
+                        let fh = ((m.bottom - m.top) * 68 / 100).max(400);
+                        unsafe {
+                            let _ = SetWindowPos(cur as Hwnd, HWND_TOP, m.left + (m.right - m.left - fw) / 2, m.top + (m.bottom - m.top - fh) / 2, fw, fh, SWP_SHOWWINDOW);
+                        }
+                    }
+                    self.apply_layout(cfg, dock_reserve_left, true);
+                }
+            }
+            WmAction::ToggleMonocle => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                if let Some(fh) = self.focused_managed_hwnd() {
+                    self.workspaces[self.active_ws].focused = Some(fh);
+                }
+                self.workspaces[self.active_ws].monocle = !self.workspaces[self.active_ws].monocle;
+                self.apply_cloak_state();
+                self.apply_layout(cfg, dock_reserve_left, true);
+                if let Some(fh) = self.workspaces[self.active_ws].focused {
+                    focus_hwnd_clean(fh as Hwnd);
+                }
+                self.update_border_target(cfg, cfg.enable_animations);
+            }
+            WmAction::Retile => {
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                self.last_rects.clear();
+                self.scan_and_reconcile(cfg, dock_reserve_left, true);
+            }
+            WmAction::CloseFocused => {
+                let fg = self.focused_managed_hwnd().unwrap_or_else(|| unsafe { GetForegroundWindow() as isize });
+                if fg != 0 && !is_caelestia_own_hwnd(fg as Hwnd) {
+                    unsafe { let _ = PostMessageW(fg as Hwnd, WM_CLOSE, 0, 0); }
+                }
+            }
+            WmAction::MinimizeFocused => {
+                if let Some(cur) = self.focused_managed_hwnd() {
+                    self.minimized_ws.insert(cur, self.active_ws);
+                    unsafe { let _ = ShowWindowAsync(cur as Hwnd, SW_MINIMIZE); }
+                }
+            }
+            WmAction::FocusWs(_) | WmAction::MoveToWs(_) => {}
+        }
+    }
+
+    fn valid_ws_focus(&self, wi: usize) -> Option<isize> {
+        let ws = &self.workspaces[wi];
+        if let Some(f) = ws.focused {
+            if self.find_ws_for(f) == Some(wi) && unsafe { IsWindow(f as Hwnd) != 0 && IsIconic(f as Hwnd) == 0 } {
+                return Some(f);
+            }
+        }
+        if let Some(t) = &ws.tree {
+            let mut ls = Vec::new();
+            t.collect_leaves(&mut ls);
+            for h in ls {
+                if unsafe { IsWindow(h as Hwnd) != 0 && IsIconic(h as Hwnd) == 0 } {
+                    return Some(h);
+                }
+            }
+        }
+        for &h in &ws.floating {
+            if unsafe { IsWindow(h as Hwnd) != 0 && IsIconic(h as Hwnd) == 0 } {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    fn focused_managed_hwnd(&self) -> Option<isize> {
+        let fg = unsafe { GetForegroundWindow() as isize };
+        if self.find_ws_for(fg) == Some(self.active_ws) { return Some(fg); }
+        self.workspaces[self.active_ws].focused
+    }
+
+    fn remove_hwnd_everywhere(&mut self, hi: isize) {
+        for ws in &mut self.workspaces {
+            if let Some(t) = ws.tree.take() { ws.tree = t.remove(hi); }
+            ws.floating.retain(|&h| h != hi);
+            ws.tab_parked.retain(|&h| h != hi);
+            if ws.focused == Some(hi) { ws.focused = None; }
+        }
+    }
+
+    fn find_neighbor(&self, dir: Dir) -> Option<isize> {
+        let cur = self.focused_managed_hwnd()?;
+        let r0 = self.last_rects.get(&cur).copied()?;
+        let cx0 = (r0.left + r0.right) / 2;
+        let cy0 = (r0.top + r0.bottom) / 2;
+
+        let mut leaves = Vec::new();
+        if let Some(t) = &self.workspaces[self.active_ws].tree { t.collect_leaves(&mut leaves); }
+        let mut best: Option<(i32, isize)> = None;
+        for h in leaves {
+            if h == cur { continue; }
+            let Some(r1) = self.last_rects.get(&h) else { continue; };
+            let cx1 = (r1.left + r1.right) / 2;
+            let cy1 = (r1.top + r1.bottom) / 2;
+            let ok = match dir {
+                Dir::Left => cx1 < cx0,
+                Dir::Right => cx1 > cx0,
+                Dir::Up => cy1 < cy0,
+                Dir::Down => cy1 > cy0,
+            };
+            if ok {
+                let dx = (cx1 - cx0).abs();
+                let dy = (cy1 - cy0).abs();
+                let score = match dir {
+                    Dir::Left | Dir::Right => dx + dy * 2,
+                    Dir::Up | Dir::Down => dy + dx * 2,
+                };
+                if best.map(|(bs, _)| score < bs).unwrap_or(true) {
+                    best = Some((score, h));
+                }
+            }
+        }
+        best.map(|x| x.1)
+    }
+
+    pub fn collect_dock_apps(&self, same_ws_only: bool) -> Vec<DockAppInfo> {
+        let fg = unsafe { GetForegroundWindow() as isize };
+        let mut out = Vec::new();
+        let mut seen = HashMap::<isize, bool>::new();
+        let order: Vec<isize> = self.mru.clone();
+        let mut push_h = |hi: isize, wi: usize| {
+            if same_ws_only && wi != self.active_ws { return; }
+            if seen.insert(hi, true).is_some() { return; }
+            let h = hi as Hwnd;
+            if unsafe { IsWindow(h) == 0 } { return; }
+            let is_min = unsafe { IsIconic(h) != 0 };
+            let path = process_image_path(h);
+            let title = clean_window_title(&window_title(h), &path);
+            if !title.is_empty() {
+                out.push(DockAppInfo { hwnd: h, title, exe_path: path, ws_idx: wi, active: !is_min && hi == fg, minimized: is_min });
+            }
+        };
+        for &hi in &order {
+            if let Some(wi) = self.find_ws_for(hi).or_else(|| self.minimized_ws.get(&hi).copied()) {
+                push_h(hi, wi);
+            }
+        }
+        for wi in 0..WS_COUNT {
+            if let Some(t) = &self.workspaces[wi].tree {
+                let mut ls = Vec::new(); t.collect_leaves(&mut ls);
+                for hi in ls { push_h(hi, wi); }
+            }
+            for &hi in &self.workspaces[wi].floating { push_h(hi, wi); }
+            for &hi in &self.workspaces[wi].tab_parked { push_h(hi, wi); }
+        }
+        for (&hi, &wi) in &self.minimized_ws {
+            push_h(hi, wi);
+        }
+        out
+    }
+
+    pub fn sync_border_to_hwnd_live(&mut self, hi: isize, pal: Palette) -> bool {
+        if hi == 0 || self.animating || self.suppressed_hide || self.border_hwnd.is_null() {
+            return false;
+        }
+        let h = hi as Hwnd;
+        if unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 } {
+            return false;
+        }
+        let mut r = Rect::default();
+        unsafe {
+            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut Rect as *mut c_void, std::mem::size_of::<Rect>() as u32) != 0 {
+                if GetWindowRect(h, &mut r) == 0 { return false; }
+            }
+        }
+        if r.right - r.left < 60 || r.bottom - r.top < 60 { return false; }
+        let target = Rect { left: r.left - 4, top: r.top - 4, right: r.right + 4, bottom: r.bottom + 4 };
+        if target != self.border_anim.cur || self.border_fg != hi {
+            self.border_fg = hi;
+            self.border_ws = self.active_ws;
+            self.border_phase = BorderPhase::Idle;
+            self.border_opacity = 1.0;
+            self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: false };
+            self.render_border(pal);
+            let w = (target.right - target.left).max(20) as f32;
+            let ht = (target.bottom - target.top).max(20) as f32;
+            if let Some(ref s) = self.border_surf {
+                s.set_transform(1.0, 1.0, w * 0.5, ht * 0.5, 0.0, 0.0);
+            }
+        }
+        true
+    }
+
+    pub fn on_user_drag_end(&mut self, hi: isize, cfg: &BarConfig, dl: i32) {
+        if hi == 0 || self.find_ws_for(hi) != Some(self.active_ws) {
+            self.update_border_target(cfg, false);
+            return;
+        }
+        if self.workspaces[self.active_ws].floating.contains(&hi) {
+            let mut r = Rect::default();
+            if unsafe { GetWindowRect(hi as Hwnd, &mut r) != 0 } {
+                self.last_rects.insert(hi, r);
+            }
+            self.update_border_target(cfg, false);
+            return;
+        }
+        if !self.workspaces[self.active_ws].monocle {
+            let bounds = self.workspace_bounds(cfg, dl);
+            let mut pt = Point::default();
+            unsafe { let _ = GetCursorPos(&mut pt); }
+            let mut rects = Vec::new();
+            if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                t.compute_rects(bounds, &self.min_sizes, &mut rects);
+            }
+            let drop_target = rects.iter()
+                .find(|&&(oh, r)| oh != hi && pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom)
+                .map(|&(oh, _)| oh);
+            if let Some(other) = drop_target {
+                if let Some(ref mut t) = self.workspaces[self.active_ws].tree {
+                    t.swap_leaves(hi, other);
+                }
+            }
+            self.apply_layout(cfg, dl, true);
+        }
+        self.update_border_target(cfg, false);
+    }
+
+    pub fn focus_or_switch_to(&mut self, hwnd: Hwnd, cfg: &BarConfig, dock_reserve_left: i32) {
+        let hi = hwnd as isize;
+        let ws_target = self.find_ws_for(hi).or_else(|| self.minimized_ws.remove(&hi));
+        let mut need_layout = false;
+        if let Some(wi) = ws_target {
+            if wi != self.active_ws && (self.suppressed_hide || is_fullscreen_or_snip_active()) {
+                return;
+            }
+            if wi != self.active_ws {
+                self.execute_action(WmAction::FocusWs(wi), cfg, dock_reserve_left);
+            } else {
+                need_layout = true;
+            }
+            if self.workspaces[wi].tab_parked.contains(&hi) {
+                self.workspaces[wi].tab_parked.retain(|&h| h != hi);
+                self.monocle_parked.remove(&hi);
+                self.unhide_grace_until.insert(hi, qpc_now_ms() + 900.0);
+                let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                self.insert_window_into_ws(wi, hi, bounds, false, true);
+                self.apply_cloak_state();
+                need_layout = true;
+            } else if self.find_ws_for(hi).is_none() {
+                let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                self.insert_window_into_ws(wi, hi, bounds, false, true);
+                need_layout = true;
+            }
+            self.workspaces[wi].focused = Some(hi);
+        } else {
+            need_layout = true;
+        }
+        focus_hwnd_clean(hwnd);
+        if need_layout {
+            self.apply_layout(cfg, dock_reserve_left, true);
+        }
+        self.update_border_target(cfg, true);
+    }
+
+    pub fn focus_title_hint(&self) -> (String, String) {
+        let ws = &self.workspaces[self.active_ws];
+        let mode = if ws.monocle {
+            "MONOCLE".to_string()
+        } else if ws.tab_parked.is_empty() {
+            "BSP".to_string()
+        } else {
+            format!("BSP +{}", ws.tab_parked.len())
+        };
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() && !is_caelestia_own_hwnd(fg) {
+            let raw_t = window_title(fg);
+            let p = process_image_path(fg);
+            let proc_n = clean_proc_label(&p, &raw_t);
+            let full = clean_window_title(&raw_t, &p);
+            return (full, format!("{} • {}", proc_n, mode));
+        }
+        ("Desktop".to_string(), mode)
+    }
+}
+
+fn clean_proc_label(proc_path: &str, raw_title: &str) -> String {
+    let tl = raw_title.trim().to_ascii_lowercase();
+    if tl == "program manager" {
+        return "Desktop".to_string();
+    }
+    let fname = Path::new(proc_path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    match fname.as_str() {
+        "alacritty.exe" | "cmd.exe" | "windowsterminal.exe" | "wt.exe" => "Terminal".to_string(),
+        "powershell.exe" | "pwsh.exe" => "PowerShell".to_string(),
+        "explorer.exe" => if tl.is_empty() || tl == "program manager" { "Desktop".to_string() } else { "Files".to_string() },
+        "rustyfiles.exe" => "Files".to_string(),
+        _ => Path::new(proc_path).file_stem().and_then(|s| s.to_str()).unwrap_or("Desktop").to_string(),
+    }
+}
+
+pub fn clean_window_title(raw: &str, proc_path: &str) -> String {
+    let t = raw.trim();
+    let tl = t.to_ascii_lowercase();
+    let fname = Path::new(proc_path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+
+    if tl == "program manager" || (fname == "explorer.exe" && t.is_empty()) {
+        return "Desktop".to_string();
+    }
+
+    let (is_admin, inner) = if let Some(rest) = tl.strip_prefix("administrator:") {
+        let off = t.len() - rest.len();
+        (true, t[off..].trim())
+    } else {
+        (false, t)
+    };
+    let il = inner.to_ascii_lowercase();
+    let is_term_proc = matches!(fname.as_str(), "alacritty.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "windowsterminal.exe" | "wt.exe");
+
+    if is_term_proc
+        && (inner.is_empty()
+            || il == "alacritty"
+            || il == "command prompt"
+            || il == r"c:\windows\system32\cmd.exe"
+            || il == "cmd.exe"
+            || il.ends_with("\\alacritty-init.cmd")
+            || il.starts_with(r"c:\windows\system32\windowspowershell")
+            || il.starts_with(r"c:\program files\powershell")
+            || il == "windows powershell")
+    {
+        let base = if matches!(fname.as_str(), "powershell.exe" | "pwsh.exe") { "PowerShell" } else { "Terminal" };
+        return if is_admin { format!("{} (Admin)", base) } else { base.to_string() };
+    }
+
+    if is_term_proc {
+        if let Some(idx) = il.find("cmd.exe - ") {
+            let after = inner[idx + "cmd.exe - ".len()..].trim();
+            if after.is_empty() || after.to_ascii_lowercase().ends_with("\\alacritty-init.cmd") {
+                return if is_admin { "Terminal (Admin)".to_string() } else { "Terminal".to_string() };
+            }
+            return if is_admin { format!("{} (Admin)", after) } else { after.to_string() };
+        }
+    }
+
+    if t.is_empty() {
+        clean_proc_label(proc_path, raw)
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn focus_desktop_clean() {
+    unsafe {
+        let shell = GetShellWindow();
+        if !shell.is_null() {
+            let _ = SetForegroundWindow(shell);
+        }
+    }
+}
+
+pub fn focus_hwnd_clean(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    unsafe {
+        if IsIconic(hwnd) != 0 { let _ = ShowWindow(hwnd, SW_RESTORE); }
+        let _ = BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd) == 0 || GetForegroundWindow() != hwnd {
+            pulse_unassigned_vk();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, 1);
+            }
+        }
+    }
+}
+
+unsafe fn sync_place_morph_target(h: Hwnd, insert_after: Hwnd, r: Rect, allow_nosize: bool) {
+    let w = (r.right - r.left).max(100);
+    let ht = (r.bottom - r.top).max(80);
+    let mut cur = Rect::default();
+    let size_ok = allow_nosize
+        && GetWindowRect(h, &mut cur) != 0
+        && (cur.right - cur.left - w).abs() <= 2
+        && (cur.bottom - cur.top - ht).abs() <= 2;
+    let mut fl = SWP_NOACTIVATE;
+    if insert_after.is_null() {
+        fl |= SWP_NOZORDER;
+    }
+    if size_ok {
+        fl |= SWP_NOSIZE;
+    }
+    let _ = SetWindowPos(h, insert_after, r.left, r.top, w, ht, fl);
+}
+
+fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
+    (a as f32 + (b - a) as f32 * t).round() as i32
+}

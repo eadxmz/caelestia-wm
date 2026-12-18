@@ -1,0 +1,2465 @@
+#![windows_subsystem = "windows"]
+#![allow(dead_code, non_snake_case)]
+
+mod bar_ui;
+mod dock_ui;
+mod gpu;
+mod hooks;
+mod popups;
+mod smtc;
+mod sys;
+mod win32;
+mod wm;
+
+use std::collections::HashMap;
+use std::fs;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use bar_ui::{render_bar_gpu, BarRenderState, HitPill, PillKind};
+use dock_ui::{drawer_target_height, hit_test_dock, rail_target_height, render_dock_gpu, render_osd_gpu, render_switcher_gpu, DOCK_MARGIN_LEFT, DRAWER_W, RAIL_W};
+use gpu::{draw_wallpaper_transition, init_gpu, shutdown_gpu, GpuBmp, GpuSurface, IconCache};
+use hooks::{perform_ffm_hover, spawn_hooks_thread, stop_hooks_thread, ACT_CLOSE, ACT_CYCLE_NEXT, ACT_CYCLE_PREV, ACT_FLIP_H, ACT_FLIP_V, ACT_FOCUS_DOWN, ACT_FOCUS_LEFT, ACT_FOCUS_RIGHT, ACT_FOCUS_UP, ACT_FOCUS_WS_BASE, ACT_MINIMIZE, ACT_MOVE_DOWN, ACT_MOVE_LEFT, ACT_MOVE_RIGHT, ACT_MOVE_UP, ACT_MOVE_WS_BASE, ACT_OPEN_FILES, ACT_PROMOTE, ACT_RESIZE_H_DEC, ACT_RESIZE_H_INC, ACT_RESIZE_V_DEC, ACT_RESIZE_V_INC, ACT_RETILE, ACT_SNIP, ACT_TOGGLE_FLOAT, ACT_TOGGLE_MONOCLE};
+use popups::{popup_dimensions, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
+use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
+use sys::{activate_tray_item, apply_wallpaper, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filtered_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, query_bt_devices, query_wifi, read_audio, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_audio_mute, set_audio_pct, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, spawn_bt_toggle_dev, spawn_net_bt_refresh, spawn_toggle_radio, spawn_wifi_connect, spawn_wifi_disconnect, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
+use win32::*;
+use wm::{Dir, DockAppInfo, SplitAxis, WmAction, WmEngine, WM_SELF_MOVING, WS_COUNT};
+
+const TIMER_FAST_CLOCK: usize = 1;
+const TIMER_METRICS: usize = 2;
+const TIMER_NET_SLOW: usize = 3;
+const TIMER_WM_DEBOUNCE: usize = 5;
+const TIMER_HIDE_TRAY: usize = 7;
+const TIMER_FFM: usize = 8;
+const TIMER_STARTUP_DEFER: usize = 9;
+
+const TIMER_OUTSIDE_CLICK: usize = 12;
+
+const TIMER_DOCK_OUTSIDE: usize = 21;
+const TIMER_SW_ALT_GUARD: usize = 23;
+const TIMER_OSD_HIDE: usize = 24;
+
+static WALL_GEN: AtomicUsize = AtomicUsize::new(0);
+static WALL_TRANS_GEN: AtomicUsize = AtomicUsize::new(0);
+static WP_OS_DONE: AtomicBool = AtomicBool::new(true);
+static TIMER_1MS_ON: AtomicBool = AtomicBool::new(false);
+static APPBAR_REG: AtomicBool = AtomicBool::new(false);
+static VSYNC_PAIR: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static VSYNC_QUEUED: AtomicBool = AtomicBool::new(false);
+static VSYNC_STOP: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn vsync_pair() -> &'static (Mutex<bool>, Condvar) {
+    VSYNC_PAIR.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn spawn_vsync_thread() -> thread::JoinHandle<()> {
+    thread::spawn(|| {
+        let pair = vsync_pair();
+        let mut last_tick_ms = qpc_now_ms();
+        loop {
+            let mut active = match pair.0.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            while !*active && !VSYNC_STOP.load(Ordering::Relaxed) {
+                active = match pair.1.wait(active) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+            if VSYNC_STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            drop(active);
+
+            let _ = crate::gpu::wait_vblank();
+            let now = qpc_now_ms();
+            let el = now - last_tick_ms;
+            if el < 14.5 {
+                let rem = ((16.0 - el).ceil() as u64).clamp(1, 16);
+                thread::sleep(Duration::from_millis(rem));
+            }
+            last_tick_ms = qpc_now_ms();
+            if VSYNC_STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !mh.is_null() && !VSYNC_QUEUED.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    if PostMessageW(mh, WM_APP_VSYNC_TICK, 0, 0) == 0 {
+                        VSYNC_QUEUED.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn set_hires_timer(on: bool) {
+    let was = TIMER_1MS_ON.swap(on, Ordering::Relaxed);
+    if on && !was {
+        unsafe { let _ = timeBeginPeriod(1); }
+    } else if !on && was {
+        unsafe { let _ = timeEndPeriod(1); }
+    }
+}
+
+struct AppCtx {
+    cfg: BarConfig,
+    pal: Palette,
+    icons: IconCache,
+    media_art: MediaArtCache,
+    media: MediaSnapshot,
+    wm: WmEngine,
+
+    // Surfaces
+    bar_surf: GpuSurface,
+    pop_surf: GpuSurface,
+    dock_surf: GpuSurface,
+    sw_surf: GpuSurface,
+    osd_surf: GpuSurface,
+
+    // Bar state
+    bar_rect: Rect,
+    pills: Vec<HitPill>,
+    hover_pill: Option<PillKind>,
+    tracking_bar: bool,
+    ws_anim_pos: f32,
+    ws_anim_start: f32,
+    ws_anim_ms: f64,
+    active_title: String,
+    active_mode: String,
+    active_alt: bool,
+    suppressed_hide: bool,
+    user_drag_hwnd: isize,
+
+    // Clock & metrics
+    clock_str: String,
+    clock_alt_str: String,
+    clock_alt: bool,
+    year: i32,
+    month: i32,
+    day: i32,
+    view_year: i32,
+    view_month: i32,
+    prev_idle: u64,
+    prev_kern: u64,
+    prev_user: u64,
+    cpu_pct: u32,
+    ram_pct: u32,
+    ram_used_gb: f32,
+    ram_alt: bool,
+
+    // Audio / brightness / battery / net
+    vol_pct: u32,
+    vol_muted: bool,
+    bright_pct: Option<u32>,
+    high_perf: bool,
+    eye_warm: bool,
+    saved_gamma: Option<[u16; 768]>,
+    batt_present: bool,
+    batt_pct: u32,
+    batt_charging: bool,
+    batt_secs: u32,
+    batt_alt: bool,
+    wifi_connected: bool,
+    wifi_radio_on: bool,
+    wifi_ssid: String,
+    wifi_sig: u32,
+    wifi_alt: bool,
+    wifi_nets: Vec<NetItem>,
+    bt_radio_on: bool,
+    bt_devs: Vec<BtItem>,
+    net_status: String,
+    last_net_gen: usize,
+    last_drag_end_hwnd: isize,
+    last_drag_end_ms: f64,
+    tray_items: Vec<TrayItem>,
+
+    // Popup state
+    popup: PopupKind,
+    popup_rect: Rect,
+    popup_anchor: bar_ui::RectF,
+    popup_anim_ms: f64,
+    popup_closing: bool,
+    popup_animating: bool,
+    popup_w: i32,
+    popup_h: i32,
+    popup_hover: i32,
+    popup_focus_open_ms: f64,
+    slider_drag: u8,
+    search_query: String,
+    search_apps: Vec<AppEntry>,
+    search_sel: usize,
+    search_scroll: usize,
+    wallpapers: Vec<PathBuf>,
+    wp_thumbs: HashMap<usize, GpuBmp>,
+    wp_sel: usize,
+    wp_scroll_cur: f32,
+    wp_scroll_target: f32,
+    wp_scroll_start: f32,
+    wp_scroll_ms: f64,
+    wp_loading: bool,
+
+    // SideDock state
+    dock_open: bool,
+    dock_pinned: bool,
+    dock_cur_w: i32,
+    dock_cur_h: i32,
+    dock_target_h: i32,
+    dock_phase: u8, // 0=idle, 1=opening drawer, 2=closing drawer fade, 3=rail fade-in
+    dock_anim_ms: f64,
+    dock_hov_zone: i32,
+    dock_hov_item: i32,
+    dock_hov_close: bool,
+    dock_apps: Vec<DockAppInfo>,
+
+    // Switcher & OSD
+    sw_items: Vec<DockAppInfo>,
+    sw_sel: usize,
+    sw_sel_cur: f32,
+    sw_sel_start: f32,
+    sw_sel_ms: f64,
+    sw_visible: bool,
+    sw_anim_ms: f64,
+    sw_animating: bool,
+    osd_is_vol: bool,
+    osd_pct: u32,
+    osd_pct_cur: f32,
+    osd_pct_start: f32,
+    osd_fill_ms: f64,
+    osd_muted: bool,
+    osd_anim_ms: f64,
+    osd_phase: u8, // 0=idle, 1=opening, 2=closing
+    osd_animating: bool,
+
+    // Smooth GPU Wallpaper Transitions (5 shader-free D2D geometric modes + 2-phase settle dissolve)
+    wp_trans_surf: GpuSurface,
+    wp_old_bmp: Option<GpuBmp>,
+    wp_new_bmp: Option<GpuBmp>,
+    wp_trans_ms: f64,
+    wp_os_done_ms: f64,
+    wp_fade_ms: f64,
+    wp_fade_phase: u8,
+    wp_trans_origin: (f32, f32),
+    wp_pending_path: Option<PathBuf>,
+    wp_trans_mode: i32,
+}
+
+fn any_anim_active(c: &AppCtx) -> bool {
+    c.wm.animating
+        || c.wm.border_anim.active
+        || c.wp_pending_path.is_some()
+        || c.dock_phase != 0
+        || c.popup_animating
+        || c.sw_animating
+        || c.osd_animating
+        || c.user_drag_hwnd != 0
+        || (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004
+        || (c.popup == PopupKind::Wallpapers && (c.wp_scroll_cur - c.wp_scroll_target).abs() > 0.002)
+}
+
+fn refresh_hires_timer(c: &AppCtx) {
+    let active = any_anim_active(c);
+    set_hires_timer(active);
+    let pair = vsync_pair();
+    if let Ok(mut g) = pair.0.lock() {
+        if *g != active {
+            *g = active;
+            if active {
+                pair.1.notify_one();
+            }
+        }
+    }
+}
+
+fn sync_ws_pill_anim(c: &mut AppCtx, old_ws: usize) {
+    if c.wm.active_ws != old_ws {
+        c.ws_anim_start = c.ws_anim_pos;
+        c.ws_anim_ms = qpc_now_ms();
+        refresh_hires_timer(c);
+    }
+}
+
+static mut CTX_PTR: *mut AppCtx = null_mut();
+
+#[inline]
+fn ctx_mut() -> &'static mut AppCtx {
+    unsafe { &mut *CTX_PTR }
+}
+
+fn update_clock(c: &mut AppCtx) {
+    let mut st: SystemTime = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut st); }
+    let h24 = st.w_hour;
+    let ap = if h24 >= 12 { "PM" } else { "AM" };
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
+    c.clock_str = format!("{}:{:02} {}", h12, st.w_minute, ap);
+    let dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let mons = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let dn = dows.get(st.w_day_of_week as usize).copied().unwrap_or("");
+    let mn = mons.get(st.w_month as usize).copied().unwrap_or("");
+    c.clock_alt_str = format!("{} {} {}", dn, mn, st.w_day);
+    c.year = st.w_year as i32;
+    c.month = st.w_month as i32;
+    c.day = st.w_day as i32;
+}
+
+fn update_metrics(c: &mut AppCtx) {
+    c.cpu_pct = sample_cpu(&mut c.prev_idle, &mut c.prev_kern, &mut c.prev_user);
+    let (rp, ug, _) = sample_ram();
+    c.ram_pct = rp;
+    c.ram_used_gb = ug;
+    let (bp, bpct, bch, bsec) = sample_battery();
+    c.batt_present = bp;
+    c.batt_pct = bpct;
+    c.batt_charging = bch;
+    c.batt_secs = bsec;
+    c.bright_pct = read_brightness();
+    c.high_perf = is_high_perf_plan();
+}
+
+fn update_net_bt(c: &mut AppCtx) {
+    let (wc, ssid, sig, nets) = query_wifi();
+    c.wifi_connected = wc;
+    c.wifi_ssid = ssid;
+    c.wifi_sig = sig;
+    c.wifi_nets = nets;
+    c.bt_devs = query_bt_devices();
+}
+
+fn dock_reserve_left(c: &AppCtx) -> i32 {
+    if c.cfg.position == BarPos::Left { 0 } else { DOCK_MARGIN_LEFT + RAIL_W + 6 }
+}
+
+fn apply_work_area(cfg: &BarConfig) {
+    let bar = BAR_HWND.load(Ordering::Relaxed) as Hwnd;
+    if bar.is_null() { return; }
+    let mi = primary_monitor_info();
+    let mon = mi.rc_monitor;
+    let h_res = cfg.thickness + cfg.outer_margin * 2;
+    let v_res = 48 + cfg.outer_margin * 2;
+    let desired = match cfg.position {
+        BarPos::Top => Rect { left: mon.left, top: mon.top + h_res, right: mon.right, bottom: mon.bottom },
+        BarPos::Bottom => Rect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.bottom - h_res },
+        BarPos::Left => Rect { left: mon.left + v_res, top: mon.top, right: mon.right, bottom: mon.bottom },
+        BarPos::Right => Rect { left: mon.left, top: mon.top, right: mon.right - v_res, bottom: mon.bottom },
+    };
+    if mi.rc_work == desired { return; }
+    let (edge, rc) = match cfg.position {
+        BarPos::Top => (ABE_TOP, Rect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.top + h_res }),
+        BarPos::Bottom => (ABE_BOTTOM, Rect { left: mon.left, top: mon.bottom - h_res, right: mon.right, bottom: mon.bottom }),
+        BarPos::Left => (ABE_LEFT, Rect { left: mon.left, top: mon.top, right: mon.left + v_res, bottom: mon.bottom }),
+        BarPos::Right => (ABE_RIGHT, Rect { left: mon.right - v_res, top: mon.top, right: mon.right, bottom: mon.bottom }),
+    };
+    unsafe {
+        let mut abd = AppBarData {
+            cb_size: size_of::<AppBarData>() as u32,
+            h_wnd: bar, u_callback_message: WM_APP_APPBAR, u_edge: edge, rc, l_param: 0,
+        };
+        if !APPBAR_REG.swap(true, Ordering::Relaxed) {
+            let _ = SHAppBarMessage(ABM_NEW, &mut abd);
+        }
+        let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        match cfg.position {
+            BarPos::Top => abd.rc.bottom = abd.rc.top + h_res,
+            BarPos::Bottom => abd.rc.top = abd.rc.bottom - h_res,
+            BarPos::Left => abd.rc.right = abd.rc.left + v_res,
+            BarPos::Right => abd.rc.left = abd.rc.right - v_res,
+        }
+        let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+        hide_native_taskbar_quick();
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() { let _ = SetTimer(mh, TIMER_HIDE_TRAY, 180, null_mut()); }
+    }
+}
+
+fn unregister_appbar() {
+    let bar = BAR_HWND.load(Ordering::Relaxed) as Hwnd;
+    if bar.is_null() || !APPBAR_REG.swap(false, Ordering::Relaxed) { return; }
+    unsafe {
+        let mut abd = AppBarData {
+            cb_size: size_of::<AppBarData>() as u32,
+            h_wnd: bar, u_callback_message: WM_APP_APPBAR, u_edge: ABE_TOP, rc: Rect::default(), l_param: 0,
+        };
+        let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+}
+
+fn check_fullscreen_snip(c: &mut AppCtx) {
+    let fs = is_fullscreen_or_snip_active();
+    if c.suppressed_hide == fs { return; }
+    c.suppressed_hide = fs;
+    c.wm.suppressed_hide = fs;
+    let bar = BAR_HWND.load(Ordering::Relaxed) as Hwnd;
+    let dock = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
+    let border = BORDER_HWND.load(Ordering::Relaxed) as Hwnd;
+    if fs { close_popup(); }
+    unsafe {
+        let cmd = if fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
+        if !bar.is_null() { let _ = ShowWindow(bar, cmd); }
+        if !dock.is_null() { let _ = ShowWindow(dock, cmd); }
+        if !border.is_null() && fs { let _ = ShowWindow(border, SW_HIDE); }
+    }
+    if !fs {
+        let cfg = c.cfg.clone();
+        let dl = dock_reserve_left(c);
+        c.wm.scan_and_reconcile(&cfg, dl, true);
+        render_bar();
+        render_dock();
+        c.wm.update_border_target(&cfg, false);
+    }
+}
+
+fn render_bar() {
+    let hwnd = BAR_HWND.load(Ordering::Relaxed) as Hwnd;
+    if hwnd.is_null() { return; }
+    let c = ctx_mut();
+    if c.suppressed_hide { return; }
+
+    let mi = primary_monitor_info();
+    let mon = mi.rc_monitor;
+    let m = c.cfg.outer_margin;
+    let (bx, by, bw, bh) = if !c.cfg.position.is_vert() {
+        let bw = (mon.right - mon.left - m * 4).max(400);
+        let bh = c.cfg.thickness;
+        let bx = mon.left + m * 2;
+        let by = if c.cfg.position == BarPos::Top { mon.top + m } else { mon.bottom - m - bh };
+        (bx, by, bw, bh)
+    } else {
+        let bw = 48;
+        let bh = (mon.bottom - mon.top - m * 2).max(400);
+        let bx = if c.cfg.position == BarPos::Left { mon.left + m } else { mon.right - m - bw };
+        let by = mon.top + m;
+        (bx, by, bw, bh)
+    };
+    c.bar_rect = Rect { left: bx, top: by, right: bx + bw, bottom: by + bh };
+    unsafe {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE);
+    }
+
+    let ws_pop = c.wm.workspace_populated();
+    let (atitle, amode) = c.wm.focus_title_hint();
+    c.active_title = atitle;
+    c.active_mode = amode;
+    let bt_cnt = c.bt_devs.iter().filter(|d| d.connected).count();
+
+    render_bar_gpu(
+        &c.bar_surf,
+        bw,
+        bh,
+        BarRenderState {
+            cfg: &c.cfg,
+            pal: c.pal,
+            hover: c.hover_pill,
+            popup_open_tray: c.popup == PopupKind::Tray,
+            active_ws: c.wm.active_ws,
+            ws_anim_pos: c.ws_anim_pos,
+            ws_populated: ws_pop,
+            active_title: &c.active_title,
+            active_mode: &c.active_mode,
+            active_alt: c.active_alt,
+            clock_str: &c.clock_str,
+            clock_alt_str: &c.clock_alt_str,
+            clock_alt: c.clock_alt,
+            media: &c.media,
+            media_art: &mut c.media_art,
+            tray_items: &c.tray_items,
+            cpu_pct: c.cpu_pct,
+            ram_pct: c.ram_pct,
+            ram_used_gb: c.ram_used_gb,
+            ram_alt: c.ram_alt,
+            vol_pct: c.vol_pct,
+            vol_muted: c.vol_muted,
+            wifi_connected: c.wifi_connected,
+            wifi_radio_on: c.wifi_radio_on,
+            wifi_ssid: &c.wifi_ssid,
+            wifi_sig: c.wifi_sig,
+            wifi_alt: c.wifi_alt,
+            bt_radio_on: c.bt_radio_on,
+            bt_connected_cnt: bt_cnt,
+            batt_present: c.batt_present,
+            batt_pct: c.batt_pct,
+            batt_charging: c.batt_charging,
+            batt_secs: c.batt_secs,
+            batt_alt: c.batt_alt,
+        },
+        &mut c.pills,
+    );
+}
+
+fn render_dock() {
+    let hwnd = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
+    if hwnd.is_null() { return; }
+    let c = ctx_mut();
+    if c.suppressed_hide { return; }
+    let w = c.dock_cur_w;
+    let h = c.dock_cur_h;
+    let mi = primary_monitor_info();
+    let mon = mi.rc_monitor;
+    let mut top = mon.top + (mon.bottom - mon.top - h) / 2;
+    let min_top = if c.cfg.position == BarPos::Top { c.cfg.thickness + c.cfg.outer_margin + 10 } else { 14 };
+    if top < min_top { top = min_top; }
+    let left = if c.cfg.position == BarPos::Left { mon.left + 48 + c.cfg.outer_margin * 2 } else { mon.left + DOCK_MARGIN_LEFT };
+    unsafe {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, left, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    let monocle = c.wm.workspaces[c.wm.active_ws].monocle;
+    render_dock_gpu(
+        &c.dock_surf, w, h, c.pal, c.wm.active_ws, c.high_perf, c.eye_warm, monocle, c.dock_pinned,
+        c.dock_hov_zone, c.dock_hov_item, c.dock_hov_close, &c.dock_apps, &mut c.icons,
+    );
+}
+
+fn set_dock_open(open: bool) {
+    let c = ctx_mut();
+    if c.dock_open == open { return; }
+    c.dock_open = open;
+    DRAWER_OPEN_FLAG.store(open, Ordering::Relaxed);
+    c.dock_apps = c.wm.collect_dock_apps(false);
+    let dock = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !c.cfg.enable_animations || dock.is_null() {
+        c.dock_phase = 0;
+        c.dock_cur_w = if open { DRAWER_W } else { RAIL_W };
+        c.dock_target_h = if open { drawer_target_height(c.dock_apps.len()) } else { rail_target_height(c.dock_apps.len()) };
+        c.dock_cur_h = c.dock_target_h;
+        render_dock();
+        c.dock_surf.set_transform(1.0, 1.0, 0.0, c.dock_cur_h as f32 * 0.5, 0.0, 0.0);
+        if !dock.is_null() {
+            unsafe {
+                if open { let _ = SetTimer(dock, TIMER_DOCK_OUTSIDE, 60, null_mut()); } else { let _ = KillTimer(dock, TIMER_DOCK_OUTSIDE); }
+            }
+        }
+        return;
+    }
+
+    c.dock_anim_ms = qpc_now_ms();
+    if open {
+        // Zero-redraw DirectComposition GPU drawer slide-in
+        c.dock_phase = 1;
+        c.dock_cur_w = DRAWER_W;
+        c.dock_target_h = drawer_target_height(c.dock_apps.len());
+        c.dock_cur_h = c.dock_target_h;
+        render_dock();
+        c.dock_surf.set_transform(0.08, 0.92, 0.0, c.dock_cur_h as f32 * 0.5, -24.0, 0.0);
+    } else {
+        // Keep drawer texture warm and slide/fade it out before rail snap-in
+        c.dock_phase = 2;
+    }
+    refresh_hires_timer(c);
+    unsafe {
+        if open {
+            let _ = SetTimer(dock, TIMER_DOCK_OUTSIDE, 60, null_mut());
+        } else {
+            let _ = KillTimer(dock, TIMER_DOCK_OUTSIDE);
+        }
+    }
+}
+
+fn compute_popup_rect(c: &AppCtx, pw: i32, ph: i32) -> Rect {
+    let mi = primary_monitor_info();
+    let mon = mi.rc_monitor;
+    if c.popup == PopupKind::Wallpapers {
+        return Rect { left: mon.left, top: mon.top + (mon.bottom - mon.top - ph) / 2, right: mon.left + pw, bottom: mon.top + (mon.bottom - mon.top + ph) / 2 };
+    }
+    let br = c.bar_rect;
+    let ax = br.left + c.popup_anchor.x.round() as i32;
+    let ay = br.top + c.popup_anchor.y.round() as i32;
+    let ah = c.popup_anchor.h.round() as i32;
+    let gap = 7;
+    let (mut px, mut py) = match c.cfg.position {
+        BarPos::Top => (if c.popup == PopupKind::Search { mon.left + (mon.right - mon.left - pw) / 2 } else { ax }, br.bottom + gap),
+        BarPos::Bottom => (if c.popup == PopupKind::Search { mon.left + (mon.right - mon.left - pw) / 2 } else { ax }, br.top - gap - ph),
+        BarPos::Left => (br.right + gap, ay + (ah - ph) / 2),
+        BarPos::Right => (br.left - gap - pw, ay + (ah - ph) / 2),
+    };
+    px = px.clamp(mon.left + 8, (mon.right - pw - 8).max(mon.left + 8));
+    py = py.clamp(mon.top + 8, (mon.bottom - ph - 8).max(mon.top + 8));
+    Rect { left: px, top: py, right: px + pw, bottom: py + ph }
+}
+
+fn render_popup() {
+    let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
+    if pop.is_null() { return; }
+    let c = ctx_mut();
+    if c.popup == PopupKind::None { return; }
+    let (pw, ph) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), c.tray_items.iter().filter(|it| !it.hidden).count());
+    c.popup_w = pw;
+    c.popup_h = ph;
+    let r = compute_popup_rect(c, pw, ph);
+    c.popup_rect = r;
+    unsafe {
+        let _ = SetWindowPos(pop, HWND_TOPMOST, r.left, r.top, pw, ph, SWP_NOACTIVATE);
+    }
+    render_popup_gpu(
+        &c.pop_surf,
+        PopupRenderState {
+            kind: c.popup,
+            pw,
+            ph,
+            cfg: &c.cfg,
+            pal: c.pal,
+            hover: c.popup_hover,
+            search_query: &c.search_query,
+            search_apps: &c.search_apps,
+            search_sel: c.search_sel,
+            search_scroll: c.search_scroll,
+            wallpapers: &c.wallpapers,
+            wp_thumbs: &c.wp_thumbs,
+            wp_sel: c.wp_sel,
+            wp_scroll_cur: c.wp_scroll_cur,
+            year: c.year,
+            month: c.month,
+            day: c.day,
+            view_year: c.view_year,
+            view_month: c.view_month,
+            media: &c.media,
+            media_art: &mut c.media_art,
+            vol_pct: c.vol_pct,
+            vol_muted: c.vol_muted,
+            bright_pct: c.bright_pct,
+            wifi_connected: c.wifi_connected,
+            wifi_radio_on: c.wifi_radio_on,
+            wifi_ssid: &c.wifi_ssid,
+            wifi_sig: c.wifi_sig,
+            wifi_nets: &c.wifi_nets,
+            bt_radio_on: c.bt_radio_on,
+            bt_devs: &c.bt_devs,
+            net_status: &c.net_status,
+            tray_items: &c.tray_items,
+            high_perf: c.high_perf,
+            eye_warm: c.eye_warm,
+            icons: &mut c.icons,
+        },
+    );
+}
+
+fn finish_close_popup(c: &mut AppCtx) {
+    WALL_GEN.fetch_add(1, Ordering::Relaxed);
+    c.popup = PopupKind::None;
+    c.popup_closing = false;
+    c.popup_animating = false;
+    POPUP_OPEN_FLAG.store(false, Ordering::Relaxed);
+    c.popup_hover = -1;
+    c.slider_drag = 0;
+    c.wp_thumbs.clear();
+    c.wp_loading = false;
+    let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !pop.is_null() {
+        unsafe {
+            let _ = KillTimer(pop, TIMER_OUTSIDE_CLICK);
+            let _ = ShowWindow(pop, SW_HIDE);
+        }
+    }
+    c.pop_surf.release_backing();
+    refresh_hires_timer(c);
+    render_bar();
+}
+
+fn close_popup() {
+    let c = ctx_mut();
+    if c.popup == PopupKind::None || c.popup_closing { return; }
+    let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
+    if c.cfg.enable_animations && !pop.is_null() {
+        WALL_GEN.fetch_add(1, Ordering::Relaxed);
+        c.popup_closing = true;
+        c.popup_animating = true;
+        c.popup_anim_ms = qpc_now_ms();
+        c.slider_drag = 0;
+        refresh_hires_timer(c);
+        unsafe {
+            let _ = KillTimer(pop, TIMER_OUTSIDE_CLICK);
+        }
+    } else {
+        finish_close_popup(c);
+    }
+}
+
+fn find_anchor(c: &AppCtx, kind: PillKind) -> bar_ui::RectF {
+    for p in &c.pills {
+        if p.kind == kind { return p.group; }
+    }
+    bar_ui::RectF { x: 8.0, y: 0.0, w: 34.0, h: 34.0 }
+}
+
+fn open_popup(kind: PopupKind, anchor_override: Option<bar_ui::RectF>) {
+    let c = ctx_mut();
+    if c.popup == kind && !c.popup_closing { close_popup(); return; }
+    WALL_GEN.fetch_add(1, Ordering::Relaxed);
+    c.wp_thumbs.clear();
+    c.wp_loading = false;
+    c.popup_closing = false;
+    c.popup = kind;
+    POPUP_OPEN_FLAG.store(true, Ordering::Relaxed);
+    c.popup_hover = -1;
+    c.slider_drag = 0;
+    c.popup_anchor = anchor_override.unwrap_or_else(|| match kind {
+        PopupKind::Home => find_anchor(c, PillKind::Home),
+        PopupKind::Search => find_anchor(c, PillKind::Search),
+        PopupKind::Wallpapers => find_anchor(c, PillKind::Walls),
+        PopupKind::Calendar => find_anchor(c, PillKind::Clock),
+        PopupKind::Media => find_anchor(c, PillKind::MediaOpen),
+        PopupKind::Volume => find_anchor(c, PillKind::Volume),
+        PopupKind::Wifi => find_anchor(c, PillKind::Wifi),
+        PopupKind::Bluetooth => find_anchor(c, PillKind::Bt),
+        PopupKind::ControlCenter => find_anchor(c, PillKind::Ctrl),
+        PopupKind::Power => find_anchor(c, PillKind::Power),
+        PopupKind::Tray => find_anchor(c, PillKind::Tray),
+        PopupKind::None => bar_ui::RectF { x: 0.0, y: 0.0, w: 34.0, h: 34.0 },
+    });
+
+    match kind {
+        PopupKind::Calendar => { c.view_year = c.year; c.view_month = c.month; }
+        PopupKind::Search => {
+            c.search_query.clear(); c.search_sel = 0; c.search_scroll = 0;
+            if c.search_apps.is_empty() {
+                c.search_apps = index_apps();
+                spawn_apps_cache_refresh();
+            }
+        }
+        PopupKind::Wallpapers => {
+            c.wallpapers = scan_wallpapers();
+            if !c.wallpapers.is_empty() {
+                c.wp_sel = c.wp_sel.min(c.wallpapers.len() - 1);
+                c.wp_scroll_cur = c.wp_sel as f32;
+                c.wp_scroll_target = c.wp_sel as f32;
+            }
+            let cdir = wall_cache_dir();
+            let _ = fs::create_dir_all(&cdir);
+            let mut missing = Vec::new();
+            for (idx, p) in c.wallpapers.iter().enumerate() {
+                let cp = cdir.join(format!("{}_224.bgra", wall_cache_key(p)));
+                if let Ok(bytes) = fs::read(&cp) {
+                    if bytes.len() == 224 * 136 * 4 {
+                        if let Some(bmp) = GpuBmp::from_pbgra(&bytes, 224, 136) {
+                            c.wp_thumbs.insert(idx, bmp);
+                            continue;
+                        }
+                    }
+                }
+                missing.push((idx, p.clone(), cp));
+            }
+            if !missing.is_empty() && !c.wp_loading {
+                c.wp_loading = true;
+                let gen = WALL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+                thread::spawn(move || {
+                    for (idx, p, cp) in missing {
+                        if WALL_GEN.load(Ordering::Relaxed) != gen { break; }
+                        if let Some(pix) = decode_wall_thumb_bytes(&p) {
+                            let _ = fs::write(&cp, &pix);
+                            let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
+                            if WALL_GEN.load(Ordering::Relaxed) != gen || pop.is_null() { break; }
+                            let bx = Box::into_raw(Box::new((idx, pix)));
+                            unsafe {
+                                if PostMessageW(pop, WM_APP_WALL_READY, gen, bx as isize) == 0 {
+                                    drop(Box::from_raw(bx));
+                                    break;
+                                }
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
+        }
+        PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::ControlCenter => {
+            c.net_status.clear();
+            if c.wifi_nets.is_empty() && c.bt_devs.is_empty() {
+                update_net_bt(c);
+            }
+            spawn_net_bt_refresh(false, None);
+        }
+        PopupKind::Tray => refresh_tray_items(&mut c.tray_items),
+        _ => {}
+    }
+
+    let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !pop.is_null() {
+        unsafe {
+            let needs_focus = matches!(kind, PopupKind::Search | PopupKind::Wallpapers);
+            let ex = GetWindowLongW(pop, GWL_EXSTYLE) as u32;
+            let new_ex = if needs_focus { ex & !WS_EX_NOACTIVATE } else { ex | WS_EX_NOACTIVATE };
+            let _ = SetWindowLongW(pop, GWL_EXSTYLE, new_ex as i32);
+            let _ = SetWindowPos(pop, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+            if needs_focus { c.popup_focus_open_ms = qpc_now_ms(); }
+            render_popup();
+            if c.cfg.enable_animations {
+                let dy = if c.cfg.position == BarPos::Bottom { 12.0 } else { -12.0 };
+                c.pop_surf.set_transform(0.02, 0.93, c.popup_w as f32 * 0.5, c.popup_h as f32 * 0.5, 0.0, dy);
+                c.popup_anim_ms = qpc_now_ms();
+                c.popup_animating = true;
+                refresh_hires_timer(c);
+            } else {
+                c.popup_animating = false;
+                c.pop_surf.set_transform(1.0, 1.0, c.popup_w as f32 * 0.5, c.popup_h as f32 * 0.5, 0.0, 0.0);
+            }
+            let _ = ShowWindow(pop, if needs_focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if needs_focus {
+                let _ = BringWindowToTop(pop);
+                if SetForegroundWindow(pop) == 0 || GetForegroundWindow() != pop {
+                    pulse_unassigned_vk();
+                    let _ = BringWindowToTop(pop);
+                    let _ = SetForegroundWindow(pop);
+                }
+                let _ = SetActiveWindow(pop);
+                let _ = SetFocus(pop);
+            }
+            let _ = SetTimer(pop, TIMER_OUTSIDE_CLICK, 45, null_mut());
+        }
+    }
+    render_bar();
+}
+
+fn show_osd(is_vol: bool, pct: u32, muted: bool) {
+    let osd = OSD_HWND.load(Ordering::Relaxed) as Hwnd;
+    if osd.is_null() { return; }
+    let c = ctx_mut();
+    let was_open = unsafe { IsWindowVisible(osd) != 0 } && c.osd_phase != 2;
+    let now = qpc_now_ms();
+    if !was_open {
+        c.osd_pct_cur = pct as f32;
+        c.osd_pct_start = pct as f32;
+        c.osd_anim_ms = now;
+        c.osd_phase = 1;
+    } else {
+        c.osd_pct_start = c.osd_pct_cur;
+        c.osd_phase = if c.osd_phase == 1 { 1 } else { 0 };
+    }
+    c.osd_is_vol = is_vol;
+    c.osd_pct = pct;
+    c.osd_muted = muted;
+    c.osd_fill_ms = now;
+    let mi = primary_monitor_info();
+    let m = mi.rc_monitor;
+    let (w, h) = (250, 40);
+    let x = m.left + (m.right - m.left - w) / 2;
+    let y = m.bottom - h - 26;
+    unsafe {
+        let _ = SetWindowPos(osd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetTimer(osd, TIMER_OSD_HIDE, 1400, null_mut());
+    }
+    render_osd_gpu(&c.osd_surf, w, h, c.pal, is_vol, pct, c.osd_pct_cur, muted);
+    if c.cfg.enable_animations {
+        if !was_open {
+            c.osd_surf.set_transform(0.10, 0.93, w as f32 * 0.5, h as f32 * 0.5, 0.0, 10.0);
+        }
+        c.osd_animating = true;
+        refresh_hires_timer(c);
+    } else {
+        c.osd_phase = 0;
+        c.osd_animating = false;
+        c.osd_surf.set_transform(1.0, 1.0, w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0);
+    }
+}
+
+struct WpTransPayload {
+    old_px: Option<Vec<u8>>,
+    new_px: Vec<u8>,
+    new_path: PathBuf,
+    mw: i32,
+    mh: i32,
+    cx: f32,
+    cy: f32,
+}
+
+fn start_wallpaper_transition(new_path: PathBuf, ox: f32, oy: f32) {
+    let c = ctx_mut();
+    if !c.cfg.enable_animations {
+        apply_wallpaper(&new_path);
+        return;
+    }
+    // Start instant pure-Rust Material You theme sync in parallel
+    sync_theme_for_path(Some(new_path.clone()));
+    let old_path = resolve_wallpaper_path(None);
+    let mi = primary_monitor_info();
+    let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(640);
+    let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(400);
+    let gen = WALL_TRANS_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let cx = ox.clamp(0.0, mw as f32);
+    let cy = oy.clamp(0.0, mh as f32);
+
+    thread::spawn(move || {
+        let mut new_px: Option<Vec<u8>> = None;
+        let mut old_px: Option<Vec<u8>> = None;
+        let op_filtered = old_path.filter(|op| op != &new_path);
+        thread::scope(|s| {
+            let h_new = s.spawn(|| decode_wall_screen_bytes(&new_path, mw, mh));
+            let h_old = op_filtered.as_ref().map(|op| s.spawn(move || decode_wall_screen_bytes(op, mw, mh)));
+            new_px = h_new.join().unwrap_or(None);
+            old_px = h_old.and_then(|h| h.join().unwrap_or(None));
+        });
+        let Some(new_px) = new_px else {
+            set_desktop_wallpaper_only(&new_path);
+            return;
+        };
+        let mh_hwnd = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if WALL_TRANS_GEN.load(Ordering::Relaxed) != gen || mh_hwnd.is_null() { return; }
+        let bx = Box::into_raw(Box::new(WpTransPayload { old_px, new_px, new_path, mw, mh, cx, cy }));
+        unsafe {
+            if PostMessageW(mh_hwnd, WM_APP_WP_TRANS_READY, gen, bx as isize) == 0 {
+                drop(Box::from_raw(bx));
+            }
+        }
+    });
+}
+
+fn render_wp_trans_frame(c: &AppCtx, progress: f32) {
+    let mi = primary_monitor_info();
+    let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(640);
+    let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(400);
+    let w = mw as f32;
+    let h = mh as f32;
+    let e = ease_out_cubic(progress);
+    let (cx, cy) = c.wp_trans_origin;
+
+    if c.wp_trans_surf.begin(mw, mh) {
+        if let Some(ref nb) = c.wp_new_bmp {
+            draw_wallpaper_transition(
+                c.wp_old_bmp.as_ref(),
+                nb,
+                w,
+                h,
+                cx,
+                cy,
+                e,
+                c.wp_trans_mode,
+                c.pal.primary,
+                c.pal.secondary,
+            );
+        }
+        c.wp_trans_surf.end();
+    }
+}
+
+fn set_bar_pos(pos: BarPos) {
+    let c = ctx_mut();
+    if c.cfg.position == pos { return; }
+    c.cfg.position = pos;
+    save_config(&c.cfg);
+    unregister_appbar();
+    apply_work_area(&c.cfg);
+    render_bar();
+    render_dock();
+    let cfg = c.cfg.clone();
+    let dl = dock_reserve_left(c);
+    c.wm.apply_layout(&cfg, dl, true);
+    refresh_hires_timer(c);
+    if c.popup != PopupKind::None { render_popup(); }
+}
+
+fn execute_home_action(id: i32) {
+    match id {
+        1 => launch_alacritty(false),
+        2 => launch_alacritty(true),
+        3 => open_files_app(),
+        4 => shell_open("ms-screenclip:"),
+        5 => shell_open("DisplaySwitch.exe"),
+        6 => shell_open("ms-settings:"),
+        7 => trigger_sync_theme(),
+        8 => spawn_ps_hidden(&format!("& '{}'", config_dir().join("restore-taskbar.ps1").display())),
+        9 => spawn_hidden("explorer.exe", &["shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"]),
+        10 => unsafe { let _ = LockWorkStation(); },
+        11 => unsafe { let _ = SetSuspendState(0, 0, 0); },
+        12 => spawn_hidden("shutdown.exe", &["/r", "/t", "0"]),
+        13 => spawn_hidden("shutdown.exe", &["/s", "/t", "0"]),
+        100 => set_bar_pos(BarPos::Top),
+        101 => set_bar_pos(BarPos::Bottom),
+        102 => set_bar_pos(BarPos::Left),
+        103 => set_bar_pos(BarPos::Right),
+        _ => {}
+    }
+}
+
+fn finish_user_drag(c: &mut AppCtx, ended: isize) {
+    c.user_drag_hwnd = 0;
+    let now = qpc_now_ms();
+    if ended == 0 || (ended == c.last_drag_end_hwnd && (now - c.last_drag_end_ms) < 120.0) {
+        refresh_hires_timer(c);
+        return;
+    }
+    c.last_drag_end_hwnd = ended;
+    c.last_drag_end_ms = now;
+    let cfg = c.cfg.clone();
+    let dl = dock_reserve_left(c);
+    c.wm.on_user_drag_end(ended, &cfg, dl);
+    c.dock_apps = c.wm.collect_dock_apps(false);
+    render_bar();
+    render_dock();
+    refresh_hires_timer(c);
+}
+
+fn step_vsync_frame(c: &mut AppCtx) {
+    let now = qpc_now_ms();
+    let cfg = c.cfg.clone();
+
+    if c.user_drag_hwnd == 0 && (c.wm.animating || c.wm.border_anim.active) {
+        let _ = c.wm.step_animations(&cfg, c.pal);
+    }
+
+    if c.user_drag_hwnd != 0 {
+        let dh = c.user_drag_hwnd as Hwnd;
+        let still_dragging = unsafe { GetAsyncKeyState(0x01) < 0 } || is_hwnd_in_movesize(dh);
+        if still_dragging {
+            let _ = c.wm.sync_border_to_hwnd_live(c.user_drag_hwnd, c.pal);
+        } else {
+            let ended = c.user_drag_hwnd;
+            finish_user_drag(c, ended);
+        }
+    }
+
+    if (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004 {
+        let p = ((now - c.ws_anim_ms) / 185.0).clamp(0.0, 1.0) as f32;
+        c.ws_anim_pos = c.ws_anim_start + ((c.wm.active_ws as f32) - c.ws_anim_start) * ease_out_expo(p);
+        if p >= 1.0 { c.ws_anim_pos = c.wm.active_ws as f32; }
+        render_bar();
+    }
+
+    if c.popup_animating {
+        let cx = c.popup_w.max(100) as f32 * 0.5;
+        let cy = c.popup_h.max(100) as f32 * 0.5;
+        let base_dy = if c.cfg.position == BarPos::Bottom { 12.0 } else { -12.0 };
+        if c.popup_closing {
+            let t = ((now - c.popup_anim_ms) / 115.0).clamp(0.0, 1.0) as f32;
+            let e = ease_out_expo(t);
+            c.pop_surf.set_transform(1.0 - e, 1.0 - 0.05 * e, cx, cy, 0.0, base_dy * 0.7 * e);
+            if t >= 1.0 {
+                c.pop_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
+                finish_close_popup(c);
+            }
+        } else {
+            let t = ((now - c.popup_anim_ms) / 170.0).clamp(0.0, 1.0) as f32;
+            let eo = ease_out_expo(t);
+            let eb = ease_out_back(t);
+            c.pop_surf.set_transform(0.04 + 0.96 * eo, 0.93 + 0.07 * eb, cx, cy, 0.0, base_dy * (1.0 - eo));
+            if t >= 1.0 {
+                c.popup_animating = false;
+                c.pop_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
+            }
+        }
+    }
+
+    if c.popup == PopupKind::Wallpapers && (c.wp_scroll_cur - c.wp_scroll_target).abs() > 0.002 {
+        let t = ((now - c.wp_scroll_ms) / 210.0).clamp(0.0, 1.0) as f32;
+        c.wp_scroll_cur = c.wp_scroll_start + (c.wp_scroll_target - c.wp_scroll_start) * ease_out_expo(t);
+        if t >= 1.0 { c.wp_scroll_cur = c.wp_scroll_target; }
+        render_popup();
+    }
+
+    if c.dock_phase != 0 {
+        let ch = c.dock_cur_h.max(100) as f32;
+        match c.dock_phase {
+            1 => {
+                let t = ((now - c.dock_anim_ms) / 175.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_out_expo(t);
+                let eb = ease_out_back(t);
+                c.dock_surf.set_transform(0.08 + 0.92 * eo, 0.92 + 0.08 * eb, 0.0, ch * 0.5, -24.0 * (1.0 - eo), 0.0);
+                if t >= 1.0 {
+                    c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
+                    c.dock_phase = 0;
+                }
+            }
+            2 => {
+                let t = ((now - c.dock_anim_ms) / 105.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_out_expo(t);
+                c.dock_surf.set_transform(1.0 - eo, 1.0 - 0.06 * eo, 0.0, ch * 0.5, -20.0 * eo, 0.0);
+                if t >= 1.0 {
+                    c.dock_cur_w = RAIL_W;
+                    c.dock_target_h = rail_target_height(c.dock_apps.len());
+                    c.dock_cur_h = c.dock_target_h;
+                    render_dock();
+                    c.dock_phase = 3;
+                    c.dock_anim_ms = now;
+                    c.dock_surf.set_transform(0.15, 0.95, 0.0, c.dock_cur_h as f32 * 0.5, -8.0, 0.0);
+                }
+            }
+            3 => {
+                let t = ((now - c.dock_anim_ms) / 100.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_out_expo(t);
+                c.dock_surf.set_transform(0.15 + 0.85 * eo, 0.95 + 0.05 * eo, 0.0, ch * 0.5, -8.0 * (1.0 - eo), 0.0);
+                if t >= 1.0 {
+                    c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
+                    c.dock_phase = 0;
+                }
+            }
+            _ => {
+                c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
+                c.dock_phase = 0;
+            }
+        }
+    }
+
+    if c.sw_animating {
+        let cnt_i = c.sw_items.len().clamp(1, 6) as i32;
+        let w = if c.sw_items.is_empty() { 268 } else { 24 + cnt_i * 144 };
+        let h = 152;
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let t_open = ((now - c.sw_anim_ms) / 150.0).clamp(0.0, 1.0) as f32;
+        if t_open < 1.0 {
+            let eo = ease_out_expo(t_open);
+            let eb = ease_out_back(t_open);
+            c.sw_surf.set_transform(0.05 + 0.95 * eo, 0.93 + 0.07 * eb, cx, cy, 0.0, 10.0 * (1.0 - eo));
+        } else {
+            c.sw_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
+        }
+        let target_sel = c.sw_sel as f32;
+        let t_sel = ((now - c.sw_sel_ms) / 135.0).clamp(0.0, 1.0) as f32;
+        let sel_moving = (c.sw_sel_cur - target_sel).abs() > 0.002;
+        if sel_moving {
+            c.sw_sel_cur = c.sw_sel_start + (target_sel - c.sw_sel_start) * ease_out_expo(t_sel);
+            if t_sel >= 1.0 { c.sw_sel_cur = target_sel; }
+            render_switcher_gpu(&c.sw_surf, w, h, c.pal, c.wm.active_ws, c.sw_sel, c.sw_sel_cur, &c.sw_items, &mut c.icons);
+        }
+        if t_open >= 1.0 && !sel_moving {
+            c.sw_animating = false;
+        }
+    }
+
+    if c.osd_animating {
+        let target_pct = c.osd_pct as f32;
+        let t_fill = ((now - c.osd_fill_ms) / 130.0).clamp(0.0, 1.0) as f32;
+        let fill_moving = (c.osd_pct_cur - target_pct).abs() > 0.1;
+        if fill_moving {
+            c.osd_pct_cur = c.osd_pct_start + (target_pct - c.osd_pct_start) * ease_out_expo(t_fill);
+            if t_fill >= 1.0 { c.osd_pct_cur = target_pct; }
+            render_osd_gpu(&c.osd_surf, 250, 40, c.pal, c.osd_is_vol, c.osd_pct, c.osd_pct_cur, c.osd_muted);
+        }
+        match c.osd_phase {
+            1 => {
+                let t = ((now - c.osd_anim_ms) / 145.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_out_expo(t);
+                let eb = ease_out_back(t);
+                c.osd_surf.set_transform(0.10 + 0.90 * eo, 0.93 + 0.07 * eb, 125.0, 20.0, 0.0, 10.0 * (1.0 - eo));
+                if t >= 1.0 {
+                    c.osd_surf.set_transform(1.0, 1.0, 125.0, 20.0, 0.0, 0.0);
+                    c.osd_phase = 0;
+                }
+            }
+            2 => {
+                let t = ((now - c.osd_anim_ms) / 150.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_out_expo(t);
+                c.osd_surf.set_transform(1.0 - eo, 1.0 - 0.05 * eo, 125.0, 20.0, 0.0, 10.0 * eo);
+                if t >= 1.0 {
+                    c.osd_phase = 0;
+                    c.osd_animating = false;
+                    let osd = OSD_HWND.load(Ordering::Relaxed) as Hwnd;
+                    if !osd.is_null() { unsafe { let _ = ShowWindow(osd, SW_HIDE); } }
+                    c.osd_surf.set_transform(1.0, 1.0, 125.0, 20.0, 0.0, 0.0);
+                }
+            }
+            _ => {}
+        }
+        if c.osd_phase == 0 && !fill_moving {
+            c.osd_animating = false;
+        }
+    }
+
+    if c.wp_pending_path.is_some() {
+        let mi = primary_monitor_info();
+        let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(640) as f32;
+        let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(400) as f32;
+        if c.wp_fade_phase == 0 {
+            let p = ((now - c.wp_trans_ms) / 560.0).clamp(0.0, 1.0) as f32;
+            render_wp_trans_frame(c, p);
+            if p >= 1.0 {
+                c.wp_fade_phase = 1;
+            }
+        } else if c.wp_fade_phase == 1 {
+            if WP_OS_DONE.load(Ordering::Acquire) {
+                if c.wp_os_done_ms == 0.0 {
+                    c.wp_os_done_ms = now;
+                }
+                if (now - c.wp_os_done_ms) >= 230.0 {
+                    c.wp_fade_phase = 2;
+                    c.wp_fade_ms = now;
+                }
+            }
+        } else {
+            let f = ((now - c.wp_fade_ms) / 95.0).clamp(0.0, 1.0) as f32;
+            c.wp_trans_surf.set_transform(1.0 - ease_out_cubic(f), 1.0, mw * 0.5, mh * 0.5, 0.0, 0.0);
+            if f >= 1.0 {
+                let wpt = WP_TRANS_HWND.load(Ordering::Relaxed) as Hwnd;
+                if !wpt.is_null() { unsafe { let _ = ShowWindow(wpt, SW_HIDE); } }
+                c.wp_trans_surf.set_transform(1.0, 1.0, mw * 0.5, mh * 0.5, 0.0, 0.0);
+                c.wp_trans_surf.release_backing();
+                c.wp_old_bmp = None;
+                c.wp_new_bmp = None;
+                c.wp_pending_path = None;
+                c.wp_fade_phase = 0;
+                c.wp_trans_mode = (c.wp_trans_mode + 1) % 5;
+            }
+        }
+    }
+
+    refresh_hires_timer(c);
+}
+
+fn dispatch_wm_action(code: usize) {
+    let c = ctx_mut();
+    check_fullscreen_snip(c);
+    if code == ACT_OPEN_FILES { open_files_app(); return; }
+    if code == ACT_SNIP { shell_open("ms-screenclip:"); return; }
+    let act = match code {
+        x if (ACT_FOCUS_WS_BASE..ACT_FOCUS_WS_BASE + WS_COUNT).contains(&x) => WmAction::FocusWs(x - ACT_FOCUS_WS_BASE),
+        x if (ACT_MOVE_WS_BASE..ACT_MOVE_WS_BASE + WS_COUNT).contains(&x) => WmAction::MoveToWs(x - ACT_MOVE_WS_BASE),
+        ACT_FOCUS_LEFT => WmAction::FocusDir(Dir::Left),
+        ACT_FOCUS_DOWN => WmAction::FocusDir(Dir::Down),
+        ACT_FOCUS_UP => WmAction::FocusDir(Dir::Up),
+        ACT_FOCUS_RIGHT => WmAction::FocusDir(Dir::Right),
+        ACT_MOVE_LEFT => WmAction::MoveDir(Dir::Left),
+        ACT_MOVE_DOWN => WmAction::MoveDir(Dir::Down),
+        ACT_MOVE_UP => WmAction::MoveDir(Dir::Up),
+        ACT_MOVE_RIGHT => WmAction::MoveDir(Dir::Right),
+        ACT_CYCLE_PREV => WmAction::CycleFocus(-1),
+        ACT_CYCLE_NEXT => WmAction::CycleFocus(1),
+        ACT_PROMOTE => WmAction::Promote,
+        ACT_FLIP_H => WmAction::FlipAxis(SplitAxis::Vertical),
+        ACT_FLIP_V => WmAction::FlipAxis(SplitAxis::Horizontal),
+        ACT_RESIZE_H_INC => WmAction::Resize(SplitAxis::Vertical, 0.045),
+        ACT_RESIZE_H_DEC => WmAction::Resize(SplitAxis::Vertical, -0.045),
+        ACT_RESIZE_V_INC => WmAction::Resize(SplitAxis::Horizontal, 0.045),
+        ACT_RESIZE_V_DEC => WmAction::Resize(SplitAxis::Horizontal, -0.045),
+        ACT_TOGGLE_FLOAT => WmAction::ToggleFloat,
+        ACT_TOGGLE_MONOCLE => WmAction::ToggleMonocle,
+        ACT_RETILE => WmAction::Retile,
+        ACT_CLOSE => WmAction::CloseFocused,
+        ACT_MINIMIZE => WmAction::MinimizeFocused,
+        _ => return,
+    };
+    let old_ws = c.wm.active_ws;
+    let cfg = c.cfg.clone();
+    let dl = dock_reserve_left(c);
+    c.wm.execute_action(act, &cfg, dl);
+    sync_ws_pill_anim(c, old_ws);
+    refresh_hires_timer(c);
+    c.dock_apps = c.wm.collect_dock_apps(false);
+    render_bar();
+    render_dock();
+}
+
+unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwnd, id_obj: i32, _child: i32, _t: u32, _time: u32) {
+    if id_obj != 0 || hwnd.is_null() || WM_SELF_MOVING.load(Ordering::Relaxed) || is_caelestia_own_hwnd(hwnd) {
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_SYSTEM_MOVESIZEEND {
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            let _ = PostMessageW(mh, WM_APP_DRAG_STATE, if event == EVENT_SYSTEM_MOVESIZESTART { 1 } else { 0 }, hwnd as isize);
+        }
+        return;
+    }
+    // Cloaking native Start Menu Experience Host & native taskbar if OS triggers them
+    if event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND {
+        let cls = window_class(hwnd);
+        if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+            hide_native_taskbar_quick();
+            return;
+        }
+        if cls == "Windows.UI.Core.CoreWindow" || cls.starts_with("Xaml") {
+            let p = process_image_path(hwnd).to_ascii_lowercase();
+            if p.ends_with("\\startmenuexperiencehost.exe") {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                return;
+            }
+        }
+    }
+    let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !mh.is_null() {
+        let _ = SetTimer(mh, TIMER_WM_DEBOUNCE, 8, null_mut());
+        if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_NAMECHANGE || event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
+            let _ = PostMessageW(mh, WM_APP_FG_CHANGED, 0, 0);
+        }
+    }
+}
+
+unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    let c = ctx_mut();
+    match msg {
+        WM_APP_VSYNC_TICK => {
+            VSYNC_QUEUED.store(false, Ordering::Release);
+            step_vsync_frame(c);
+            0
+        }
+        WM_APP_WM_ACTION => { dispatch_wm_action(w_param); 0 }
+        WM_APP_LAUNCH_TERM => { launch_alacritty(w_param != 0); 0 }
+        WM_APP_LAUNCH_RUN => { spawn_hidden("explorer.exe", &["shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"]); 0 }
+        WM_APP_DRAG_STATE => {
+            if w_param != 0 && l_param != 0 {
+                let _ = KillTimer(hwnd, TIMER_WM_DEBOUNCE);
+                c.wm.cancel_all_morphs();
+                c.wm.animating = false;
+                c.user_drag_hwnd = l_param;
+                let _ = c.wm.sync_border_to_hwnd_live(l_param, c.pal);
+                refresh_hires_timer(c);
+            } else {
+                let ended = if l_param != 0 { l_param } else { c.user_drag_hwnd };
+                finish_user_drag(c, ended);
+            }
+            0
+        }
+        WM_APP_TOGGLE_HOME => { open_popup(PopupKind::Home, None); 0 }
+        WM_APP_TOGGLE_SEARCH => { open_popup(PopupKind::Search, None); 0 }
+        WM_APP_TOGGLE_WALLS => { open_popup(PopupKind::Wallpapers, None); 0 }
+        WM_APP_TOGGLE_CTRL => { open_popup(PopupKind::ControlCenter, None); 0 }
+        WM_APP_TOGGLE_TRAY => { open_popup(PopupKind::Tray, None); 0 }
+        WM_APP_TOGGLE_DRAWER => { set_dock_open(!c.dock_open); 0 }
+        WM_APP_SYNC_THEME => {
+            c.pal = read_palette();
+            c.wm.pal = c.pal;
+            render_bar();
+            render_dock();
+            let cfg = c.cfg.clone();
+            c.wm.update_border_target(&cfg, false);
+            refresh_hires_timer(c);
+            if c.popup != PopupKind::None { render_popup(); }
+            0
+        }
+        WM_APP_APPS_READY => { c.search_apps = index_apps(); if c.popup == PopupKind::Search { render_popup(); } 0 }
+        WM_APP_SMTC_UPDATED => {
+            c.media = get_media_snapshot();
+            render_bar();
+            if matches!(c.popup, PopupKind::Media | PopupKind::ControlCenter) { render_popup(); }
+            0
+        }
+        WM_APP_FG_CHANGED => {
+            check_fullscreen_snip(c);
+            if c.suppressed_hide {
+                return 0;
+            }
+            if c.user_drag_hwnd != 0 {
+                let _ = c.wm.sync_border_to_hwnd_live(c.user_drag_hwnd, c.pal);
+                return 0;
+            }
+            let cfg = c.cfg.clone();
+            let old_ws = c.wm.active_ws;
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && !is_caelestia_own_hwnd(fg) && !WM_SELF_MOVING.load(Ordering::Relaxed) {
+                if let Some(wi) = c.wm.find_ws_for(fg as isize) {
+                    if wi != c.wm.active_ws {
+                        let mut r = Rect::default();
+                        if GetWindowRect(fg, &mut r) != 0 && r.left < virtual_screen_right() + 500 {
+                            let dl = dock_reserve_left(c);
+                            c.wm.focus_or_switch_to(fg, &cfg, dl);
+                            sync_ws_pill_anim(c, old_ws);
+                        }
+                    }
+                }
+            }
+            c.wm.update_border_target(&cfg, true);
+            refresh_hires_timer(c);
+            render_bar();
+            0
+        }
+        WM_APP_NET_READY => {
+            if l_param != 0 {
+                let snap = Box::from_raw(l_param as *mut NetBtSnapshot);
+                if snap.op_gen >= c.last_net_gen {
+                    c.last_net_gen = snap.op_gen;
+                    c.wifi_radio_on = snap.wifi_radio_on;
+                    c.wifi_connected = snap.wifi_connected;
+                    c.wifi_ssid = snap.wifi_ssid;
+                    c.wifi_sig = snap.wifi_sig;
+                    c.wifi_nets = snap.wifi_nets;
+                    c.bt_radio_on = snap.bt_radio_on;
+                    c.bt_devs = snap.bt_devs;
+                    if let Some(st) = snap.status {
+                        c.net_status = st;
+                    }
+                    render_bar();
+                    if matches!(c.popup, PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::ControlCenter) {
+                        render_popup();
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_WP_TRANS_READY => {
+            if l_param != 0 {
+                let p = Box::from_raw(l_param as *mut WpTransPayload);
+                if w_param == WALL_TRANS_GEN.load(Ordering::Relaxed) {
+                    let old_bmp = p.old_px.as_ref().and_then(|px| GpuBmp::from_pbgra(px, p.mw, p.mh));
+                    let new_bmp = GpuBmp::from_pbgra(&p.new_px, p.mw, p.mh);
+                    c.wp_old_bmp = old_bmp;
+                    c.wp_new_bmp = new_bmp;
+                    c.wp_trans_origin = (p.cx, p.cy);
+                    c.wp_pending_path = Some(p.new_path.clone());
+                    c.wp_fade_phase = 0;
+                    c.wp_os_done_ms = 0.0;
+                    c.wp_fade_ms = 0.0;
+                    let wpt = WP_TRANS_HWND.load(Ordering::Relaxed) as Hwnd;
+                    if !wpt.is_null() && c.wp_new_bmp.is_some() {
+                        let mi = primary_monitor_info();
+                        c.wp_trans_surf.set_transform(1.0, 1.0, p.mw as f32 * 0.5, p.mh as f32 * 0.5, 0.0, 0.0);
+                        insert_above_desktop_hwnd(wpt, mi.rc_monitor.left, mi.rc_monitor.top, p.mw, p.mh);
+                        render_wp_trans_frame(c, 0.0);
+                        // Swap real OS wallpaper asynchronously so blocking SPI_SETDESKWALLPAPER never eats UI frames!
+                        let bg_path = p.new_path.clone();
+                        WP_OS_DONE.store(false, Ordering::Release);
+                        thread::spawn(move || {
+                            set_desktop_wallpaper_only(&bg_path);
+                            WP_OS_DONE.store(true, Ordering::Release);
+                        });
+                        c.wp_trans_ms = qpc_now_ms();
+                        refresh_hires_timer(c);
+                    } else {
+                        c.wp_pending_path = None;
+                        set_desktop_wallpaper_only(&p.new_path);
+                    }
+                }
+            }
+            0
+        }
+        WM_APP_FFM_HOVER => {
+            let _ = SetTimer(hwnd, TIMER_FFM, 38, null_mut());
+            0
+        }
+        WM_APP_ALTTAB_STEP => {
+            let items = c.wm.collect_dock_apps(true);
+            let forward = w_param != 0;
+            let was_vis = c.sw_visible;
+            let now = qpc_now_ms();
+            if !was_vis {
+                c.sw_items = items;
+                c.sw_sel = if c.sw_items.len() > 1 { if forward { 1 } else { c.sw_items.len() - 1 } } else { 0 };
+                c.sw_sel_cur = c.sw_sel as f32;
+                c.sw_sel_start = c.sw_sel_cur;
+                c.sw_sel_ms = now;
+                c.sw_visible = true;
+                c.sw_anim_ms = now;
+                SWITCHER_OPEN_FLAG.store(true, Ordering::Relaxed);
+            } else if !c.sw_items.is_empty() {
+                let n = c.sw_items.len();
+                c.sw_sel = if forward { (c.sw_sel + 1) % n } else if c.sw_sel == 0 { n - 1 } else { c.sw_sel - 1 };
+                c.sw_sel_start = c.sw_sel_cur;
+                c.sw_sel_ms = now;
+            }
+            let sw = SWITCHER_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !sw.is_null() {
+                let mi = primary_monitor_info();
+                let m = mi.rc_monitor;
+                let cnt = c.sw_items.len().clamp(1, 6) as i32;
+                let w = if c.sw_items.is_empty() { 268 } else { 24 + cnt * 144 };
+                let h = 152;
+                let x = m.left + (m.right - m.left - w) / 2;
+                let y = m.top + (m.bottom - m.top - h) / 2;
+                let _ = SetWindowPos(sw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                render_switcher_gpu(&c.sw_surf, w, h, c.pal, c.wm.active_ws, c.sw_sel, c.sw_sel_cur, &c.sw_items, &mut c.icons);
+                if c.cfg.enable_animations {
+                    if !was_vis {
+                        c.sw_surf.set_transform(0.05, 0.93, w as f32 * 0.5, h as f32 * 0.5, 0.0, 10.0);
+                    }
+                    c.sw_animating = true;
+                    refresh_hires_timer(c);
+                } else {
+                    c.sw_sel_cur = c.sw_sel as f32;
+                    c.sw_animating = false;
+                    c.sw_surf.set_transform(1.0, 1.0, w as f32 * 0.5, h as f32 * 0.5, 0.0, 0.0);
+                }
+                let _ = SetTimer(sw, TIMER_SW_ALT_GUARD, 40, null_mut());
+            }
+            0
+        }
+        WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => {
+            let sw = SWITCHER_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !sw.is_null() {
+                let _ = KillTimer(sw, TIMER_SW_ALT_GUARD);
+                let _ = ShowWindow(sw, SW_HIDE);
+            }
+            c.sw_visible = false;
+            c.sw_animating = false;
+            SWITCHER_OPEN_FLAG.store(false, Ordering::Relaxed);
+            if msg == WM_APP_ALTTAB_COMMIT {
+                if let Some(app) = c.sw_items.get(c.sw_sel).cloned() {
+                    let old_ws = c.wm.active_ws;
+                    let cfg = c.cfg.clone();
+                    let dl = dock_reserve_left(c);
+                    c.wm.focus_or_switch_to(app.hwnd, &cfg, dl);
+                    sync_ws_pill_anim(c, old_ws);
+                    c.dock_apps = c.wm.collect_dock_apps(false);
+                    render_bar();
+                    render_dock();
+                }
+            }
+            refresh_hires_timer(c);
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            apply_work_area(&c.cfg);
+            render_bar();
+            render_dock();
+            let cfg = c.cfg.clone();
+            let dl = dock_reserve_left(c);
+            c.wm.scan_and_reconcile(&cfg, dl, false);
+            refresh_hires_timer(c);
+            0
+        }
+        WM_TIMER => {
+            match w_param {
+                TIMER_WM_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_WM_DEBOUNCE);
+                    check_fullscreen_snip(c);
+                    if c.suppressed_hide {
+                        return 0;
+                    }
+                    if c.user_drag_hwnd == 0 {
+                        if let Some(dh) = c.wm.detect_active_mouse_drag() {
+                            c.wm.cancel_all_morphs();
+                            c.wm.animating = false;
+                            c.user_drag_hwnd = dh;
+                        }
+                    }
+                    if c.user_drag_hwnd != 0 {
+                        let _ = c.wm.sync_border_to_hwnd_live(c.user_drag_hwnd, c.pal);
+                        refresh_hires_timer(c);
+                        return 0;
+                    }
+                    let cfg = c.cfg.clone();
+                    let dl = dock_reserve_left(c);
+                    c.wm.scan_and_reconcile(&cfg, dl, true);
+                    refresh_hires_timer(c);
+                    c.dock_apps = c.wm.collect_dock_apps(false);
+                    if !c.dock_open && c.dock_phase == 0 {
+                        c.dock_target_h = rail_target_height(c.dock_apps.len());
+                        c.dock_cur_h = c.dock_target_h;
+                    }
+                    render_bar();
+                    render_dock();
+                }
+                TIMER_FFM => {
+                    let _ = KillTimer(hwnd, TIMER_FFM);
+                    if c.user_drag_hwnd == 0 && GetAsyncKeyState(0x01) >= 0 {
+                        perform_ffm_hover();
+                    }
+                }
+                TIMER_FAST_CLOCK => {
+                    let old = c.clock_str.clone();
+                    update_clock(c);
+                    let (vp, vm) = read_audio();
+                    let ac = vp != c.vol_pct || vm != c.vol_muted;
+                    c.vol_pct = vp; c.vol_muted = vm;
+                    check_fullscreen_snip(c);
+                    let now_ms = qpc_now_ms();
+                    if (!c.wm.animating && c.wm.has_visible_morph())
+                        || c.wm.is_anim_stalled(now_ms, 700.0)
+                    {
+                        c.wm.cancel_all_morphs();
+                        let cfg = c.cfg.clone();
+                        let dl = dock_reserve_left(c);
+                        c.wm.apply_layout(&cfg, dl, false);
+                        refresh_hires_timer(c);
+                    }
+                    if c.wp_pending_path.is_some() && (now_ms - c.wp_trans_ms) > 6000.0 {
+                        let wpt = WP_TRANS_HWND.load(Ordering::Relaxed) as Hwnd;
+                        if !wpt.is_null() { let _ = ShowWindow(wpt, SW_HIDE); }
+                        c.wp_trans_surf.release_backing();
+                        c.wp_old_bmp = None;
+                        c.wp_new_bmp = None;
+                        c.wp_pending_path = None;
+                        c.wp_fade_phase = 0;
+                        refresh_hires_timer(c);
+                    }
+                    if old != c.clock_str || ac { render_bar(); }
+                }
+                TIMER_METRICS => {
+                    hide_native_taskbar_quick();
+                    update_metrics(c);
+                    render_bar();
+                }
+                TIMER_NET_SLOW => {
+                    apply_work_area(&c.cfg);
+                    c.tray_items.retain(|it| IsWindow(it.hwnd) != 0);
+                    spawn_net_bt_refresh(false, None);
+                }
+                TIMER_HIDE_TRAY => { let _ = KillTimer(hwnd, TIMER_HIDE_TRAY); hide_native_taskbar_quick(); }
+                TIMER_STARTUP_DEFER => {
+                    let _ = KillTimer(hwnd, TIMER_STARTUP_DEFER);
+                    hide_native_taskbar_quick();
+                    apply_work_area(&c.cfg);
+                    spawn_net_bt_refresh(false, None);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            set_hires_timer(false);
+            c.wm.restore_all_hidden();
+            if c.eye_warm { let _ = set_eye_warm(false, &mut c.saved_gamma); }
+            unregister_appbar();
+            let tp = TRAY_PROXY_HWND.swap(0, Ordering::Relaxed) as Hwnd;
+            if !tp.is_null() { let _ = DestroyWindow(tp); }
+            let tc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+            if tc != 0 { let _ = PostMessageW(HWND_BROADCAST, tc, 0, 0); }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+fn hit_pill(c: &AppCtx, mx: i32, my: i32) -> Option<(PillKind, bar_ui::RectF)> {
+    let fx = mx as f32; let fy = my as f32;
+    for p in &c.pills {
+        if fx >= p.rect.x && fx <= p.rect.x + p.rect.w && fy >= p.rect.y && fy <= p.rect.y + p.rect.h {
+            return Some((p.kind, p.group));
+        }
+    }
+    None
+}
+
+unsafe extern "system" fn bar_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    let c = ctx_mut();
+    match msg {
+        WM_MOUSEMOVE => {
+            if !c.tracking_bar {
+                let mut tme = TrackMouseEvent { cb_size: size_of::<TrackMouseEvent>() as u32, dw_flags: TME_LEAVE, hwnd_track: hwnd, dw_hover_time: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+                c.tracking_bar = true;
+            }
+            let mx = (l_param & 0xFFFF) as i16 as i32;
+            let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let nh = hit_pill(c, mx, my).map(|(k, _)| k);
+            if nh != c.hover_pill { c.hover_pill = nh; render_bar(); }
+            0
+        }
+        WM_MOUSELEAVE => { c.tracking_bar = false; if c.hover_pill.is_some() { c.hover_pill = None; render_bar(); } 0 }
+        WM_LBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32;
+            let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if let Some((kind, g_r)) = hit_pill(c, mx, my) {
+                match kind {
+                    PillKind::Home => open_popup(PopupKind::Home, Some(g_r)),
+                    PillKind::Ws(wi) => dispatch_wm_action(ACT_FOCUS_WS_BASE + wi),
+                    PillKind::Search => open_popup(PopupKind::Search, Some(g_r)),
+                    PillKind::Walls => open_popup(PopupKind::Wallpapers, Some(g_r)),
+                    PillKind::Active => dispatch_wm_action(ACT_TOGGLE_MONOCLE),
+                    PillKind::Clock => open_popup(PopupKind::Calendar, Some(g_r)),
+                    PillKind::MediaOpen => open_popup(PopupKind::Media, Some(g_r)),
+                    PillKind::MediaPrev => enqueue_media_cmd(3),
+                    PillKind::MediaPlay => enqueue_media_cmd(1),
+                    PillKind::MediaNext => enqueue_media_cmd(2),
+                    PillKind::Tray => open_popup(PopupKind::Tray, Some(g_r)),
+                    PillKind::Cpu => {}
+                    PillKind::Ram => { c.ram_alt = !c.ram_alt; render_bar(); }
+                    PillKind::Volume => open_popup(PopupKind::Volume, Some(g_r)),
+                    PillKind::Wifi => open_popup(PopupKind::Wifi, Some(g_r)),
+                    PillKind::Bt => open_popup(PopupKind::Bluetooth, Some(g_r)),
+                    PillKind::Batt => { c.batt_alt = !c.batt_alt; render_bar(); }
+                    PillKind::Ctrl => open_popup(PopupKind::ControlCenter, Some(g_r)),
+                    PillKind::Power => open_popup(PopupKind::Power, Some(g_r)),
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32;
+            let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if let Some((kind, g_r)) = hit_pill(c, mx, my) {
+                match kind {
+                    PillKind::Walls => {
+                        if c.wallpapers.is_empty() { c.wallpapers = scan_wallpapers(); }
+                        if !c.wallpapers.is_empty() {
+                            let idx = (GetTickCount64() as usize) % c.wallpapers.len();
+                            start_wallpaper_transition(c.wallpapers[idx].clone(), (c.bar_rect.left + mx) as f32, (c.bar_rect.top + my) as f32);
+                        }
+                    }
+                    PillKind::Active => { c.active_alt = !c.active_alt; render_bar(); }
+                    PillKind::Clock => { c.clock_alt = !c.clock_alt; render_bar(); }
+                    PillKind::MediaOpen | PillKind::MediaPrev | PillKind::MediaPlay | PillKind::MediaNext => open_popup(PopupKind::Media, Some(g_r)),
+                    PillKind::Volume => { let nm = !c.vol_muted; set_audio_mute(nm); c.vol_muted = nm; render_bar(); }
+                    PillKind::Wifi => { c.wifi_alt = !c.wifi_alt; render_bar(); }
+                    PillKind::Bt => { spawn_toggle_radio(3, !c.bt_radio_on); }
+                    PillKind::Ctrl => { let next = match c.cfg.position { BarPos::Top => BarPos::Bottom, BarPos::Bottom => BarPos::Left, BarPos::Left => BarPos::Right, BarPos::Right => BarPos::Top }; set_bar_pos(next); }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((w_param >> 16) & 0xFFFF) as i16;
+            if matches!(c.hover_pill, Some(PillKind::Ws(_))) {
+                let d = if delta > 0 { -1 } else { 1 };
+                let cfg = c.cfg.clone(); let dl = dock_reserve_left(c);
+                let old = c.wm.active_ws;
+                c.wm.execute_action(WmAction::CycleWs(d), &cfg, dl);
+                if c.wm.active_ws != old {
+                    sync_ws_pill_anim(c, old);
+                    refresh_hires_timer(c);
+                    c.dock_apps = c.wm.collect_dock_apps(false);
+                    render_bar(); render_dock();
+                }
+            } else if matches!(c.hover_pill, Some(PillKind::Volume)) {
+                let nxt = if delta > 0 { (c.vol_pct + 2).min(100) } else { c.vol_pct.saturating_sub(2) };
+                set_audio_pct(nxt); c.vol_pct = nxt;
+                render_bar();
+                show_osd(true, nxt, c.vol_muted);
+            }
+            0
+        }
+        WM_APP_APPBAR => { if w_param == 2 { apply_work_area(&c.cfg); } 0 }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
+    let fx = mx as f32; let fy = my as f32;
+    let (pw, ph) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), c.tray_items.iter().filter(|it| !it.hidden).count());
+    match c.popup {
+        PopupKind::Home => {
+            if fy >= 12.0 && fy <= 34.0 {
+                for ei in 0..4 { let ex = 244.0 + (ei as f32) * 26.0; if fx >= ex && fx <= ex + 24.0 { return 100 + ei; } }
+            }
+            for i in 0..HOME_ITEMS.len() { let ry = 48.0 + (i as f32) * 34.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 30.0 { return i as i32; } }
+            let ftop = (ph - 84) as f32; let bw2 = ((pw - 34) as f32) * 0.5;
+            for fi in 0..4 {
+                let fx0 = 14.0 + ((fi % 2) as f32) * (bw2 + 6.0); let fy0 = ftop + ((fi / 2) as f32) * 34.0;
+                if fx >= fx0 && fx <= fx0 + bw2 && fy >= fy0 && fy <= fy0 + 28.0 { return 10 + fi; }
+            }
+            -1
+        }
+        PopupKind::Search => {
+            let cnt = filtered_search(&c.search_apps, &c.search_query).len();
+            let sc = c.search_scroll.min(cnt.saturating_sub(9));
+            for ri in 0..cnt.saturating_sub(sc).min(9) {
+                let ry = 64.0 + (ri as f32) * 37.0;
+                if fx >= 14.0 && fx <= (pw - 14) as f32 && fy >= ry && fy <= ry + 33.0 { return (sc + ri) as i32; }
+            }
+            -1
+        }
+        PopupKind::Wallpapers => {
+            if fy >= 10.0 && fy <= 150.0 {
+                let cx0 = (pw as f32) * 0.5;
+                let mut best = (-1i32, 9999.0f32);
+                for idx in 0..c.wallpapers.len() {
+                    let cx = cx0 + ((idx as f32) - c.wp_scroll_cur) * 204.0;
+                    let d = (fx - cx).abs();
+                    if d <= 112.0 && d < best.1 { best = (idx as i32, d); }
+                }
+                return best.0;
+            }
+            -1
+        }
+        PopupKind::Calendar => {
+            if fy >= 12.0 && fy <= 36.0 {
+                if fx >= 212.0 && fx <= 238.0 { return 50; }
+                if fx >= 244.0 && fx <= 270.0 { return 51; }
+            }
+            -1
+        }
+        PopupKind::Media => {
+            let bw3 = ((pw - 44) as f32) / 3.0;
+            for i in 0..3 { let bx = 16.0 + (i as f32) * (bw3 + 6.0); if fx >= bx && fx <= bx + bw3 && fy >= 126.0 && fy <= 162.0 { return i; } }
+            -1
+        }
+        PopupKind::Volume => { if fx >= 16.0 && fx <= 46.0 && fy >= 48.0 && fy <= 78.0 { 10 } else { -1 } }
+        PopupKind::Wifi => {
+            if fx >= (pw - 134) as f32 && fx <= (pw - 86) as f32 && fy >= 11.0 && fy <= 35.0 { return 92; }
+            if fx >= (pw - 80) as f32 && fx <= (pw - 16) as f32 && fy >= 11.0 && fy <= 35.0 { return 90; }
+            let fy_bot = (ph - 40) as f32;
+            if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= fy_bot && fy <= fy_bot + 26.0 { return 91; }
+            if c.wifi_radio_on {
+                for ni in 0..c.wifi_nets.len().min(6) { let ry = 66.0 + (ni as f32) * 34.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 30.0 { return ni as i32; } }
+            }
+            -1
+        }
+        PopupKind::Bluetooth => {
+            if fx >= (pw - 134) as f32 && fx <= (pw - 86) as f32 && fy >= 11.0 && fy <= 35.0 { return 92; }
+            if fx >= (pw - 80) as f32 && fx <= (pw - 16) as f32 && fy >= 11.0 && fy <= 35.0 { return 90; }
+            if c.bt_radio_on {
+                for bi in 0..c.bt_devs.len().min(6) { let ry = 66.0 + (bi as f32) * 36.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 32.0 { return bi as i32; } }
+            }
+            -1
+        }
+        PopupKind::Tray => {
+            if fx >= (pw - 76) as f32 && fx <= (pw - 16) as f32 && fy >= 11.0 && fy <= 35.0 { return 90; }
+            let cnt = c.tray_items.iter().filter(|it| !it.hidden).count().min(10);
+            for ti in 0..cnt { let ry = 46.0 + (ti as f32) * 38.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 34.0 { return ti as i32; } }
+            -1
+        }
+        PopupKind::ControlCenter => {
+            if fy >= 12.0 && fy <= 34.0 {
+                for ei in 0..4 { let ex = 218.0 + (ei as f32) * 27.0; if fx >= ex && fx <= ex + 24.0 { return 100 + ei; } }
+            }
+            let tw = ((pw - 44) as f32) / 3.0;
+            for ti in 0..6 {
+                let tx = 16.0 + ((ti % 3) as f32) * (tw + 6.0); let ty = 46.0 + ((ti / 3) as f32) * 48.0;
+                if fx >= tx && fx <= tx + tw && fy >= ty && fy <= ty + 42.0 { return ti; }
+            }
+            for mi in 0..3 { let bx = 94.0 + (mi as f32) * 38.0; if fx >= bx && fx <= bx + 32.0 && fy >= 306.0 && fy <= 334.0 { return 20 + mi; } }
+            let qbw = ((pw - 44) as f32) / 3.0;
+            for qi in 0..3 { let qx = 16.0 + (qi as f32) * (qbw + 6.0); if fx >= qx && fx <= qx + qbw && fy >= 360.0 && fy <= 394.0 { return 30 + qi; } }
+            -1
+        }
+        PopupKind::Power => {
+            for pi in 0..5 { let ry = 46.0 + (pi as f32) * 34.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 30.0 { return pi; } }
+            -1
+        }
+        PopupKind::None => -1,
+    }
+}
+
+fn update_slider_from_mouse(c: &mut AppCtx, mx: i32, kind: u8) {
+    let (pw, _) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), 1);
+    let (sx, sw) = if c.popup == PopupKind::Volume { (54.0, (pw - 70) as f32) } else { (16.0, (pw - 32) as f32) };
+    let pct = (((mx as f32 - sx) / sw).clamp(0.0, 1.0) * 100.0).round() as u32;
+    if kind == 1 {
+        if pct != c.vol_pct { set_audio_pct(pct); c.vol_pct = pct; render_bar(); render_popup(); show_osd(true, pct, c.vol_muted); }
+    } else if kind == 2 && c.bright_pct != Some(pct) {
+        if set_brightness(pct) { c.bright_pct = Some(pct); render_popup(); show_osd(false, pct, false); }
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    let c = ctx_mut();
+    match msg {
+        WM_MOUSEMOVE => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.slider_drag != 0 { update_slider_from_mouse(c, mx, c.slider_drag); return 0; }
+            let h = compute_popup_hover(c, mx, my);
+            if c.popup == PopupKind::Search {
+                if h >= 0 && c.search_sel != h as usize { c.search_sel = h as usize; render_popup(); }
+                return 0;
+            }
+            if h != c.popup_hover { c.popup_hover = h; render_popup(); }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let (pw, _) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), 1);
+            if c.popup == PopupKind::Volume && mx >= 50 && mx <= pw - 12 && my >= 48 && my <= 78 {
+                c.slider_drag = 1; update_slider_from_mouse(c, mx, 1);
+            } else if c.popup == PopupKind::ControlCenter && mx >= 14 && mx <= pw - 14 {
+                if my >= 168 && my <= 194 { c.slider_drag = 1; update_slider_from_mouse(c, mx, 1); }
+                else if my >= 218 && my <= 246 { c.slider_drag = 2; update_slider_from_mouse(c, mx, 2); }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if c.slider_drag != 0 { c.slider_drag = 0; return 0; }
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let h = compute_popup_hover(c, mx, my);
+            match c.popup {
+                PopupKind::Home => {
+                    if h >= 100 && h <= 103 { execute_home_action(h); }
+                    else if h >= 0 && (h as usize) < HOME_ITEMS.len() { close_popup(); execute_home_action(HOME_ITEMS[h as usize].action); }
+                    else if h >= 10 && h <= 13 { close_popup(); execute_home_action(h); }
+                }
+                PopupKind::Search => {
+                    let res = filtered_search(&c.search_apps, &c.search_query);
+                    if h >= 0 && (h as usize) < res.len() { close_popup(); execute_search_item(&res[h as usize]); }
+                }
+                PopupKind::Wallpapers => {
+                    if h >= 0 && (h as usize) < c.wallpapers.len() {
+                        c.wp_sel = h as usize;
+                        let p = c.wallpapers[h as usize].clone();
+                        let ox = (c.popup_rect.left + mx) as f32;
+                        let oy = (c.popup_rect.top + my) as f32;
+                        close_popup(); start_wallpaper_transition(p, ox, oy);
+                    } else { close_popup(); }
+                }
+                PopupKind::Calendar => {
+                    if h == 50 { c.view_month -= 1; if c.view_month < 1 { c.view_month = 12; c.view_year -= 1; } render_popup(); }
+                    else if h == 51 { c.view_month += 1; if c.view_month > 12 { c.view_month = 1; c.view_year += 1; } render_popup(); }
+                }
+                PopupKind::Media => match h { 0 => enqueue_media_cmd(3), 1 => enqueue_media_cmd(1), 2 => enqueue_media_cmd(2), _ => {} },
+                PopupKind::Volume => { if h == 10 { let nm = !c.vol_muted; set_audio_mute(nm); c.vol_muted = nm; render_bar(); render_popup(); } }
+                PopupKind::Wifi => {
+                    if h == 92 {
+                        let next_on = !c.wifi_radio_on;
+                        c.net_status = if next_on { "Turning Wi-Fi on...".into() } else { "Turning Wi-Fi off...".into() };
+                        render_popup();
+                        spawn_toggle_radio(1, next_on);
+                    } else if h == 90 {
+                        close_popup(); shell_open("ms-settings:network-wifi");
+                    } else if h == 91 {
+                        c.net_status = "Scanning networks...".into();
+                        render_popup();
+                        spawn_net_bt_refresh(true, Some(String::new()));
+                    } else if h >= 0 && c.wifi_radio_on {
+                        if let Some(net) = c.wifi_nets.get(h as usize).cloned() {
+                            if net.connected {
+                                c.net_status = format!("Disconnecting {}...", net.ssid);
+                                render_popup();
+                                spawn_wifi_disconnect();
+                            } else if !net.saved && net.secured {
+                                close_popup();
+                                shell_open("ms-settings:network-wifi");
+                            } else {
+                                c.net_status = format!("Connecting to {}...", net.ssid);
+                                render_popup();
+                                spawn_wifi_connect(net.ssid, net.profile, net.saved);
+                            }
+                        }
+                    }
+                }
+                PopupKind::Bluetooth => {
+                    if h == 92 {
+                        let next_on = !c.bt_radio_on;
+                        c.net_status = if next_on { "Turning Bluetooth on...".into() } else { "Turning Bluetooth off...".into() };
+                        render_popup();
+                        spawn_toggle_radio(3, next_on);
+                    } else if h == 90 {
+                        close_popup(); shell_open("ms-settings:bluetooth");
+                    } else if h >= 0 && c.bt_radio_on {
+                        if let Some(dev) = c.bt_devs.get(h as usize).cloned() {
+                            let nxt_conn = !dev.connected;
+                            c.net_status = format!("{} {}...", if nxt_conn { "Connecting" } else { "Disconnecting" }, dev.name);
+                            render_popup();
+                            spawn_bt_toggle_dev(dev.addr, dev.name, nxt_conn);
+                        }
+                    }
+                }
+                PopupKind::Tray => {
+                    if h == 90 { refresh_tray_items(&mut c.tray_items); render_popup(); }
+                    else if h >= 0 {
+                        if let Some(it) = c.tray_items.iter().filter(|i| !i.hidden).nth(h as usize).cloned() {
+                            close_popup(); activate_tray_item(&it, false);
+                        }
+                    }
+                }
+                PopupKind::ControlCenter => {
+                    if h >= 100 && h <= 103 { execute_home_action(h); }
+                    else {
+                        match h {
+                            0 => { let nxt = !c.wifi_radio_on; spawn_toggle_radio(1, nxt); }
+                            1 => { let nxt = !c.bt_radio_on; spawn_toggle_radio(3, nxt); }
+                            2 => { c.high_perf = toggle_power_plan(); render_popup(); render_dock(); }
+                            3 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_popup(); render_dock(); }
+                            4 => { close_popup(); shell_open("ms-settings:display"); }
+                            5 => { close_popup(); trigger_sync_theme(); }
+                            20 => enqueue_media_cmd(3),
+                            21 => enqueue_media_cmd(1),
+                            22 => enqueue_media_cmd(2),
+                            30 => { close_popup(); open_files_app(); }
+                            31 => { close_popup(); shell_open("ms-settings:"); }
+                            32 => { close_popup(); let _ = LockWorkStation(); }
+                            _ => {}
+                        }
+                    }
+                }
+                PopupKind::Power => {
+                    close_popup();
+                    match h {
+                        0 => { let _ = LockWorkStation(); }
+                        1 => { let _ = ExitWindowsEx(0, 0); }
+                        2 => { let _ = SetSuspendState(0, 0, 0); }
+                        3 => spawn_hidden("shutdown.exe", &["/r", "/t", "0"]),
+                        4 => spawn_hidden("shutdown.exe", &["/s", "/t", "0"]),
+                        _ => {}
+                    }
+                }
+                PopupKind::None => {}
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let h = compute_popup_hover(c, mx, my);
+            if c.popup == PopupKind::Tray {
+                if h >= 0 && h != 90 {
+                    if let Some(it) = c.tray_items.iter().filter(|i| !i.hidden).nth(h as usize).cloned() {
+                        close_popup(); activate_tray_item(&it, true);
+                    }
+                }
+            } else if c.popup == PopupKind::ControlCenter {
+                if h == 0 { open_popup(PopupKind::Wifi, Some(c.popup_anchor)); }
+                else if h == 1 { open_popup(PopupKind::Bluetooth, Some(c.popup_anchor)); }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((w_param >> 16) & 0xFFFF) as i16;
+            if c.popup == PopupKind::Wallpapers && !c.wallpapers.is_empty() {
+                let n = c.wallpapers.len();
+                let next = if delta > 0 { c.wp_sel.saturating_sub(1) } else { (c.wp_sel + 1).min(n - 1) };
+                if next != c.wp_sel {
+                    c.wp_sel = next; c.wp_scroll_start = c.wp_scroll_cur; c.wp_scroll_target = next as f32; c.wp_scroll_ms = qpc_now_ms();
+                    refresh_hires_timer(c);
+                }
+            } else if c.popup == PopupKind::Search {
+                let res = filtered_search(&c.search_apps, &c.search_query);
+                if !res.is_empty() {
+                    if delta > 0 { c.search_sel = c.search_sel.saturating_sub(1); } else { c.search_sel = (c.search_sel + 1).min(res.len() - 1); }
+                    if c.search_sel < c.search_scroll { c.search_scroll = c.search_sel; } else if c.search_sel >= c.search_scroll + 9 { c.search_scroll = c.search_sel - 8; }
+                    render_popup();
+                }
+            } else if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
+                let nxt = if delta > 0 { (c.vol_pct + 2).min(100) } else { c.vol_pct.saturating_sub(2) };
+                set_audio_pct(nxt); c.vol_pct = nxt; render_bar(); render_popup(); show_osd(true, nxt, c.vol_muted);
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = w_param as u32;
+            if vk == 0x1B { close_popup(); return 0; }
+            if c.popup == PopupKind::Wallpapers && !c.wallpapers.is_empty() {
+                let n = c.wallpapers.len();
+                let nxt = match vk {
+                    0x25 | 0x26 => Some(c.wp_sel.saturating_sub(1)),
+                    0x27 | 0x28 => Some((c.wp_sel + 1).min(n - 1)),
+                    0x24 => Some(0),
+                    0x23 => Some(n - 1),
+                    0x0D | 0x20 => {
+                        let p = c.wallpapers[c.wp_sel.min(n - 1)].clone();
+                        let ox = (c.popup_rect.left + c.popup_rect.right) as f32 * 0.5;
+                        let oy = (c.popup_rect.top + c.popup_rect.bottom) as f32 * 0.5;
+                        close_popup(); start_wallpaper_transition(p, ox, oy); return 0;
+                    }
+                    _ => None,
+                };
+                if let Some(nx) = nxt {
+                    if nx != c.wp_sel { c.wp_sel = nx; c.wp_scroll_start = c.wp_scroll_cur; c.wp_scroll_target = nx as f32; c.wp_scroll_ms = qpc_now_ms(); refresh_hires_timer(c); }
+                }
+                return 0;
+            }
+            if c.popup == PopupKind::Search {
+                let res = filtered_search(&c.search_apps, &c.search_query);
+                let sync = |c: &mut AppCtx, len: usize| {
+                    if len == 0 { c.search_sel = 0; c.search_scroll = 0; return; }
+                    c.search_sel = c.search_sel.min(len - 1);
+                    if c.search_sel < c.search_scroll { c.search_scroll = c.search_sel; } else if c.search_sel >= c.search_scroll + 9 { c.search_scroll = c.search_sel - 8; }
+                };
+                match vk {
+                    0x28 if !res.is_empty() => { c.search_sel = (c.search_sel + 1) % res.len(); sync(c, res.len()); render_popup(); }
+                    0x26 if !res.is_empty() => { c.search_sel = if c.search_sel == 0 { res.len() - 1 } else { c.search_sel - 1 }; sync(c, res.len()); render_popup(); }
+                    0x09 if !res.is_empty() => {
+                        let rev = GetAsyncKeyState(0x10) < 0;
+                        c.search_sel = if rev { if c.search_sel == 0 { res.len() - 1 } else { c.search_sel - 1 } } else { (c.search_sel + 1) % res.len() };
+                        sync(c, res.len());
+                        render_popup();
+                    }
+                    0x22 if !res.is_empty() => { c.search_sel = (c.search_sel + 9).min(res.len() - 1); sync(c, res.len()); render_popup(); }
+                    0x21 if !res.is_empty() => { c.search_sel = c.search_sel.saturating_sub(9); sync(c, res.len()); render_popup(); }
+                    0x0D if !res.is_empty() => { let s = res[c.search_sel.min(res.len() - 1)].clone(); close_popup(); execute_search_item(&s); }
+                    0x08 if !c.search_query.is_empty() => { if GetAsyncKeyState(0x11) < 0 { c.search_query.clear(); } else { c.search_query.pop(); } c.search_sel = 0; c.search_scroll = 0; render_popup(); }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CHAR => {
+            if c.popup == PopupKind::Search {
+                if let Some(ch) = char::from_u32(w_param as u32) {
+                    if !ch.is_control() { c.search_query.push(ch); c.search_sel = 0; c.search_scroll = 0; render_popup(); }
+                }
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if matches!(c.popup, PopupKind::Search | PopupKind::Wallpapers) && (qpc_now_ms() - c.popup_focus_open_ms > 220.0) {
+                close_popup();
+            }
+            0
+        }
+        WM_APP_WALL_READY => {
+            if l_param != 0 {
+                let b = Box::from_raw(l_param as *mut (usize, Vec<u8>));
+                let (idx, pix) = *b;
+                if c.popup == PopupKind::Wallpapers && w_param == WALL_GEN.load(Ordering::Relaxed) {
+                    if let Some(bmp) = GpuBmp::from_pbgra(&pix, 224, 136) {
+                        c.wp_thumbs.insert(idx, bmp);
+                        render_popup();
+                    }
+                }
+            }
+            0
+        }
+        WM_TIMER => {
+            if w_param == TIMER_OUTSIDE_CLICK {
+                if c.popup != PopupKind::None && c.slider_drag == 0 {
+                    let down = GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0;
+                    let mut pt = Point::default();
+                    if down && GetCursorPos(&mut pt) != 0 {
+                        let r = c.popup_rect; let br = c.bar_rect;
+                        let in_p = pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+                        let in_b = pt.x >= br.left && pt.x <= br.right && pt.y >= br.top && pt.y <= br.bottom;
+                        if !in_p && !in_b { close_popup(); }
+                    }
+                }
+                return 0;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe extern "system" fn dock_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    let c = ctx_mut();
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut tme = TrackMouseEvent { cb_size: size_of::<TrackMouseEvent>() as u32, dw_flags: TME_LEAVE, hwnd_track: hwnd, dw_hover_time: 0 };
+            let _ = TrackMouseEvent(&mut tme);
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let (z, item, cls) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
+            if (z, item, cls) != (c.dock_hov_zone, c.dock_hov_item, c.dock_hov_close) {
+                c.dock_hov_zone = z; c.dock_hov_item = item; c.dock_hov_close = cls; render_dock();
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if c.dock_hov_zone != 0 || c.dock_hov_item != -1 {
+                c.dock_hov_zone = 0; c.dock_hov_item = -1; c.dock_hov_close = false; render_dock();
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let (z, item, cls) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
+            match z {
+                1 => set_dock_open(!c.dock_open),
+                5 => { c.dock_pinned = !c.dock_pinned; render_dock(); }
+                6 => set_dock_open(false),
+                2 => {
+                    if !c.dock_open {
+                        match item {
+                            0 => launch_alacritty(false),
+                            1 => open_files_app(),
+                            2 => open_browser_app(),
+                            3 => launch_alacritty(true),
+                            _ => {}
+                        }
+                    } else {
+                        match item {
+                            0 => launch_alacritty(false),
+                            1 => launch_alacritty(true),
+                            2 => open_files_app(),
+                            3 => shell_open("ms-screenclip:"),
+                            4 => { c.high_perf = toggle_power_plan(); render_dock(); }
+                            5 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_dock(); }
+                            _ => {}
+                        }
+                    }
+                }
+                4 => match item {
+                    0 => { c.high_perf = toggle_power_plan(); render_dock(); }
+                    1 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_dock(); }
+                    2 => dispatch_wm_action(ACT_TOGGLE_MONOCLE),
+                    3 => dispatch_wm_action(ACT_RETILE),
+                    4 => { let _ = LockWorkStation(); }
+                    _ => {}
+                },
+                7 => match item {
+                    0 => dispatch_wm_action(ACT_RETILE),
+                    1 => dispatch_wm_action(ACT_TOGGLE_MONOCLE),
+                    2 => dispatch_wm_action(ACT_TOGGLE_FLOAT),
+                    3 => trigger_sync_theme(),
+                    _ => {}
+                },
+                3 | 8 if item >= 0 => {
+                    if let Some(app) = c.dock_apps.get(item as usize).cloned() {
+                        if cls {
+                            let _ = PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                        } else {
+                            if !c.dock_pinned { set_dock_open(false); }
+                            let old_ws = c.wm.active_ws;
+                            let cfg = c.cfg.clone(); let dl = dock_reserve_left(c);
+                            c.wm.focus_or_switch_to(app.hwnd, &cfg, dl);
+                            sync_ws_pill_anim(c, old_ws);
+                            refresh_hires_timer(c);
+                            render_bar();
+                        }
+                    }
+                }
+                9 => match item {
+                    0 => dispatch_wm_action(ACT_RETILE),
+                    1 => shell_open(r"C:\Program Files\Zen Browser\zen.exe"),
+                    _ => { let _ = LockWorkStation(); }
+                },
+                _ => {}
+            }
+            0
+        }
+        WM_RBUTTONUP | WM_MBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let (z, item, _) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
+            if z == 2 && item == 0 { launch_alacritty(true); }
+            else if (z == 3 || z == 8) && item >= 0 {
+                if let Some(app) = c.dock_apps.get(item as usize).cloned() {
+                    let _ = PostMessageW(app.hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            0
+        }
+        WM_TIMER => {
+            if w_param == TIMER_DOCK_OUTSIDE && c.dock_open && !c.dock_pinned {
+                let mut pt = Point::default(); let mut r = Rect::default();
+                if GetCursorPos(&mut pt) != 0 && GetWindowRect(hwnd, &mut r) != 0 {
+                    let lbtn = GetAsyncKeyState(0x01) < 0;
+                    if lbtn && (pt.x < r.left - 8 || pt.x > r.right + 8 || pt.y < r.top - 8 || pt.y > r.bottom + 8) {
+                        set_dock_open(false);
+                    }
+                }
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe extern "system" fn switcher_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    if msg == WM_TIMER && w_param == TIMER_SW_ALT_GUARD {
+        let c = ctx_mut();
+        if c.sw_visible && GetAsyncKeyState(0xA4) >= 0 && GetAsyncKeyState(0xA5) >= 0 {
+            let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !mh.is_null() { let _ = PostMessageW(mh, WM_APP_ALTTAB_COMMIT, 0, 0); }
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe extern "system" fn osd_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    if msg == WM_TIMER && w_param == TIMER_OSD_HIDE {
+        let c = ctx_mut();
+        let _ = KillTimer(hwnd, TIMER_OSD_HIDE);
+        if c.cfg.enable_animations {
+            c.osd_phase = 2;
+            c.osd_anim_ms = qpc_now_ms();
+            c.osd_animating = true;
+            refresh_hires_timer(c);
+        } else {
+            c.osd_phase = 0;
+            c.osd_animating = false;
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe extern "system" fn border_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    if msg == WM_NCHITTEST {
+        return HTTRANSPARENT;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe extern "system" fn wp_trans_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    if msg == WM_NCHITTEST {
+        return HTTRANSPARENT;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe extern "system" fn tray_proxy_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    if msg == WM_COPYDATA {
+        let c = ctx_mut();
+        if handle_tray_copydata(&mut c.tray_items, &mut c.icons, l_param) {
+            render_bar();
+            if c.popup == PopupKind::Tray { render_popup(); }
+        }
+        let real = REAL_TRAY_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !real.is_null() && real != hwnd {
+            let mut res = 0usize;
+            let _ = SendMessageTimeoutW(real, msg, w_param, l_param, 2, 80, &mut res);
+            return res as Lresult;
+        }
+        return 1;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+fn reg_class(inst: Hinstance, name: &str, proc_fn: unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult, cursor: Handle) {
+    let wname = wide(name);
+    unsafe {
+        RegisterClassExW(&WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0, lpfn_wnd_proc: proc_fn, cb_cls_extra: 0, cb_wnd_extra: 0,
+            h_instance: inst, h_icon: null_mut(), h_cursor: cursor, hbr_background: null_mut(),
+            lpsz_menu_name: null(), lpsz_class_name: wname.as_ptr(), h_icon_sm: null_mut(),
+        });
+    }
+}
+
+fn main() {
+    unsafe {
+        let _ = CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+
+        let mutex_n = wide(r"Local\CaelestiaWmUnifiedMutex");
+        let _mtx = CreateMutexW(null_mut(), 1, mutex_n.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS { return; }
+
+        let mut freq = 1i64;
+        let _ = QueryPerformanceFrequency(&mut freq);
+        QPC_FREQ.store(freq as isize, Ordering::Relaxed);
+
+        if !init_gpu() { return; }
+
+        let hinst = GetModuleHandleW(null());
+        let cursor = LoadCursorW(null_mut(), 32512);
+
+        reg_class(hinst, "CaelestiaMainMsgWnd", main_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaBarWnd", bar_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaBarPopupWnd", popup_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaSideDockWnd", dock_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaSwitcherWnd", switcher_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaOsdWnd", osd_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaBorderWnd", border_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaMorphWnd", border_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaWpTransWnd", wp_trans_wnd_proc, cursor);
+
+        let h_main = CreateWindowExW(0, wide("CaelestiaMainMsgWnd").as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), hinst, null_mut());
+        MAIN_HWND.store(h_main as usize, Ordering::Relaxed);
+
+        let h_bar = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("CaelestiaBarWnd").as_ptr(), wide("CaelestiaBarWnd").as_ptr(), WS_POPUP, 0, 5, 1300, 34, null_mut(), null_mut(), hinst, null_mut());
+        BAR_HWND.store(h_bar as usize, Ordering::Relaxed);
+
+        let h_pop = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("CaelestiaBarPopupWnd").as_ptr(), wide("CaelestiaBarPopupWnd").as_ptr(), WS_POPUP, 40, 46, 300, 300, null_mut(), null_mut(), hinst, null_mut());
+        POPUP_HWND.store(h_pop as usize, Ordering::Relaxed);
+
+        let h_dock = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("CaelestiaSideDockWnd").as_ptr(), wide("CaelestiaSideDockWnd").as_ptr(), WS_POPUP, 6, 200, RAIL_W, 420, null_mut(), null_mut(), hinst, null_mut());
+        DOCK_HWND.store(h_dock as usize, Ordering::Relaxed);
+
+        let h_sw = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("CaelestiaSwitcherWnd").as_ptr(), wide("CaelestiaSwitcherWnd").as_ptr(), WS_POPUP, 200, 200, 300, 152, null_mut(), null_mut(), hinst, null_mut());
+        SWITCHER_HWND.store(h_sw as usize, Ordering::Relaxed);
+
+        let h_osd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaOsdWnd").as_ptr(), wide("CaelestiaOsdWnd").as_ptr(), WS_POPUP, 500, 680, 250, 40, null_mut(), null_mut(), hinst, null_mut());
+        OSD_HWND.store(h_osd as usize, Ordering::Relaxed);
+
+        let h_border = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaBorderWnd").as_ptr(), wide("CaelestiaBorderWnd").as_ptr(), WS_POPUP, 0, 0, 200, 200, null_mut(), null_mut(), hinst, null_mut());
+        BORDER_HWND.store(h_border as usize, Ordering::Relaxed);
+
+        let mi0 = primary_monitor_info();
+        let mw0 = (mi0.rc_monitor.right - mi0.rc_monitor.left).max(640);
+        let mh0 = (mi0.rc_monitor.bottom - mi0.rc_monitor.top).max(400);
+        let h_wp_trans = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaWpTransWnd").as_ptr(), wide("CaelestiaWpTransWnd").as_ptr(), WS_POPUP, mi0.rc_monitor.left, mi0.rc_monitor.top, mw0, mh0, null_mut(), null_mut(), hinst, null_mut());
+        WP_TRANS_HWND.store(h_wp_trans as usize, Ordering::Relaxed);
+
+        // Save Explorer real tray before registering proxy
+        let tray_cls = wide("Shell_TrayWnd");
+        let real_tray = FindWindowW(tray_cls.as_ptr(), null());
+        if !real_tray.is_null() { REAL_TRAY_HWND.store(real_tray as usize, Ordering::Relaxed); }
+        let tc = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED_MSG.store(tc, Ordering::Relaxed);
+        reg_class(hinst, "Shell_TrayWnd", tray_proxy_wnd_proc, cursor);
+        let h_proxy = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, tray_cls.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null_mut());
+        TRAY_PROXY_HWND.store(h_proxy as usize, Ordering::Relaxed);
+
+        let cfg = load_config();
+        let mut wm = WmEngine::new();
+        wm.border_hwnd = h_border;
+        wm.border_surf = Some(GpuSurface::create(h_border, 200, 200));
+        for _ in 0..4 {
+            let h_morph = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaMorphWnd").as_ptr(), wide("CaelestiaMorphWnd").as_ptr(), WS_POPUP, 0, 0, 200, 200, null_mut(), null_mut(), hinst, null_mut());
+            let m_surf = GpuSurface::create(h_morph, 1, 1);
+            m_surf.release_backing();
+            wm.morph_pool.push((h_morph, m_surf));
+        }
+
+        let (vp, vm) = read_audio();
+        let mut ctx = Box::new(AppCtx {
+            cfg: cfg.clone(),
+            pal: read_palette(),
+            icons: IconCache::new(),
+            media_art: MediaArtCache::new(),
+            media: MediaSnapshot::default(),
+            wm,
+            bar_surf: GpuSurface::create(h_bar, 1300, 34),
+            pop_surf: GpuSurface::create(h_pop, 300, 300),
+            dock_surf: GpuSurface::create(h_dock, RAIL_W, 420),
+            sw_surf: GpuSurface::create(h_sw, 300, 152),
+            osd_surf: GpuSurface::create(h_osd, 250, 40),
+            bar_rect: Rect::default(),
+            pills: Vec::with_capacity(28),
+            hover_pill: None,
+            tracking_bar: false,
+            ws_anim_pos: 0.0,
+            ws_anim_start: 0.0,
+            ws_anim_ms: 0.0,
+            active_title: String::from("Desktop"),
+            active_mode: String::from("BSP"),
+            active_alt: false,
+            suppressed_hide: false,
+            user_drag_hwnd: 0,
+            clock_str: String::new(),
+            clock_alt_str: String::new(),
+            clock_alt: false,
+            year: 2026, month: 12, day: 17, view_year: 2026, view_month: 12,
+            prev_idle: 0, prev_kern: 0, prev_user: 0,
+            cpu_pct: 0, ram_pct: 0, ram_used_gb: 0.0, ram_alt: false,
+            vol_pct: vp, vol_muted: vm,
+            bright_pct: read_brightness(),
+            high_perf: is_high_perf_plan(),
+            eye_warm: false, saved_gamma: None,
+            batt_present: false, batt_pct: 100, batt_charging: false, batt_secs: 0, batt_alt: false,
+            wifi_connected: false, wifi_radio_on: true, wifi_ssid: String::new(), wifi_sig: 0, wifi_alt: false,
+            wifi_nets: Vec::new(), bt_radio_on: true, bt_devs: Vec::new(),
+            net_status: String::new(), last_net_gen: 0, last_drag_end_hwnd: 0, last_drag_end_ms: 0.0, tray_items: Vec::new(),
+            popup: PopupKind::None, popup_rect: Rect::default(),
+            popup_anchor: bar_ui::RectF { x: 8.0, y: 0.0, w: 34.0, h: 34.0 },
+            popup_anim_ms: 0.0, popup_closing: false, popup_animating: false, popup_w: 300, popup_h: 300,
+            popup_hover: -1, popup_focus_open_ms: 0.0, slider_drag: 0,
+            search_query: String::new(), search_apps: Vec::new(), search_sel: 0, search_scroll: 0,
+            wallpapers: Vec::new(), wp_thumbs: HashMap::new(), wp_sel: 0,
+            wp_scroll_cur: 0.0, wp_scroll_target: 0.0, wp_scroll_start: 0.0, wp_scroll_ms: 0.0, wp_loading: false,
+            dock_open: false, dock_pinned: false,
+            dock_cur_w: RAIL_W, dock_cur_h: 400, dock_target_h: 400, dock_phase: 0, dock_anim_ms: 0.0,
+            dock_hov_zone: 0, dock_hov_item: -1, dock_hov_close: false, dock_apps: Vec::new(),
+            sw_items: Vec::new(), sw_sel: 0, sw_sel_cur: 0.0, sw_sel_start: 0.0, sw_sel_ms: 0.0, sw_visible: false, sw_anim_ms: 0.0, sw_animating: false,
+            osd_is_vol: true, osd_pct: vp, osd_pct_cur: vp as f32, osd_pct_start: vp as f32, osd_fill_ms: 0.0, osd_muted: vm, osd_anim_ms: 0.0, osd_phase: 0, osd_animating: false,
+            wp_trans_surf: GpuSurface::create(h_wp_trans, mw0, mh0),
+            wp_old_bmp: None, wp_new_bmp: None, wp_trans_ms: 0.0, wp_os_done_ms: 0.0, wp_fade_ms: 0.0, wp_fade_phase: 0,
+            wp_trans_origin: (mw0 as f32 * 0.5, mh0 as f32 * 0.5), wp_pending_path: None, wp_trans_mode: 0,
+        });
+        update_clock(&mut ctx);
+        update_metrics(&mut ctx);
+        CTX_PTR = Box::into_raw(ctx);
+
+        hide_native_taskbar_quick();
+        apply_work_area(&cfg);
+        if tc != 0 { let _ = PostMessageW(HWND_BROADCAST, tc, 0, 0); }
+
+        let vsync_jh = spawn_vsync_thread();
+        let hook_jh = spawn_hooks_thread(hinst as usize);
+        let ev_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let mv_hook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+        spawn_smtc_thread();
+        spawn_apps_cache_refresh();
+
+        let c = ctx_mut();
+        let dl = dock_reserve_left(c);
+        c.wm.scan_and_reconcile(&cfg, dl, false);
+        c.dock_apps = c.wm.collect_dock_apps(false);
+        c.dock_cur_h = rail_target_height(c.dock_apps.len());
+        c.dock_target_h = c.dock_cur_h;
+
+        let _ = ShowWindow(h_bar, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(h_dock, SW_SHOWNOACTIVATE);
+        render_bar();
+        render_dock();
+
+        let _ = SetTimer(h_main, TIMER_FAST_CLOCK, 1000, null_mut());
+        let _ = SetTimer(h_main, TIMER_METRICS, 3000, null_mut());
+        let _ = SetTimer(h_main, TIMER_NET_SLOW, 10000, null_mut());
+        let _ = SetTimer(h_main, TIMER_HIDE_TRAY, 1500, null_mut());
+        let _ = SetTimer(h_main, TIMER_STARTUP_DEFER, 1800, null_mut());
+
+        let mut msg: Msg = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+
+        VSYNC_STOP.store(true, Ordering::Release);
+        vsync_pair().1.notify_all();
+        let _ = vsync_jh.join();
+        if !ev_hook.is_null() { let _ = UnhookWinEvent(ev_hook); }
+        if !fg_hook.is_null() { let _ = UnhookWinEvent(fg_hook); }
+        if !mv_hook.is_null() { let _ = UnhookWinEvent(mv_hook); }
+        stop_hooks_thread(hook_jh);
+        shutdown_gpu();
+    }
+}
