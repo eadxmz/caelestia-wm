@@ -1,0 +1,77 @@
+name: CI Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            installer
+
+      - name: Build release binaries, portable zip, and setup executable
+        shell: pwsh
+        run: |
+          ./scripts/build-release.ps1 -Version "ci-$($env:GITHUB_RUN_NUMBER)"
+
+      - name: Verify installer portable extract & uninstall roundtrip
+        shell: pwsh
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP "caelestia-sandbox"
+          $p1 = Start-Process -FilePath .\dist\Caelestia-Setup.exe -ArgumentList @('--install', '--silent', '--portable', '--dir', $sandbox) -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { exit $p1.ExitCode }
+          $expected = @(
+            "caelestia.exe",
+            "taskbar-ctl.exe",
+            "caelestia-uninstall.exe",
+            "caelestia-bar.json",
+            "caelestia-palette.json",
+            "hide-taskbar.ps1",
+            "restore-taskbar.ps1",
+            "set-custom-shell.ps1",
+            "enable-admin-wm.ps1",
+            "sync-theme.ps1",
+            "alacritty-init.cmd",
+            "taskbar-ctl.rs",
+            "fastfetch\config.jsonc"
+          )
+          foreach ($rel in $expected) {
+            $p = Join-Path $sandbox $rel
+            if (-not (Test-Path $p)) { throw "Missing installed file: $p" }
+          }
+          $p2 = Start-Process -FilePath .\dist\Caelestia-Setup.exe -ArgumentList @('--uninstall', '--silent', '--portable', '--purge-configs', '--dir', $sandbox) -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
+          if (Test-Path $sandbox) { throw "Sandbox folder was not cleaned up: $sandbox" }
+          Write-Host "Installer portable roundtrip verified cleanly."
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: caelestia-wm-windows-x86_64
+          path: |
+            dist/Caelestia-Setup.exe
+            dist/caelestia-wm-*-windows-x86_64.zip

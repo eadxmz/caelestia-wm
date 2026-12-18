@@ -1,6 +1,10 @@
 /target/
+/installer/target/
+/dist/
+Cargo.lock
 *.exe
 *.pdb
+*.zip
 *.o
 *.a
 *.lib

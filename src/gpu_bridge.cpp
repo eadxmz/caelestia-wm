@@ -6,9 +6,6 @@
 #include <dwrite.h>
 #include <dcomp.h>
 #include <wincodec.h>
-#include <roapi.h>
-#include <winstring.h>
-#include <asyncinfo.h>
 #include <bluetoothapis.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -901,13 +898,14 @@ static const GUID kBtSvcGuids[5] = {
 
 struct RtVtbl { void* m[16]; };
 struct RtObj  { RtVtbl* v; };
+typedef void* RT_HSTRING;
 
 struct RtRuntime {
-    HRESULT (WINAPI *RoInit)(RO_INIT_TYPE);
+    HRESULT (WINAPI *RoInit)(int);
     void    (WINAPI *RoUninit)(void);
-    HRESULT (WINAPI *RoAct)(HSTRING, REFIID, void**);
-    HRESULT (WINAPI *StrNew)(LPCWSTR, UINT32, HSTRING*);
-    HRESULT (WINAPI *StrDel)(HSTRING);
+    HRESULT (WINAPI *RoAct)(RT_HSTRING, REFIID, void**);
+    HRESULT (WINAPI *StrNew)(LPCWSTR, UINT32, RT_HSTRING*);
+    HRESULT (WINAPI *StrDel)(RT_HSTRING);
     bool inited;
     bool loaded;
 };
@@ -919,13 +917,13 @@ static bool rt_open(RtRuntime& rt) {
     if (!m_rt) m_rt = LoadLibraryW(L"api-ms-win-core-winrt-l1-1-0.dll");
     if (!m_st) m_st = LoadLibraryW(L"api-ms-win-core-winrt-string-l1-1-0.dll");
     if (!m_rt || !m_st) return false;
-    rt.RoInit   = (HRESULT (WINAPI*)(RO_INIT_TYPE))GetProcAddress(m_rt, "RoInitialize");
+    rt.RoInit   = (HRESULT (WINAPI*)(int))GetProcAddress(m_rt, "RoInitialize");
     rt.RoUninit = (void    (WINAPI*)(void))GetProcAddress(m_rt, "RoUninitialize");
-    rt.RoAct    = (HRESULT (WINAPI*)(HSTRING, REFIID, void**))GetProcAddress(m_rt, "RoGetActivationFactory");
-    rt.StrNew   = (HRESULT (WINAPI*)(LPCWSTR, UINT32, HSTRING*))GetProcAddress(m_st, "WindowsCreateString");
-    rt.StrDel   = (HRESULT (WINAPI*)(HSTRING))GetProcAddress(m_st, "WindowsDeleteString");
+    rt.RoAct    = (HRESULT (WINAPI*)(RT_HSTRING, REFIID, void**))GetProcAddress(m_rt, "RoGetActivationFactory");
+    rt.StrNew   = (HRESULT (WINAPI*)(LPCWSTR, UINT32, RT_HSTRING*))GetProcAddress(m_st, "WindowsCreateString");
+    rt.StrDel   = (HRESULT (WINAPI*)(RT_HSTRING))GetProcAddress(m_st, "WindowsDeleteString");
     if (!rt.RoInit || !rt.RoAct || !rt.StrNew || !rt.StrDel) return false;
-    HRESULT hr = rt.RoInit(RO_INIT_MULTITHREADED);
+    HRESULT hr = rt.RoInit(1 /* RO_INIT_MULTITHREADED */);
     rt.inited = (hr == S_OK || hr == S_FALSE);
     rt.loaded = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
     return rt.loaded;
@@ -937,16 +935,17 @@ static void rt_close(RtRuntime& rt) {
 
 static int rt_wait_async(void* op, int max_ms) {
     if (!op) return -1;
-    IAsyncInfo* ai = nullptr;
+    RtObj* ai = nullptr;
     if (FAILED(((IUnknown*)op)->QueryInterface(kIID_IAsyncInfoRT, (void**)&ai)) || !ai) return -1;
-    AsyncStatus st = Started;
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetStatus)(void*, int*);
+    int st = 0; // AsyncStatus::Started = 0, Completed = 1
     int ticks = (max_ms / 10) + 1;
     for (int i = 0; i < ticks; i++) {
-        if (FAILED(ai->get_Status(&st)) || st != Started) break;
+        if (FAILED(((FnGetStatus)ai->v->m[7])(ai, &st)) || st != 0) break;
         Sleep(10);
     }
-    ai->Release();
-    return (int)st;
+    ((IUnknown*)ai)->Release();
+    return st;
 }
 
 int gpu_get_radio_states(int* wifi_on, int* bt_on) {
@@ -954,7 +953,7 @@ int gpu_get_radio_states(int* wifi_on, int* bt_on) {
     if (bt_on)   *bt_on   = -1;
     RtRuntime rt;
     if (!rt_open(rt)) return 0;
-    HSTRING hs = nullptr;
+    RT_HSTRING hs = nullptr;
     const wchar_t* cls = L"Windows.Devices.Radios.Radio";
     rt.StrNew(cls, (UINT32)wcslen(cls), &hs);
     RtObj* stat = nullptr;
@@ -999,7 +998,7 @@ int gpu_get_radio_states(int* wifi_on, int* bt_on) {
 int gpu_set_radio_state(int kind, int enable) {
     RtRuntime rt;
     if (!rt_open(rt)) return 0;
-    HSTRING hs = nullptr;
+    RT_HSTRING hs = nullptr;
     const wchar_t* cls = L"Windows.Devices.Radios.Radio";
     rt.StrNew(cls, (UINT32)wcslen(cls), &hs);
     RtObj* stat = nullptr;

@@ -1,0 +1,14 @@
+[package]
+name = "caelestia-setup"
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/eadxmz/caelestia-wm"
+description = "Standalone Windows 11 GUI/CLI installer and uninstaller for caelestia-wm"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
