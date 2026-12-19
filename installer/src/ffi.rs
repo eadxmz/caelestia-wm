@@ -131,6 +131,9 @@ pub const SPIF_SENDCHANGE: u32 = 0x0002;
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
+pub const SPI_SETWINARRANGING: u32 = 0x0083;
+pub const SPI_SETSNAPSIZING: u32 = 0x008F;
 pub const KEY_READ: u32 = 0x20019;
 pub const KEY_WRITE: u32 = 0x20006;
 pub const KEY_ALL_ACCESS: u32 = 0xF003F;
@@ -348,6 +351,37 @@ extern "system" {
     pub fn GetMonitorInfoW(hMonitor: HANDLE, lpmi: *mut MONITORINFO) -> BOOL;
     pub fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub fn SetProcessDPIAware() -> BOOL;
+    pub fn SetWindowsHookExW(idHook: i32, lpfn: *const core::ffi::c_void, hmod: HINSTANCE, dwThreadId: DWORD) -> HANDLE;
+    pub fn UnhookWindowsHookEx(hhk: HANDLE) -> BOOL;
+    pub fn CallNextHookEx(hhk: HANDLE, nCode: i32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn RegisterRawInputDevices(pRawInputDevices: *const RAWINPUTDEVICE, uiNumDevices: UINT, cbSize: UINT) -> BOOL;
+    pub fn GetRawInputData(hRawInput: HANDLE, uiCommand: UINT, pData: LPVOID, pcbSize: *mut UINT, cbSizeHeader: UINT) -> UINT;
+    pub fn GetRawInputDeviceInfoW(hDevice: HANDLE, uiCommand: UINT, pData: LPVOID, pcbSize: *mut UINT) -> UINT;
+}
+
+#[repr(C)]
+pub struct RAWINPUTDEVICE {
+    pub usUsagePage: u16,
+    pub usUsage: u16,
+    pub dwFlags: DWORD,
+    pub hwndTarget: HWND,
+}
+
+#[repr(C)]
+pub struct RAWINPUTHEADER {
+    pub dwType: DWORD,
+    pub dwSize: DWORD,
+    pub hDevice: HANDLE,
+    pub wParam: WPARAM,
+}
+
+#[repr(C)]
+pub struct KBDLLHOOKSTRUCT {
+    pub vkCode: DWORD,
+    pub scanCode: DWORD,
+    pub flags: DWORD,
+    pub time: DWORD,
+    pub dwExtraInfo: usize,
 }
 
 #[link(name = "gdi32")]

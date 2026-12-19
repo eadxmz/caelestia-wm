@@ -1,9 +1,12 @@
 #![allow(dead_code, non_snake_case)]
 
 use std::ffi::c_void;
-use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 
+use crate::config::{CaelestiaConfig, KeyAction, KeyCombo};
 use crate::win32::*;
 use crate::wm::focus_hwnd_clean;
 
@@ -42,6 +45,17 @@ pub const ACT_CLOSE: usize = 253;
 pub const ACT_MINIMIZE: usize = 254;
 pub const ACT_OPEN_FILES: usize = 260;
 pub const ACT_SNIP: usize = 261;
+pub const ACT_SPLIT_H: usize = 262;
+pub const ACT_SPLIT_V: usize = 263;
+pub const ACT_BRIGHT_UP: usize = 264;
+pub const ACT_BRIGHT_DOWN: usize = 265;
+pub const ACT_VOL_UP: usize = 266;
+pub const ACT_VOL_DOWN: usize = 267;
+pub const ACT_VOL_MUTE: usize = 268;
+pub const ACT_RELOAD_CFG: usize = 269;
+pub const ACT_MEDIA_PLAY: usize = 270;
+pub const ACT_MEDIA_NEXT: usize = 271;
+pub const ACT_MEDIA_PREV: usize = 272;
 
 static WIN_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
@@ -117,7 +131,188 @@ extern "system" {
     fn SetThreadPriority(h_thread: Handle, n_priority: i32) -> Bool;
 }
 
-static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static LAST_HID_BRIGHT_MS: AtomicUsize = AtomicUsize::new(0);
+static TERM_HELD_VK: AtomicU32 = AtomicU32::new(0);
+static BLOCK_WIN_Z: AtomicBool = AtomicBool::new(true);
+static BLOCK_WIN_A: AtomicBool = AtomicBool::new(true);
+static PASS_WIN_V: AtomicBool = AtomicBool::new(true);
+static REPLACE_OSD: AtomicBool = AtomicBool::new(true);
+static FFM_ENABLED: AtomicBool = AtomicBool::new(true);
+static FFM_DELAY_MS: AtomicU32 = AtomicU32::new(35);
+
+#[derive(Clone, Default)]
+struct HookTable {
+    binds: Vec<(KeyCombo, KeyAction)>,
+}
+
+static HOOK_TABLE: OnceLock<RwLock<HookTable>> = OnceLock::new();
+
+fn hook_table_lock() -> &'static RwLock<HookTable> {
+    HOOK_TABLE.get_or_init(|| {
+        let cfg = crate::config::get_config_snapshot();
+        BLOCK_WIN_Z.store(cfg.general.block_win_z, Ordering::Relaxed);
+        BLOCK_WIN_A.store(cfg.general.block_win_a, Ordering::Relaxed);
+        PASS_WIN_V.store(cfg.general.pass_win_v_clipboard, Ordering::Relaxed);
+        REPLACE_OSD.store(cfg.hardware_keys.replace_native_osd, Ordering::Relaxed);
+        FFM_ENABLED.store(cfg.general.focus_follows_mouse, Ordering::Relaxed);
+        FFM_DELAY_MS.store(cfg.general.ffm_delay_ms.clamp(10, 400), Ordering::Relaxed);
+        RwLock::new(HookTable {
+            binds: cfg.keybinds.into_iter().map(|b| (b.combo, b.action)).collect(),
+        })
+    })
+}
+
+pub fn sync_hook_table(cfg: &CaelestiaConfig) {
+    BLOCK_WIN_Z.store(cfg.general.block_win_z, Ordering::Relaxed);
+    BLOCK_WIN_A.store(cfg.general.block_win_a, Ordering::Relaxed);
+    PASS_WIN_V.store(cfg.general.pass_win_v_clipboard, Ordering::Relaxed);
+    REPLACE_OSD.store(cfg.hardware_keys.replace_native_osd, Ordering::Relaxed);
+    FFM_ENABLED.store(cfg.general.focus_follows_mouse, Ordering::Relaxed);
+    FFM_DELAY_MS.store(cfg.general.ffm_delay_ms.clamp(10, 400), Ordering::Relaxed);
+    if let Ok(mut g) = hook_table_lock().write() {
+        g.binds = cfg.keybinds.iter().map(|b| (b.combo, b.action)).collect();
+    }
+}
+
+pub fn get_ffm_delay_ms() -> u32 {
+    FFM_DELAY_MS.load(Ordering::Relaxed)
+}
+
+#[repr(C)]
+struct RawInputDevice {
+    us_usage_page: u16,
+    us_usage: u16,
+    dw_flags: u32,
+    hwnd_target: Hwnd,
+}
+
+#[repr(C)]
+struct RawInputHeader {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: Handle,
+    w_param: Wparam,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterRawInputDevices(devs: *const RawInputDevice, num: u32, sz: u32) -> Bool;
+    fn GetRawInputData(hraw: Handle, cmd: u32, data: *mut c_void, pcb: *mut u32, hdr_sz: u32) -> u32;
+    fn GetRawInputDeviceInfoW(hdev: Handle, cmd: u32, data: *mut c_void, pcb: *mut u32) -> u32;
+}
+
+fn dispatch_action(action: KeyAction, vk: u32) {
+    match action {
+        KeyAction::FocusWs(ws) => post_main(WM_APP_WM_ACTION, ACT_FOCUS_WS_BASE + ws, 0),
+        KeyAction::MoveToWs(ws) => post_main(WM_APP_WM_ACTION, ACT_MOVE_WS_BASE + ws, 0),
+        KeyAction::FocusLeft => post_main(WM_APP_WM_ACTION, ACT_FOCUS_LEFT, 0),
+        KeyAction::FocusDown => post_main(WM_APP_WM_ACTION, ACT_FOCUS_DOWN, 0),
+        KeyAction::FocusUp => post_main(WM_APP_WM_ACTION, ACT_FOCUS_UP, 0),
+        KeyAction::FocusRight => post_main(WM_APP_WM_ACTION, ACT_FOCUS_RIGHT, 0),
+        KeyAction::MoveLeft => post_main(WM_APP_WM_ACTION, ACT_MOVE_LEFT, 0),
+        KeyAction::MoveDown => post_main(WM_APP_WM_ACTION, ACT_MOVE_DOWN, 0),
+        KeyAction::MoveUp => post_main(WM_APP_WM_ACTION, ACT_MOVE_UP, 0),
+        KeyAction::MoveRight => post_main(WM_APP_WM_ACTION, ACT_MOVE_RIGHT, 0),
+        KeyAction::CyclePrev => post_main(WM_APP_WM_ACTION, ACT_CYCLE_PREV, 0),
+        KeyAction::CycleNext => post_main(WM_APP_WM_ACTION, ACT_CYCLE_NEXT, 0),
+        KeyAction::Promote => post_main(WM_APP_WM_ACTION, ACT_PROMOTE, 0),
+        KeyAction::FlipSplit => post_main(WM_APP_WM_ACTION, ACT_FLIP_H, 0),
+        KeyAction::SplitHorizontal => post_main(WM_APP_WM_ACTION, ACT_SPLIT_H, 0),
+        KeyAction::SplitVertical => post_main(WM_APP_WM_ACTION, ACT_SPLIT_V, 0),
+        KeyAction::ResizeHInc => post_main(WM_APP_WM_ACTION, ACT_RESIZE_H_INC, 0),
+        KeyAction::ResizeHDec => post_main(WM_APP_WM_ACTION, ACT_RESIZE_H_DEC, 0),
+        KeyAction::ResizeVInc => post_main(WM_APP_WM_ACTION, ACT_RESIZE_V_INC, 0),
+        KeyAction::ResizeVDec => post_main(WM_APP_WM_ACTION, ACT_RESIZE_V_DEC, 0),
+        KeyAction::ToggleFloat => post_main(WM_APP_WM_ACTION, ACT_TOGGLE_FLOAT, 0),
+        KeyAction::ToggleMonocle => post_main(WM_APP_WM_ACTION, ACT_TOGGLE_MONOCLE, 0),
+        KeyAction::Retile => post_main(WM_APP_WM_ACTION, ACT_RETILE, 0),
+        KeyAction::CloseWindow => post_main(WM_APP_WM_ACTION, ACT_CLOSE, 0),
+        KeyAction::MinimizeWindow => post_main(WM_APP_WM_ACTION, ACT_MINIMIZE, 0),
+        KeyAction::LaunchTerminal => {
+            if vk == 0 || TERM_HELD_VK.swap(vk, Ordering::Relaxed) != vk {
+                post_main(WM_APP_LAUNCH_TERM, 0, 0);
+            }
+        }
+        KeyAction::LaunchTerminalAdmin => {
+            if vk == 0 || TERM_HELD_VK.swap(vk, Ordering::Relaxed) != vk {
+                post_main(WM_APP_LAUNCH_TERM, 1, 0);
+            }
+        }
+        KeyAction::OpenLauncher => post_main(WM_APP_TOGGLE_SEARCH, 0, 0),
+        KeyAction::ToggleHome => post_main(WM_APP_TOGGLE_HOME, 0, 0),
+        KeyAction::ToggleWallpapers => post_main(WM_APP_TOGGLE_WALLS, 0, 0),
+        KeyAction::ToggleControlCenter => post_main(WM_APP_TOGGLE_CTRL, 0, 0),
+        KeyAction::ToggleDrawer => post_main(WM_APP_TOGGLE_DRAWER, 0, 0),
+        KeyAction::ToggleTray => post_main(WM_APP_TOGGLE_TRAY, 0, 0),
+        KeyAction::OpenFiles => post_main(WM_APP_WM_ACTION, ACT_OPEN_FILES, 0),
+        KeyAction::ScreenSnip => post_main(WM_APP_WM_ACTION, ACT_SNIP, 0),
+        KeyAction::RunDialog => post_main(WM_APP_LAUNCH_RUN, 0, 0),
+        KeyAction::AltTabNext => {
+            ALT_TAB_ACTIVE.store(true, Ordering::Relaxed);
+            post_main(WM_APP_ALTTAB_STEP, 1, 0);
+        }
+        KeyAction::AltTabPrev => {
+            ALT_TAB_ACTIVE.store(true, Ordering::Relaxed);
+            post_main(WM_APP_ALTTAB_STEP, 0, 0);
+        }
+        KeyAction::VolumeUp => post_main(WM_APP_WM_ACTION, ACT_VOL_UP, 0),
+        KeyAction::VolumeDown => post_main(WM_APP_WM_ACTION, ACT_VOL_DOWN, 0),
+        KeyAction::VolumeMute => post_main(WM_APP_WM_ACTION, ACT_VOL_MUTE, 0),
+        KeyAction::BrightnessUp => {
+            LAST_HID_BRIGHT_MS.store(unsafe { GetTickCount64() } as usize, Ordering::Relaxed);
+            post_main(WM_APP_WM_ACTION, ACT_BRIGHT_UP, 0);
+        }
+        KeyAction::BrightnessDown => {
+            LAST_HID_BRIGHT_MS.store(unsafe { GetTickCount64() } as usize, Ordering::Relaxed);
+            post_main(WM_APP_WM_ACTION, ACT_BRIGHT_DOWN, 0);
+        }
+        KeyAction::MediaPlayPause => post_main(WM_APP_WM_ACTION, ACT_MEDIA_PLAY, 0),
+        KeyAction::MediaNext => post_main(WM_APP_WM_ACTION, ACT_MEDIA_NEXT, 0),
+        KeyAction::MediaPrev => post_main(WM_APP_WM_ACTION, ACT_MEDIA_PREV, 0),
+        KeyAction::ReloadConfig => post_main(WM_APP_WM_ACTION, ACT_RELOAD_CFG, 0),
+        KeyAction::BlockNative => {}
+    }
+}
+
+fn match_key_action(win: bool, ctrl: bool, alt: bool, shift: bool, vk: u32, scan: u32) -> Option<KeyAction> {
+    let guard = hook_table_lock().try_read().ok()?;
+    let mut found: Option<KeyAction> = None;
+    for (kc, act) in &guard.binds {
+        if kc.win == win && kc.ctrl == ctrl && kc.alt == alt && kc.shift == shift {
+            if kc.vk != 0 && kc.vk == vk {
+                found = Some(*act);
+            } else if kc.vk == 0 && kc.scan != 0 && kc.scan == scan {
+                found = Some(*act);
+            }
+        }
+    }
+    found
+}
+
+fn handle_hid_consumer_usages(usages: &[u16]) {
+    let now = unsafe { GetTickCount64() } as usize;
+    let tbl_opt = hook_table_lock().try_read().ok();
+    for &u in usages {
+        if u == 0 { continue; }
+        let mut handled = false;
+        if let Some(ref guard) = tbl_opt {
+            for (kc, act) in &guard.binds {
+                if kc.hid == u && !kc.win && !kc.ctrl && !kc.alt && !kc.shift {
+                    dispatch_action(*act, 0);
+                    handled = true;
+                }
+            }
+        }
+        if !handled && REPLACE_OSD.load(Ordering::Relaxed) && (u == 0x006F || u == 0x0070) {
+            let prev = LAST_HID_BRIGHT_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 50 {
+                LAST_HID_BRIGHT_MS.store(now, Ordering::Relaxed);
+                post_main(WM_APP_WM_ACTION, if u == 0x006F { ACT_BRIGHT_UP } else { ACT_BRIGHT_DOWN }, 0);
+            }
+        }
+    }
+}
 
 fn post_main(msg: u32, wp: Wparam, lp: Lparam) {
     let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
@@ -180,6 +375,9 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
             if is_up && (vk == 0x0D || is_mod) {
                 RETURN_DOWN.store(false, Ordering::Relaxed);
             }
+            if is_up && vk == TERM_HELD_VK.load(Ordering::Relaxed) {
+                TERM_HELD_VK.store(0, Ordering::Relaxed);
+            }
             // Always release matching swallowed non-modifier KEYUP cleanly; never block any modifier KEYUP!
             if is_up && !is_mod && vk < 256 && SWALLOWED_VKS[vk as usize].swap(false, Ordering::Relaxed) {
                 return 1;
@@ -229,34 +427,27 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 return 1;
             }
 
-            // 3) Ctrl+Enter / Ctrl+Shift+Enter -> Instant Alacritty Terminal
-            if vk == 0x0D && ctrl && !alt && !win {
-                if is_down {
-                    SWALLOWED_VKS[0x0D].store(true, Ordering::Relaxed);
-                    if !RETURN_DOWN.swap(true, Ordering::Relaxed) {
-                        post_main(WM_APP_LAUNCH_TERM, if shift { 1 } else { 0 }, 0);
-                    }
-                    return 1;
-                }
-            }
             if vk == 0x0D && is_up {
                 RETURN_DOWN.store(false, Ordering::Relaxed);
             }
 
-            // 3b) Alt+Enter -> Caelestia Search (all other Alt shortcuts stay native to apps!)
-            if vk == 0x0D && alt && !ctrl && !shift && !win && is_down {
-                SWALLOWED_VKS[0x0D].store(true, Ordering::Relaxed);
-                post_main(WM_APP_TOGGLE_SEARCH, 0, 0);
+            // 3) Explicitly pass Win+V cleanly through to Windows Clipboard History (no window shrink!)
+            if win && !ctrl && !alt && !shift && vk == 0x56 && PASS_WIN_V.load(Ordering::Relaxed) {
+                WIN_CHORD.store(true, Ordering::Relaxed);
+                return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as Hhook, n_code, w_param, l_param);
+            }
+
+            // 4) Explicitly block Win+Z (Snap Layouts) and Win+A (Quick Settings)
+            if win && !ctrl && !alt && ((vk == 0x5A && BLOCK_WIN_Z.load(Ordering::Relaxed)) || (vk == 0x41 && BLOCK_WIN_A.load(Ordering::Relaxed))) {
+                WIN_CHORD.store(true, Ordering::Relaxed);
+                WIN_SWALLOWED.store(true, Ordering::Relaxed);
+                if is_down && vk < 256 {
+                    SWALLOWED_VKS[vk as usize].store(true, Ordering::Relaxed);
+                }
                 return 1;
             }
 
-            // 4) Alt+Tab / Alt+Shift+Tab -> Same-Workspace Caelestia Switcher
-            if vk == 0x09 && alt && !ctrl && !win && is_down {
-                ALT_TAB_ACTIVE.store(true, Ordering::Relaxed);
-                SWALLOWED_VKS[0x09].store(true, Ordering::Relaxed);
-                post_main(WM_APP_ALTTAB_STEP, if shift { 0 } else { 1 }, 0);
-                return 1;
-            }
+            // 5) Escape cancels Alt+Tab switcher when active
             if is_down && vk == 0x1B && ALT_TAB_ACTIVE.load(Ordering::Relaxed) {
                 ALT_TAB_ACTIVE.store(false, Ordering::Relaxed);
                 SWALLOWED_VKS[0x1B].store(true, Ordering::Relaxed);
@@ -264,70 +455,28 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 return 1;
             }
 
-            // 4b) Win+Alt+R -> Windows Run Dialog (auto-tiled by WM)
-            if win && alt && !ctrl && is_down && vk == 0x52 {
-                post_main(WM_APP_LAUNCH_RUN, 0, 0);
-                WIN_CHORD.store(true, Ordering::Relaxed);
-                WIN_SWALLOWED.store(true, Ordering::Relaxed);
-                SWALLOWED_VKS[vk as usize].store(true, Ordering::Relaxed);
+            // 5b) Route Alt+F4 through CloseFocused so Flutter/tray apps (WARP, Metrolist) also close reliably
+            if is_down && !win && !ctrl && alt && !shift && vk == 0x73 {
+                SWALLOWED_VKS[0x73].store(true, Ordering::Relaxed);
+                post_main(WM_APP_WM_ACTION, ACT_CLOSE, 0);
                 return 1;
             }
 
-            // 5) SUPER (Win + ...) Hyprland native WM shortcuts!
-            if win && !alt && !ctrl && is_down {
-                let mut consumed = true;
-                match vk {
-                    0x09 => {} // Win+Tab -> disabled cleanly
-                    0x31..=0x35 => {
-                        let ws = (vk - 0x31) as usize;
-                        post_main(WM_APP_WM_ACTION, if shift { ACT_MOVE_WS_BASE + ws } else { ACT_FOCUS_WS_BASE + ws }, 0);
+            // 6) Unified config.yaml chord & hardware key lookup
+            if is_down {
+                if let Some(act) = match_key_action(win, ctrl, alt, shift, vk, k.scan_code) {
+                    dispatch_action(act, vk);
+                    if win {
+                        WIN_CHORD.store(true, Ordering::Relaxed);
+                        WIN_SWALLOWED.store(true, Ordering::Relaxed);
                     }
-                    0x48 | 0x25 => post_main(WM_APP_WM_ACTION, if shift { ACT_MOVE_LEFT } else { ACT_FOCUS_LEFT }, 0),  // H / Left
-                    0x4A | 0x28 => post_main(WM_APP_WM_ACTION, if shift { ACT_MOVE_DOWN } else { ACT_FOCUS_DOWN }, 0),  // J / Down
-                    0x4B | 0x26 => post_main(WM_APP_WM_ACTION, if shift { ACT_MOVE_UP } else { ACT_FOCUS_UP }, 0),      // K / Up
-                    0x4C | 0x27 => {
-                        // Win+L stays OS LockWorkStation; Win+Shift+L or Win+Right moves/focuses right!
-                        if vk == 0x27 || shift {
-                            post_main(WM_APP_WM_ACTION, if shift { ACT_MOVE_RIGHT } else { ACT_FOCUS_RIGHT }, 0);
-                        } else {
-                            consumed = false;
-                        }
+                    if vk < 256 {
+                        SWALLOWED_VKS[vk as usize].store(true, Ordering::Relaxed);
                     }
-                    0x0D => {
-                        if !RETURN_DOWN.swap(true, Ordering::Relaxed) {
-                            post_main(WM_APP_LAUNCH_TERM, if shift { 1 } else { 0 }, 0);
-                        }
-                    }
-                    0x20 => post_main(WM_APP_TOGGLE_SEARCH, 0, 0),    // Win+Space
-                    0x51 => post_main(WM_APP_WM_ACTION, ACT_CLOSE, 0), // Win+Q
-                    0x46 => post_main(WM_APP_WM_ACTION, ACT_TOGGLE_MONOCLE, 0), // Win+F
-                    0x56 => post_main(WM_APP_WM_ACTION, ACT_TOGGLE_FLOAT, 0),   // Win+V
-                    0x52 => post_main(WM_APP_WM_ACTION, if shift { ACT_RETILE } else { ACT_FLIP_H }, 0), // Win+R / Shift+R
-                    0x50 => post_main(WM_APP_WM_ACTION, ACT_PROMOTE, 0), // Win+P
-                    0x4D => post_main(WM_APP_WM_ACTION, ACT_MINIMIZE, 0), // Win+M
-                    0x45 => post_main(WM_APP_WM_ACTION, ACT_OPEN_FILES, 0), // Win+E -> RustyFiles
-                    0x57 => post_main(WM_APP_TOGGLE_WALLS, 0, 0),     // Win+W
-                    0x43 => post_main(WM_APP_TOGGLE_CTRL, 0, 0),      // Win+C
-                    0x44 => post_main(WM_APP_TOGGLE_DRAWER, 0, 0),    // Win+D
-                    0x42 => post_main(WM_APP_TOGGLE_TRAY, 0, 0),      // Win+B -> System Tray (prevents OS taskbar reveal)
-                    0x54 => post_main(WM_APP_WM_ACTION, ACT_TOGGLE_FLOAT, 0), // Win+T -> Toggle Float (prevents OS taskbar reveal)
-                    0x58 => post_main(WM_APP_WM_ACTION, ACT_FLIP_H, 0), // Win+X -> Flip split (blocks Windows Quick Link menu + taskbar reveal)
-                    0x53 => {
-                        if shift {
-                            post_main(WM_APP_WM_ACTION, ACT_SNIP, 0); // Win+Shift+S -> Snip
-                        } else {
-                            post_main(WM_APP_TOGGLE_SEARCH, 0, 0);    // Win+S -> Caelestia Search
-                        }
-                    }
-                    0xBB => post_main(WM_APP_WM_ACTION, if shift { ACT_RESIZE_V_INC } else { ACT_RESIZE_H_INC }, 0),
-                    0xBD => post_main(WM_APP_WM_ACTION, if shift { ACT_RESIZE_V_DEC } else { ACT_RESIZE_H_DEC }, 0),
-                    _ => consumed = false,
-                }
-                WIN_CHORD.store(true, Ordering::Relaxed);
-                if consumed {
-                    WIN_SWALLOWED.store(true, Ordering::Relaxed);
-                    if vk < 256 { SWALLOWED_VKS[vk as usize].store(true, Ordering::Relaxed); }
                     return 1;
+                }
+                if win {
+                    WIN_CHORD.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -335,8 +484,55 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
     CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as Hhook, n_code, w_param, l_param)
 }
 
+unsafe extern "system" fn raw_hid_wnd_proc(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresult {
+    const WM_INPUT: u32 = 0x00FF;
+    const RID_INPUT: u32 = 0x1000_0003;
+    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+    if msg == WM_INPUT && lp != 0 {
+        let mut sz = 0u32;
+        let _ = GetRawInputData(lp as Handle, RID_INPUT, null_mut(), &mut sz, size_of::<RawInputHeader>() as u32);
+        if sz >= size_of::<RawInputHeader>() as u32 && sz <= 2048 {
+            let mut buf = vec![0u8; sz as usize];
+            if GetRawInputData(lp as Handle, RID_INPUT, buf.as_mut_ptr() as *mut c_void, &mut sz, size_of::<RawInputHeader>() as u32) == sz {
+                let hdr = &*(buf.as_ptr() as *const RawInputHeader);
+                if hdr.dw_type == 2 /* RIM_TYPEHID */ && buf.len() >= size_of::<RawInputHeader>() + 8 {
+                    let hid_ptr = buf.as_ptr().add(size_of::<RawInputHeader>());
+                    let dw_size_hid = u32::from_le_bytes([*hid_ptr, *hid_ptr.add(1), *hid_ptr.add(2), *hid_ptr.add(3)]);
+                    let dw_count = u32::from_le_bytes([*hid_ptr.add(4), *hid_ptr.add(5), *hid_ptr.add(6), *hid_ptr.add(7)]);
+                    let raw_data_off = size_of::<RawInputHeader>() + 8;
+                    if dw_size_hid > 0 && dw_count > 0 && buf.len() >= raw_data_off + dw_size_hid as usize {
+                        let mut pp_sz = 0u32;
+                        let _ = GetRawInputDeviceInfoW(hdr.h_device, RIDI_PREPARSEDDATA, null_mut(), &mut pp_sz);
+                        type FnHidPGetUsages = unsafe extern "system" fn(i32, u16, u16, *mut u16, *mut u32, *const u8, *mut u8, u32) -> i32;
+                        static HIDP_FN: OnceLock<Option<FnHidPGetUsages>> = OnceLock::new();
+                        let fn_opt = *HIDP_FN.get_or_init(|| {
+                            let hm = LoadLibraryW(wide("hid.dll").as_ptr());
+                            if hm.is_null() { return None; }
+                            let p = GetProcAddress(hm, b"HidP_GetUsages\0".as_ptr());
+                            if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+                        });
+                        if let (Some(hidp_get_usages), true) = (fn_opt, pp_sz > 0 && pp_sz <= 65536) {
+                            let mut pp = vec![0u8; pp_sz as usize];
+                            if GetRawInputDeviceInfoW(hdr.h_device, RIDI_PREPARSEDDATA, pp.as_mut_ptr() as *mut c_void, &mut pp_sz) == pp_sz {
+                                let mut usages = [0u16; 16];
+                                let mut u_cnt = 16u32;
+                                let pkt = buf.as_ptr().add(raw_data_off) as *mut u8;
+                                if hidp_get_usages(0 /* HidP_Input */, 0x0C, 0, usages.as_mut_ptr(), &mut u_cnt, pp.as_ptr(), pkt, dw_size_hid) >= 0 && u_cnt > 0 {
+                                    handle_hid_consumer_usages(&usages[..u_cnt.min(16) as usize]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 unsafe extern "system" fn mouse_proc(n_code: i32, w_param: Wparam, l_param: Lparam) -> Lresult {
-    if n_code >= 0 && w_param == 0x0200 && l_param != 0 {
+    if n_code >= 0 && w_param == 0x0200 && l_param != 0 && FFM_ENABLED.load(Ordering::Relaxed) {
         let m = &*(l_param as *const MsLlHookStruct);
         let dx = (m.pt.x - LAST_MOUSE_X.load(Ordering::Relaxed) as i32).abs();
         let dy = (m.pt.y - LAST_MOUSE_Y.load(Ordering::Relaxed) as i32).abs();
@@ -388,15 +584,42 @@ pub fn spawn_hooks_thread(hinst_usize: usize) -> std::thread::JoinHandle<()> {
         let hinst = hinst_usize as Hinstance;
         let _ = SetThreadPriority(GetCurrentThread(), 2 /* THREAD_PRIORITY_HIGHEST */);
         HOOK_TID.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let cls_w = wide("CaelestiaRawHidWnd");
+        let wc = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: raw_hid_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: null_mut(),
+            h_cursor: null_mut(),
+            hbr_background: null_mut(),
+            lpsz_menu_name: null(),
+            lpsz_class_name: cls_w.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        let _ = RegisterClassExW(&wc);
+        let raw_hwnd = CreateWindowExW(0, cls_w.as_ptr(), null(), 0, 0, 0, 0, 0, (-3isize) as Hwnd, null_mut(), hinst, null_mut());
+        if !raw_hwnd.is_null() {
+            let rid = RawInputDevice {
+                us_usage_page: 0x0C,
+                us_usage: 0x01,
+                dw_flags: 0x0000_0100 /* RIDEV_INPUTSINK */,
+                hwnd_target: raw_hwnd,
+            };
+            let _ = RegisterRawInputDevices(&rid, 1, size_of::<RawInputDevice>() as u32);
+        }
         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc as *mut c_void, hinst, 0);
         let ms = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc as *mut c_void, hinst, 0);
         KB_HOOK.store(kb as usize, Ordering::Relaxed);
         MOUSE_HOOK.store(ms as usize, Ordering::Relaxed);
-        let mut msg: Msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        let mut msg: Msg = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
+        if !raw_hwnd.is_null() { let _ = DestroyWindow(raw_hwnd); }
         if !ms.is_null() { let _ = UnhookWindowsHookEx(ms); }
         if !kb.is_null() { let _ = UnhookWindowsHookEx(kb); }
     })

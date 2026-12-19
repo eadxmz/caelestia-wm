@@ -112,18 +112,112 @@ pub fn sample_battery() -> (bool, u32, bool, u32) {
     (false, 100, false, 0)
 }
 
-// Brightness via \\.\LCD IOCTL
+// Brightness via \\.\LCD IOCTL (3-byte DISPLAY_BRIGHTNESS) + DDC/CI dxva2.dll + WMI fallback
+#[repr(C)]
+struct DisplayBrightness {
+    uc_display_policy: u8, // 1=AC, 2=DC, 3=Both
+    uc_ac_brightness: u8,
+    uc_dc_brightness: u8,
+}
+
+#[repr(C)]
+struct PhysicalMonitor {
+    h_phys: Handle,
+    sz_desc: [u16; 128],
+}
+
+fn read_brightness_dxva2() -> Option<u32> {
+    unsafe {
+        let hm = LoadLibraryW(wide("dxva2.dll").as_ptr());
+        if hm.is_null() { return None; }
+        type FnCnt = unsafe extern "system" fn(Hmonitor, *mut u32) -> Bool;
+        type FnGet = unsafe extern "system" fn(Hmonitor, u32, *mut PhysicalMonitor) -> Bool;
+        type FnBri = unsafe extern "system" fn(Handle, *mut u32, *mut u32, *mut u32) -> Bool;
+        type FnDst = unsafe extern "system" fn(u32, *const PhysicalMonitor) -> Bool;
+        let p_cnt = GetProcAddress(hm, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr());
+        let p_get = GetProcAddress(hm, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr());
+        let p_bri = GetProcAddress(hm, b"GetMonitorBrightness\0".as_ptr());
+        let p_dst = GetProcAddress(hm, b"DestroyPhysicalMonitors\0".as_ptr());
+        if p_cnt.is_null() || p_get.is_null() || p_bri.is_null() || p_dst.is_null() { return None; }
+        let f_cnt: FnCnt = std::mem::transmute(p_cnt);
+        let f_get: FnGet = std::mem::transmute(p_get);
+        let f_bri: FnBri = std::mem::transmute(p_bri);
+        let f_dst: FnDst = std::mem::transmute(p_dst);
+
+        let hmon = MonitorFromPoint(Point { x: 0, y: 0 }, 1);
+        let mut cnt = 0u32;
+        if f_cnt(hmon, &mut cnt) == 0 || cnt == 0 || cnt > 16 { return None; }
+        let mut mons: Vec<PhysicalMonitor> = (0..cnt).map(|_| std::mem::zeroed()).collect();
+        if f_get(hmon, cnt, mons.as_mut_ptr()) == 0 { return None; }
+        let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 100u32);
+        let ok = f_bri(mons[0].h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0;
+        let _ = f_dst(cnt, mons.as_ptr());
+        if ok && max_b > min_b {
+            Some((((cur_b.saturating_sub(min_b)) * 100) / (max_b - min_b)).min(100))
+        } else {
+            None
+        }
+    }
+}
+
+fn set_brightness_dxva2(pct: u32) -> bool {
+    let pct = pct.min(100);
+    unsafe {
+        let hm = LoadLibraryW(wide("dxva2.dll").as_ptr());
+        if hm.is_null() { return false; }
+        type FnCnt = unsafe extern "system" fn(Hmonitor, *mut u32) -> Bool;
+        type FnGet = unsafe extern "system" fn(Hmonitor, u32, *mut PhysicalMonitor) -> Bool;
+        type FnBri = unsafe extern "system" fn(Handle, *mut u32, *mut u32, *mut u32) -> Bool;
+        type FnSet = unsafe extern "system" fn(Handle, u32) -> Bool;
+        type FnDst = unsafe extern "system" fn(u32, *const PhysicalMonitor) -> Bool;
+        let p_cnt = GetProcAddress(hm, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr());
+        let p_get = GetProcAddress(hm, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr());
+        let p_bri = GetProcAddress(hm, b"GetMonitorBrightness\0".as_ptr());
+        let p_set = GetProcAddress(hm, b"SetMonitorBrightness\0".as_ptr());
+        let p_dst = GetProcAddress(hm, b"DestroyPhysicalMonitors\0".as_ptr());
+        if p_cnt.is_null() || p_get.is_null() || p_bri.is_null() || p_set.is_null() || p_dst.is_null() { return false; }
+        let f_cnt: FnCnt = std::mem::transmute(p_cnt);
+        let f_get: FnGet = std::mem::transmute(p_get);
+        let f_bri: FnBri = std::mem::transmute(p_bri);
+        let f_set: FnSet = std::mem::transmute(p_set);
+        let f_dst: FnDst = std::mem::transmute(p_dst);
+
+        let hmon = MonitorFromPoint(Point { x: 0, y: 0 }, 1);
+        let mut cnt = 0u32;
+        if f_cnt(hmon, &mut cnt) == 0 || cnt == 0 || cnt > 16 { return false; }
+        let mut mons: Vec<PhysicalMonitor> = (0..cnt).map(|_| std::mem::zeroed()).collect();
+        if f_get(hmon, cnt, mons.as_mut_ptr()) == 0 { return false; }
+        let mut any_ok = false;
+        for m in &mons {
+            let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 100u32);
+            if f_bri(m.h_phys, &mut min_b, &mut cur_b, &mut max_b) != 0 && max_b >= min_b {
+                let target = min_b + ((max_b - min_b) * pct) / 100;
+                if f_set(m.h_phys, target) != 0 { any_ok = true; }
+            }
+        }
+        let _ = f_dst(cnt, mons.as_ptr());
+        any_ok
+    }
+}
+
 pub fn read_brightness() -> Option<u32> {
     unsafe {
         let p = wide(r"\\.\LCD");
         let h = CreateFileW(p.as_ptr(), 0x8000_0000, 3, null_mut(), 3, 0, null_mut());
-        if h.is_null() || (h as isize) == -1 { return None; }
-        let mut out = [0u8; 256];
-        let mut br = 0u32;
-        let ok = DeviceIoControl(h, 0x0023_0498, null(), 0, out.as_mut_ptr() as *mut c_void, out.len() as u32, &mut br, null_mut());
-        let _ = CloseHandle(h);
-        if ok != 0 && br >= 2 { Some(out[1].min(100) as u32) } else { None }
+        if !h.is_null() && (h as isize) != -1 {
+            let mut db = DisplayBrightness { uc_display_policy: 0, uc_ac_brightness: 0, uc_dc_brightness: 0 };
+            let mut br = 0u32;
+            let ok = DeviceIoControl(h, 0x0023_0498, null(), 0, &mut db as *mut DisplayBrightness as *mut c_void, size_of::<DisplayBrightness>() as u32, &mut br, null_mut());
+            let _ = CloseHandle(h);
+            if ok != 0 && br >= 3 {
+                let mut sps: SystemPowerStatus = zeroed();
+                let on_dc = GetSystemPowerStatus(&mut sps) != 0 && sps.ac_line_status == 0;
+                let v = if on_dc { db.uc_dc_brightness } else { db.uc_ac_brightness };
+                return Some((v as u32).min(100));
+            }
+        }
     }
+    read_brightness_dxva2()
 }
 
 pub fn set_brightness(pct: u32) -> bool {
@@ -131,13 +225,17 @@ pub fn set_brightness(pct: u32) -> bool {
     unsafe {
         let p = wide(r"\\.\LCD");
         let h = CreateFileW(p.as_ptr(), 0x4000_0000 | 0x8000_0000, 3, null_mut(), 3, 0, null_mut());
-        if h.is_null() || (h as isize) == -1 { return false; }
-        let buf = [0u32, v as u32];
-        let mut br = 0u32;
-        let ok = DeviceIoControl(h, 0x0023_049C, buf.as_ptr() as *const c_void, 8, null_mut(), 0, &mut br, null_mut());
-        let _ = CloseHandle(h);
-        ok != 0
+        if !h.is_null() && (h as isize) != -1 {
+            let db = DisplayBrightness { uc_display_policy: 3, uc_ac_brightness: v, uc_dc_brightness: v };
+            let mut br = 0u32;
+            let ok = DeviceIoControl(h, 0x0023_049C, &db as *const DisplayBrightness as *const c_void, size_of::<DisplayBrightness>() as u32, null_mut(), 0, &mut br, null_mut());
+            let _ = CloseHandle(h);
+            if ok != 0 {
+                return true;
+            }
+        }
     }
+    set_brightness_dxva2(pct)
 }
 
 // Audio via MMDevice COM (IMMDeviceEnumerator -> IAudioEndpointVolume)
@@ -330,6 +428,16 @@ struct BluetoothDeviceInfo {
     last_seen: [u16; 8], last_used: [u16; 8], name: [u16; 248],
 }
 
+#[repr(C)]
+struct WlanConnectionParameters {
+    wlan_connection_mode: u32, // 0 = profile
+    str_profile: *const u16,
+    p_dot11_ssid: *const Dot11Ssid,
+    p_desired_bssid_list: *const c_void,
+    dot11_bss_type: u32, // 1 = infrastructure
+    dw_flags: u32,
+}
+
 #[link(name = "wlanapi")]
 extern "system" {
     fn WlanOpenHandle(ver: u32, res: *mut c_void, neg: *mut u32, ch: *mut Handle) -> u32;
@@ -338,6 +446,8 @@ extern "system" {
     fn WlanQueryInterface(ch: Handle, guid: *const Guid, op: u32, res: *mut c_void, sz: *mut u32, data: *mut *mut c_void, vt: *mut u32) -> u32;
     fn WlanGetAvailableNetworkList(ch: Handle, guid: *const Guid, fl: u32, res: *mut c_void, list: *mut *mut WlanAvailNetList) -> u32;
     fn WlanScan(ch: Handle, guid: *const Guid, ssid: *const c_void, ie: *const c_void, res: *mut c_void) -> u32;
+    fn WlanSetProfile(ch: Handle, guid: *const Guid, flags: u32, xml: *const u16, all_user_sec: *const u16, overwrite: Bool, res: *mut c_void, reason: *mut u32) -> u32;
+    fn WlanConnect(ch: Handle, guid: *const Guid, params: *const WlanConnectionParameters, res: *mut c_void) -> u32;
     fn WlanDisconnect(ch: Handle, guid: *const Guid, res: *mut c_void) -> u32;
     fn WlanFreeMemory(mem: *mut c_void);
 }
@@ -357,13 +467,18 @@ pub struct NetItem {
     pub secured: bool,
     pub connected: bool,
     pub saved: bool,
+    pub auth_alg: u32,
+    pub cipher_alg: u32,
 }
 
 #[derive(Clone)]
 pub struct BtItem {
     pub name: String,
+    pub id: String,
     pub addr: u64,
     pub connected: bool,
+    pub paired: bool,
+    pub is_ble: bool,
 }
 
 pub struct NetBtSnapshot {
@@ -375,6 +490,7 @@ pub struct NetBtSnapshot {
     pub wifi_nets: Vec<NetItem>,
     pub bt_radio_on: bool,
     pub bt_devs: Vec<BtItem>,
+    pub bt_nearby: Option<Vec<BtItem>>,
     pub status: Option<String>,
 }
 
@@ -434,6 +550,8 @@ pub fn query_wifi() -> (bool, String, u32, Vec<NetItem>) {
                         secured: it.sec_enabled != 0,
                         connected: (it.flags & 1) != 0,
                         saved,
+                        auth_alg: it.def_auth,
+                        cipher_alg: it.def_cipher,
                     });
                 }
                 nets.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.saved.cmp(&a.saved)).then(b.signal.cmp(&a.signal)));
@@ -446,8 +564,47 @@ pub fn query_wifi() -> (bool, String, u32, Vec<NetItem>) {
     }
 }
 
-pub fn query_bt_devices() -> Vec<BtItem> {
-    let mut out = Vec::new();
+unsafe extern "C" fn bt_enum_collector(
+    name: *const u16,
+    id: *const u16,
+    addr: u64,
+    connected: i32,
+    paired: i32,
+    is_ble: i32,
+    ctx: *mut c_void,
+) {
+    if ctx.is_null() { return; }
+    let vec = &mut *(ctx as *mut Vec<BtItem>);
+    let rd = |p: *const u16| -> String {
+        if p.is_null() { return String::new(); }
+        let mut len = 0usize;
+        while *p.add(len) != 0 && len < 512 { len += 1; }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    };
+    let nm = rd(name).trim().to_string();
+    let dv_id = rd(id);
+    if nm.is_empty() { return; }
+    vec.push(BtItem {
+        name: nm,
+        id: dv_id,
+        addr,
+        connected: connected != 0,
+        paired: paired != 0,
+        is_ble: is_ble != 0,
+    });
+}
+
+fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem>) {
+    let mut raw: Vec<BtItem> = Vec::new();
+    unsafe {
+        let _ = crate::gpu::gpu_bt_query_devices(
+            if include_unpaired { 1 } else { 0 },
+            bt_enum_collector,
+            &mut raw as *mut Vec<BtItem> as *mut c_void,
+        );
+    }
+
+    // Merge Win32 Classic BluetoothFindFirstDevice fallback so nothing can be missed
     unsafe {
         let sp = BluetoothDeviceSearchParams {
             dw_size: size_of::<BluetoothDeviceSearchParams>() as u32,
@@ -456,19 +613,49 @@ pub fn query_bt_devices() -> Vec<BtItem> {
         let mut di: BluetoothDeviceInfo = zeroed();
         di.dw_size = size_of::<BluetoothDeviceInfo>() as u32;
         let hf = BluetoothFindFirstDevice(&sp, &mut di);
-        if hf.is_null() { return out; }
-        loop {
-            let end = di.name.iter().position(|&c| c == 0).unwrap_or(di.name.len());
-            let name = String::from_utf16_lossy(&di.name[..end]);
-            if !name.is_empty() {
-                out.push(BtItem { name, addr: di.addr, connected: di.connected != 0 });
+        if !hf.is_null() {
+            loop {
+                let end = di.name.iter().position(|&c| c == 0).unwrap_or(di.name.len());
+                let name = String::from_utf16_lossy(&di.name[..end]).trim().to_string();
+                if !name.is_empty() {
+                    if let Some(ex) = raw.iter_mut().find(|d| d.addr != 0 && d.addr == di.addr) {
+                        ex.connected = ex.connected || (di.connected != 0);
+                        ex.paired = ex.paired || (di.remembered != 0) || (di.authenticated != 0);
+                    } else {
+                        raw.push(BtItem {
+                            name,
+                            id: String::new(),
+                            addr: di.addr,
+                            connected: di.connected != 0,
+                            paired: (di.remembered != 0) || (di.authenticated != 0),
+                            is_ble: false,
+                        });
+                    }
+                }
+                if BluetoothFindNextDevice(hf, &mut di) == 0 { break; }
             }
-            if BluetoothFindNextDevice(hf, &mut di) == 0 { break; }
+            let _ = BluetoothFindDeviceClose(hf);
         }
-        let _ = BluetoothFindDeviceClose(hf);
     }
-    out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
-    out
+
+    let mut paired_out: Vec<BtItem> = Vec::new();
+    let mut nearby_out: Vec<BtItem> = Vec::new();
+    for item in raw {
+        let target = if item.paired { &mut paired_out } else { &mut nearby_out };
+        if let Some(ex) = target.iter_mut().find(|d| (item.addr != 0 && d.addr == item.addr) || (d.addr == 0 && d.name.eq_ignore_ascii_case(&item.name))) {
+            ex.connected = ex.connected || item.connected;
+            if ex.id.is_empty() { ex.id = item.id; }
+        } else {
+            target.push(item);
+        }
+    }
+    paired_out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
+    nearby_out.sort_by(|a, b| a.name.cmp(&b.name));
+    (paired_out, nearby_out)
+}
+
+pub fn query_bt_devices() -> Vec<BtItem> {
+    query_bt_all_internal(false).0
 }
 
 fn wlan_scan_sync() {
@@ -513,7 +700,7 @@ fn wlan_disconnect_sync() -> bool {
     ok
 }
 
-fn post_net_snapshot(gen: usize, status: Option<String>) {
+fn post_net_snapshot_ext(gen: usize, bt_nearby: Option<Vec<BtItem>>, status: Option<String>) {
     let (wr_opt, br_opt) = query_radio_states();
     let (wc, ssid, sig, nets) = query_wifi();
     let bts = query_bt_devices();
@@ -526,6 +713,7 @@ fn post_net_snapshot(gen: usize, status: Option<String>) {
         wifi_nets: nets,
         bt_radio_on: br_opt.unwrap_or(bts.iter().any(|d| d.connected)),
         bt_devs: bts,
+        bt_nearby,
         status,
     });
     let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
@@ -537,6 +725,10 @@ fn post_net_snapshot(gen: usize, status: Option<String>) {
             }
         }
     }
+}
+
+fn post_net_snapshot(gen: usize, status: Option<String>) {
+    post_net_snapshot_ext(gen, None, status);
 }
 
 pub fn spawn_net_bt_refresh(scan_wifi: bool, status: Option<String>) {
@@ -570,19 +762,106 @@ pub fn spawn_wifi_disconnect() {
     });
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&apos;"),
+            _ => o.push(ch),
+        }
+    }
+    o
+}
+
+fn build_wlan_profile_xml(ssid: &str, key: &str, auth_alg: u32, cipher_alg: u32) -> String {
+    let ssid_esc = xml_escape(ssid);
+    let hex_ssid: String = ssid.as_bytes().iter().map(|b| format!("{:02X}", b)).collect();
+    let (auth_str, enc_str, key_elem) = if auth_alg == 1 || key.is_empty() {
+        ("open", "none", String::new())
+    } else {
+        let auth_s = match auth_alg {
+            9 | 10 => "WPA3SAE",
+            4 => "WPAPSK",
+            _ => "WPA2PSK",
+        };
+        let enc_s = if cipher_alg == 2 { "TKIP" } else { "AES" };
+        let key_esc = xml_escape(key);
+        (
+            auth_s,
+            enc_s,
+            format!(
+                "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+                key_esc
+            ),
+        )
+    };
+    format!(
+        "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{}</name><SSIDConfig><SSID><hex>{}</hex><name>{}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{}</authentication><encryption>{}</encryption><useOneX>false</useOneX></authEncryption>{}</security></MSM></WLANProfile>",
+        ssid_esc, hex_ssid, ssid_esc, auth_str, enc_str, key_elem
+    )
+}
+
+fn wlan_connect_profile_native(profile_name: &str, xml_opt: Option<&str>) -> bool {
+    unsafe {
+        let mut neg = 0u32;
+        let mut ch: Handle = null_mut();
+        if WlanOpenHandle(2, null_mut(), &mut neg, &mut ch) != 0 || ch.is_null() {
+            return false;
+        }
+        let mut ok = false;
+        let mut if_list: *mut WlanInterfaceInfoList = null_mut();
+        if WlanEnumInterfaces(ch, null_mut(), &mut if_list) == 0 && !if_list.is_null() && (*if_list).num_items > 0 {
+            let guid = (*if_list).items[0].guid;
+            let mut set_ok = true;
+            if let Some(xml) = xml_opt {
+                let xw = wide(xml);
+                let mut reason = 0u32;
+                let rc = WlanSetProfile(ch, &guid, 0, xw.as_ptr(), null(), 1, null_mut(), &mut reason);
+                set_ok = rc == 0;
+            }
+            if set_ok {
+                let pw = wide(profile_name);
+                let cp = WlanConnectionParameters {
+                    wlan_connection_mode: 0,
+                    str_profile: pw.as_ptr(),
+                    p_dot11_ssid: null(),
+                    p_desired_bssid_list: null(),
+                    dot11_bss_type: 1,
+                    dw_flags: 0,
+                };
+                ok = WlanConnect(ch, &guid, &cp, null_mut()) == 0;
+            }
+        }
+        if !if_list.is_null() { WlanFreeMemory(if_list as *mut c_void); }
+        let _ = WlanCloseHandle(ch, null_mut());
+        ok
+    }
+}
+
 pub fn spawn_wifi_connect(ssid: String, profile: String, _saved: bool) {
     let gen = NET_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     thread::spawn(move || {
         let pname = if !profile.is_empty() { profile.as_str() } else { ssid.as_str() };
-        let ok = Command::new("netsh.exe")
-            .args(["wlan", "connect", &format!("name={}", pname), &format!("ssid={}", ssid)])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let mut ok = wlan_connect_profile_native(pname, None);
+        if !ok {
+            let open_xml = build_wlan_profile_xml(&ssid, "", 1, 1);
+            ok = wlan_connect_profile_native(&ssid, Some(&open_xml));
+        }
+        if !ok {
+            ok = Command::new("netsh.exe")
+                .args(["wlan", "connect", &format!("name={}", pname), &format!("ssid={}", ssid)])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        }
         let mut connected_now = false;
         if ok {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 thread::sleep(Duration::from_millis(260));
                 let (wc, cur, _, _) = query_wifi();
                 if wc && cur == ssid {
@@ -591,12 +870,93 @@ pub fn spawn_wifi_connect(ssid: String, profile: String, _saved: bool) {
                 }
             }
         }
-        let msg = if connected_now || ok {
+        let msg = if connected_now {
             Some(String::new())
+        } else if ok {
+            Some(format!("Associating {}...", ssid))
         } else {
-            Some(format!("Failed to join {} (check Settings)", ssid))
+            Some(format!("Could not connect to {}", ssid))
         };
         post_net_snapshot(gen, msg);
+    });
+}
+
+pub fn spawn_wifi_connect_pass(ssid: String, passphrase: String, auth_alg: u32, cipher_alg: u32) {
+    let gen = NET_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::spawn(move || {
+        let xml = build_wlan_profile_xml(&ssid, &passphrase, auth_alg, cipher_alg);
+        let mut ok = wlan_connect_profile_native(&ssid, Some(&xml));
+        if !ok && auth_alg != 7 {
+            let fallback_xml = build_wlan_profile_xml(&ssid, &passphrase, 7, 4);
+            ok = wlan_connect_profile_native(&ssid, Some(&fallback_xml));
+        }
+        let mut connected_now = false;
+        if ok {
+            for _ in 0..16 {
+                thread::sleep(Duration::from_millis(280));
+                let (wc, cur, _, _) = query_wifi();
+                if wc && cur == ssid {
+                    connected_now = true;
+                    break;
+                }
+            }
+        }
+        let msg = if connected_now {
+            Some(String::new())
+        } else {
+            Some(format!("Auth failed or timed out for {}", ssid))
+        };
+        post_net_snapshot(gen, msg);
+    });
+}
+
+pub fn spawn_bt_scan_nearby() {
+    let gen = NET_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::spawn(move || {
+        let (wr_opt, br_opt) = query_radio_states();
+        let (wc, ssid, sig, nets) = query_wifi();
+        let (bts, nearby) = query_bt_all_internal(true);
+        let status = if nearby.is_empty() {
+            Some("No new discoverable devices nearby".to_string())
+        } else {
+            Some(format!("Found {} nearby device(s)", nearby.len()))
+        };
+        let snap = Box::new(NetBtSnapshot {
+            op_gen: gen,
+            wifi_radio_on: wr_opt.unwrap_or(wc || !nets.is_empty()),
+            wifi_connected: wc,
+            wifi_ssid: ssid,
+            wifi_sig: sig,
+            wifi_nets: nets,
+            bt_radio_on: br_opt.unwrap_or(bts.iter().any(|d| d.connected)),
+            bt_devs: bts,
+            bt_nearby: Some(nearby),
+            status,
+        });
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            let ptr = Box::into_raw(snap);
+            unsafe {
+                if PostMessageW(mh, WM_APP_NET_READY, 0, ptr as Lparam) == 0 {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_bt_pair_dev(dev_id: String, name: String) {
+    let gen = NET_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::spawn(move || {
+        let w = wide(&dev_id);
+        let rc = unsafe { crate::gpu::gpu_bt_pair_device(w.as_ptr()) };
+        thread::sleep(Duration::from_millis(350));
+        let msg = if rc == 0 {
+            Some(format!("Paired with {}", name))
+        } else {
+            Some(format!("Pairing failed for {} (code {})", name, rc))
+        };
+        post_net_snapshot_ext(gen, Some(Vec::new()), msg);
     });
 }
 
@@ -608,7 +968,7 @@ pub fn spawn_bt_toggle_dev(addr: u64, name: String, connect: bool) {
         let bts = query_bt_devices();
         let is_conn = bts.iter().find(|d| d.addr == addr).map(|d| d.connected).unwrap_or(false);
         let msg = if rc != 0 {
-            Some(format!("{} unavailable — open Settings", name))
+            Some(format!("{} unavailable / BLE sleep", name))
         } else if connect && !is_conn {
             Some(format!("{} sleeping/out of range", name))
         } else {
@@ -631,6 +991,7 @@ pub struct TrayItem {
     pub exe_path: String,
     pub title: String,
     pub hidden: bool,
+    pub guid: [u8; 16],
 }
 
 fn utf16le_z(bytes: &[u8]) -> String {
@@ -660,47 +1021,65 @@ pub unsafe fn handle_tray_copydata(items: &mut Vec<TrayItem>, cache: &mut IconCa
     let dw_state = u32::from_le_bytes([b[288], b[289], b[290], b[291]]);
     let dw_mask = u32::from_le_bytes([b[292], b[293], b[294], b[295]]);
     let uver = u32::from_le_bytes([b[808], b[809], b[810], b[811]]);
+    let mut guid = [0u8; 16];
+    if (uflags & 0x20) != 0 && b.len() >= 960 {
+        guid.copy_from_slice(&b[944..960]);
+    }
+    let matches_item = |it: &TrayItem| -> bool {
+        if guid != [0u8; 16] && it.guid == guid { return true; }
+        it.hwnd == target_hwnd && it.uid == uid
+    };
 
-    let old_cnt = items.len();
+    let mut changed = false;
     if nim == 2 {
-        items.retain(|it| !(it.hwnd == target_hwnd && it.uid == uid));
+        let before = items.len();
+        items.retain(|it| !matches_item(it));
+        changed = items.len() != before;
     } else if nim == 0 || nim == 1 || nim == 4 {
         let exe = process_image_path(target_hwnd);
         let exe_l = exe.to_ascii_lowercase();
         let tip_l = tip.trim().to_ascii_lowercase();
-        if (exe_l.ends_with("\\explorer.exe") || exe_l.ends_with("\\shellexperiencehost.exe"))
-            && (ucb == 0
-                || tip_l.is_empty()
-                || tip_l.starts_with("battery status")
-                || tip_l.starts_with("speakers")
-                || tip_l.starts_with("headphones")
-                || tip_l.starts_with("no speakers")
-                || tip_l.starts_with("microphone")
-                || tip_l.starts_with("network")
-                || tip_l.contains("internet access")
-                || tip_l.starts_with("not connected")
-                || tip_l.starts_with("wi-fi")
-                || tip_l.starts_with("recording toolbar"))
+        let is_win_shell = exe_l.ends_with("\\explorer.exe")
+            || exe_l.ends_with("\\shellexperiencehost.exe")
+            || exe_l.ends_with("\\screenclippinghost.exe")
+            || exe_l.ends_with("\\systemsettings.exe");
+        if tip_l.starts_with("recording toolbar")
+            || (is_win_shell
+                && (ucb == 0
+                    || tip_l.is_empty()
+                    || tip_l.starts_with("battery status")
+                    || tip_l.starts_with("speakers")
+                    || tip_l.starts_with("headphones")
+                    || tip_l.starts_with("no speakers")
+                    || tip_l.starts_with("microphone")
+                    || tip_l.starts_with("network")
+                    || tip_l.contains("internet access")
+                    || tip_l.starts_with("not connected")
+                    || tip_l.starts_with("wi-fi")
+                    || tip_l.starts_with("snipping tool")))
         {
             return false;
         }
         let stem = Path::new(&exe).file_stem().and_then(|s| s.to_str()).unwrap_or("App").to_string();
         let tray_key = format!("tray:{:?}:{}", target_hwnd, uid);
-        if let Some(ex) = items.iter_mut().find(|it| it.hwnd == target_hwnd && it.uid == uid) {
+        if let Some(ex) = items.iter_mut().find(|it| matches_item(it)) {
             if nim == 4 {
-                ex.version = uver;
+                if ex.version != uver { ex.version = uver; changed = true; }
             } else {
-                if (uflags & 0x01) != 0 && ucb != 0 { ex.cb_msg = ucb; }
+                if guid != [0u8; 16] { ex.guid = guid; }
+                if (uflags & 0x01) != 0 && ucb != 0 && ex.cb_msg != ucb { ex.cb_msg = ucb; changed = true; }
                 if (uflags & 0x04) != 0 {
                     let t = tip.trim().to_string();
-                    if !t.is_empty() { ex.title = t; }
+                    if !t.is_empty() && ex.title != t { ex.title = t; changed = true; }
                 }
                 if (uflags & 0x08) != 0 && (dw_mask & 0x01) != 0 {
-                    ex.hidden = (dw_state & 0x01) != 0;
+                    let nh = (dw_state & 0x01) != 0;
+                    if ex.hidden != nh { ex.hidden = nh; changed = true; }
                 }
                 if (uflags & 0x02) != 0 && !hicon.is_null() {
                     if let Some(b) = GpuBmp::from_hicon(hicon) {
                         cache.path_cache.insert(tray_key, Some(b));
+                        changed = true;
                     }
                 }
             }
@@ -715,29 +1094,31 @@ pub unsafe fn handle_tray_copydata(items: &mut Vec<TrayItem>, cache: &mut IconCa
             items.push(TrayItem {
                 hwnd: target_hwnd, uid, cb_msg: ucb,
                 version: if nim == 0 { 0 } else { uver },
-                icon: null_mut(), exe_path: exe, title, hidden,
+                icon: null_mut(), exe_path: exe, title, hidden, guid,
             });
+            changed = true;
         }
     }
-    items.len() != old_cnt || true
+    changed
 }
 
 pub fn activate_tray_item(it: &TrayItem, right_click: bool) {
     if it.hwnd.is_null() || it.cb_msg == 0 { return; }
     unsafe {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(it.hwnd, &mut pid);
+        if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
         let mut pt = Point::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(it.hwnd);
         if it.version >= 4 {
             let xy = (((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF);
+            let id_hi = ((it.uid as isize) & 0xFFFF) << 16;
             if right_click {
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x0204);
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x0205);
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x007B);
+                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x0205);
+                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x007B);
             } else {
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x0201);
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x0202);
-                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, (((it.uid as isize) & 0xFFFF) << 16) | 0x0400);
+                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x0202);
             }
         } else if right_click {
             let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x0204);
@@ -749,14 +1130,30 @@ pub fn activate_tray_item(it: &TrayItem, right_click: bool) {
     }
 }
 
+pub fn broadcast_taskbar_created() {
+    unsafe {
+        let tc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if tc == 0 { return; }
+        let _ = PostMessageW(HWND_BROADCAST, tc, 0, 0);
+        // Also reach message-only tray receivers (HWND_MESSAGE = -3) such as Flutter / Cloudflare WARP / Electron!
+        let h_msg_parent = (-3isize) as Hwnd;
+        let mut child = FindWindowExW(h_msg_parent, null_mut(), null(), null());
+        let mut hops = 0u32;
+        while !child.is_null() && hops < 512 {
+            if !is_caelestia_own_hwnd(child) {
+                let _ = PostMessageW(child, tc, 0, 0);
+            }
+            child = FindWindowExW(h_msg_parent, child, null(), null());
+            hops += 1;
+        }
+    }
+}
+
 pub fn refresh_tray_items(items: &mut Vec<TrayItem>) {
     unsafe {
         items.retain(|it| IsWindow(it.hwnd) != 0);
-        let tc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
-        if tc != 0 {
-            let _ = PostMessageW(HWND_BROADCAST, tc, 0, 0);
-        }
     }
+    broadcast_taskbar_created();
 }
 
 // ============================================================
@@ -1238,10 +1635,8 @@ pub fn decode_wall_screen_bytes(path: &Path, tw: i32, th: i32) -> Option<Vec<u8>
 }
 
 pub fn set_desktop_wallpaper_only(path: &Path) {
-    let mut wp = wide(&path.to_string_lossy());
-    unsafe {
-        let _ = SystemParametersInfoW(0x0014 /* SPI_SETDESKWALLPAPER */, 0, wp.as_mut_ptr() as *mut c_void, 3);
-    }
+    let wp = wide(&path.to_string_lossy());
+    let _ = crate::gpu::set_desktop_wallpaper(&wp);
 }
 
 pub fn trigger_sync_theme() {
@@ -1357,9 +1752,6 @@ pub fn sync_theme_for_path(hint: Option<PathBuf>) {
 }
 
 pub fn apply_wallpaper(path: &Path) {
-    let mut wp = wide(&path.to_string_lossy());
-    unsafe {
-        let _ = SystemParametersInfoW(0x0014 /* SPI_SETDESKWALLPAPER */, 0, wp.as_mut_ptr() as *mut c_void, 3);
-    }
+    set_desktop_wallpaper_only(path);
     sync_theme_for_path(Some(path.to_path_buf()));
 }

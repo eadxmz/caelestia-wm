@@ -73,8 +73,13 @@ pub struct PopupRenderState<'a> {
     pub wifi_ssid: &'a str,
     pub wifi_sig: u32,
     pub wifi_nets: &'a [NetItem],
+    pub wifi_auth_ssid: Option<&'a str>,
+    pub wifi_auth_pass: &'a str,
+    pub wifi_auth_reveal: bool,
     pub bt_radio_on: bool,
     pub bt_devs: &'a [BtItem],
+    pub bt_nearby: &'a [BtItem],
+    pub bt_scanning: bool,
     pub net_status: &'a str,
     pub tray_items: &'a [TrayItem],
     pub high_perf: bool,
@@ -82,7 +87,14 @@ pub struct PopupRenderState<'a> {
     pub icons: &'a mut IconCache,
 }
 
-pub fn popup_dimensions(kind: PopupKind, wifi_len: usize, bt_len: usize, tray_len: usize) -> (i32, i32) {
+pub fn popup_dimensions_ext(
+    kind: PopupKind,
+    wifi_len: usize,
+    wifi_auth: bool,
+    bt_len: usize,
+    bt_nearby_len: usize,
+    tray_len: usize,
+) -> (i32, i32) {
     let mi = primary_monitor_info();
     let mon_w = (mi.rc_monitor.right - mi.rc_monitor.left).max(800);
     match kind {
@@ -93,12 +105,27 @@ pub fn popup_dimensions(kind: PopupKind, wifi_len: usize, bt_len: usize, tray_le
         PopupKind::Calendar => (284, 276),
         PopupKind::Media => (340, 178),
         PopupKind::Volume => (280, 108),
-        PopupKind::Wifi => (328, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380)),
-        PopupKind::Bluetooth => (322, (124 + bt_len.clamp(1, 6) as i32 * 36).min(372)),
+        PopupKind::Wifi => {
+            if wifi_auth {
+                (336, 198)
+            } else {
+                (336, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380))
+            }
+        }
+        PopupKind::Bluetooth => {
+            let p_rows = bt_len.clamp(1, 6) as i32;
+            let nb_rows = bt_nearby_len.min(4) as i32;
+            let extra = if nb_rows > 0 { 26 + nb_rows * 34 } else { 0 };
+            (336, (72 + p_rows * 36 + extra + 42).min(468))
+        }
         PopupKind::ControlCenter => (342, 412),
         PopupKind::Power => (340, 224),
         PopupKind::Tray => (288, 60 + tray_len.clamp(1, 10) as i32 * 38),
     }
+}
+
+pub fn popup_dimensions(kind: PopupKind, wifi_len: usize, bt_len: usize, tray_len: usize) -> (i32, i32) {
+    popup_dimensions_ext(kind, wifi_len, false, bt_len, 0, tray_len)
 }
 
 fn days_in_month(y: i32, m: i32) -> i32 {
@@ -329,8 +356,8 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             fill_round((pw - 134) as f32, 11.0, 48.0, 24.0, 7.0, r_bg);
             draw_text(10.5, true, Align::Center, r_fg, (pw - 134) as f32, 11.0, 48.0, 24.0, if st.wifi_radio_on { "On" } else { "Off" });
 
-            fill_round((pw - 80) as f32, 11.0, 64.0, 24.0, 7.0, if st.hover == 90 { accent_soft } else { 0x18FF_FFFF });
-            draw_text(10.5, false, Align::Center, fg, (pw - 80) as f32, 11.0, 64.0, 24.0, "Settings");
+            fill_round((pw - 80) as f32, 11.0, 64.0, 24.0, 7.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
+            draw_text(10.5, false, Align::Center, fg, (pw - 80) as f32, 11.0, 64.0, 24.0, "Scan");
 
             let (status, st_col) = if !st.net_status.is_empty() {
                 (st.net_status.to_string(), 0xFFF9_E2AF)
@@ -343,76 +370,129 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             };
             draw_text(10.5, false, Align::Left, st_col, 16.0, 40.0, (pw - 32) as f32, 18.0, &status);
 
-            if !st.wifi_radio_on {
-                draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 74.0, (pw - 32) as f32, 26.0, "Click On above to enable Wi-Fi");
-            } else if st.wifi_nets.is_empty() {
-                draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 74.0, (pw - 32) as f32, 26.0, "No networks reported (click Scan or Settings)");
-            } else {
-                for (ni, net) in st.wifi_nets.iter().take(6).enumerate() {
-                    let ry = 66.0 + (ni as f32) * 34.0;
-                    let hov = st.hover == ni as i32;
-                    if net.connected || hov {
-                        fill_round(12.0, ry, (pw - 24) as f32, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
-                    }
-                    draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 18.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
-                    draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, (pw - 144) as f32, 30.0, &net.ssid);
-                    let (badge, bcol) = if net.connected {
-                        if hov { ("Disconnect".to_string(), 0xFFF3_8BA8) } else { (format!("{}%", net.signal), accent) }
-                    } else if hov {
-                        if net.saved || !net.secured { ("Connect".to_string(), 0xFFA6_E3A1) } else { ("Settings".to_string(), 0xFFF9_E2AF) }
-                    } else {
-                        (format!("{}%", net.signal), 0xFFA6_ADC8)
-                    };
-                    draw_text(10.0, hov, Align::Right, bcol, (pw - 96) as f32, ry, 76.0, 30.0, &badge);
+            if let Some(target_ssid) = st.wifi_auth_ssid {
+                draw_text(11.5, true, Align::Left, fg, 16.0, 66.0, (pw - 32) as f32, 20.0, &format!("Enter password for \"{}\"", target_ssid));
+                fill_round(16.0, 92.0, (pw - 32) as f32, 34.0, 9.0, 0xCC18_1926);
+                stroke_round(16.0, 92.0, (pw - 32) as f32, 34.0, 9.0, 0x9900_0000 | accent, 1.15);
+                let shown: String = if st.wifi_auth_reveal {
+                    st.wifi_auth_pass.to_string()
+                } else {
+                    "\u{2022}".repeat(st.wifi_auth_pass.chars().count())
+                };
+                if shown.is_empty() {
+                    draw_text(11.5, false, Align::Left, 0xFF7F_849C, 24.0, 92.0, (pw - 96) as f32, 34.0, "Type passphrase or Ctrl+V...");
+                } else {
+                    draw_text(11.5, false, Align::Left, fg, 24.0, 92.0, (pw - 96) as f32, 34.0, &format!("{}|", shown));
                 }
+                fill_round((pw - 76) as f32, 97.0, 52.0, 24.0, 6.0, if st.hover == 94 { accent_soft } else { 0x1CFF_FFFF });
+                draw_text(10.0, false, Align::Center, sec, (pw - 76) as f32, 97.0, 52.0, 24.0, if st.wifi_auth_reveal { "Hide" } else { "Show" });
+
+                let bw2 = ((pw - 42) as f32) * 0.5;
+                fill_round(16.0, 142.0, bw2, 34.0, 9.0, if st.hover == 96 { 0x2EFF_FFFF } else { 0x18FF_FFFF });
+                draw_text(11.5, false, Align::Center, fg, 16.0, 142.0, bw2, 34.0, "Cancel");
+
+                let cx0 = 16.0 + bw2 + 10.0;
+                fill_round(cx0, 142.0, bw2, 34.0, 9.0, if st.hover == 95 { accent } else { accent_soft });
+                draw_text(11.5, true, Align::Center, if st.hover == 95 { accent_on } else { accent }, cx0, 142.0, bw2, 34.0, "Connect");
+            } else {
+                if !st.wifi_radio_on {
+                    draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 74.0, (pw - 32) as f32, 26.0, "Click On above to enable Wi-Fi");
+                } else if st.wifi_nets.is_empty() {
+                    draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 74.0, (pw - 32) as f32, 26.0, "No networks reported (click Scan)");
+                } else {
+                    for (ni, net) in st.wifi_nets.iter().take(6).enumerate() {
+                        let ry = 66.0 + (ni as f32) * 34.0;
+                        let hov = st.hover == ni as i32;
+                        if net.connected || hov {
+                            fill_round(12.0, ry, (pw - 24) as f32, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
+                        }
+                        draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 18.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
+                        draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, (pw - 144) as f32, 30.0, &net.ssid);
+                        let (badge, bcol) = if net.connected {
+                            if hov { ("Disconnect".to_string(), 0xFFF3_8BA8) } else { (format!("{}%", net.signal), accent) }
+                        } else if hov {
+                            if net.saved || !net.secured { ("Connect".to_string(), 0xFFA6_E3A1) } else { ("Password...".to_string(), accent) }
+                        } else {
+                            (format!("{}%", net.signal), 0xFFA6_ADC8)
+                        };
+                        draw_text(10.0, hov, Align::Right, bcol, (pw - 102) as f32, ry, 82.0, 30.0, &badge);
+                    }
+                }
+                let fy = (ph - 40) as f32;
+                fill_round(16.0, fy, (pw - 32) as f32, 26.0, 8.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
+                draw_text(10.5, false, Align::Center, sec, 16.0, fy, (pw - 32) as f32, 26.0, "Scan / Refresh Networks");
             }
-            let fy = (ph - 40) as f32;
-            fill_round(16.0, fy, (pw - 32) as f32, 26.0, 8.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
-            draw_text(10.5, false, Align::Center, sec, 16.0, fy, (pw - 32) as f32, 26.0, "Scan / Refresh Networks");
         }
         PopupKind::Bluetooth => {
             draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 150.0, 22.0, "Bluetooth");
             let r_hov = st.hover == 92;
             let r_bg = if st.bt_radio_on { if r_hov { accent } else { accent_soft } } else if r_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF };
             let r_fg = if st.bt_radio_on && r_hov { accent_on } else if st.bt_radio_on { accent } else { 0xFFF3_8BA8 };
-            fill_round((pw - 134) as f32, 11.0, 48.0, 24.0, 7.0, r_bg);
-            draw_text(10.5, true, Align::Center, r_fg, (pw - 134) as f32, 11.0, 48.0, 24.0, if st.bt_radio_on { "On" } else { "Off" });
+            fill_round((pw - 148) as f32, 11.0, 48.0, 24.0, 7.0, r_bg);
+            draw_text(10.5, true, Align::Center, r_fg, (pw - 148) as f32, 11.0, 48.0, 24.0, if st.bt_radio_on { "On" } else { "Off" });
 
-            fill_round((pw - 80) as f32, 11.0, 64.0, 24.0, 7.0, if st.hover == 90 { accent_soft } else { 0x18FF_FFFF });
-            draw_text(10.5, false, Align::Center, fg, (pw - 80) as f32, 11.0, 64.0, 24.0, "Settings");
+            fill_round((pw - 94) as f32, 11.0, 78.0, 24.0, 7.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
+            draw_text(10.5, false, Align::Center, fg, (pw - 94) as f32, 11.0, 78.0, 24.0, if st.bt_scanning { "Scanning..." } else { "Scan New" });
 
             let (status, st_col) = if !st.net_status.is_empty() {
                 (st.net_status.to_string(), 0xFFF9_E2AF)
             } else if !st.bt_radio_on {
                 ("Bluetooth radio is off".to_string(), 0xFFF3_8BA8)
             } else {
-                ("Click device to connect / disconnect".to_string(), 0xFFA6_ADC8)
+                let conn_cnt = st.bt_devs.iter().filter(|d| d.connected).count();
+                if conn_cnt > 0 {
+                    (format!("{} device(s) connected — click to toggle", conn_cnt), 0xFFA6_E3A1)
+                } else {
+                    ("Click paired device or Scan New below".to_string(), 0xFFA6_ADC8)
+                }
             };
             draw_text(10.5, false, Align::Left, st_col, 16.0, 40.0, (pw - 32) as f32, 18.0, &status);
 
             if !st.bt_radio_on {
                 draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 72.0, (pw - 32) as f32, 28.0, "Click On above to enable Bluetooth");
-            } else if st.bt_devs.is_empty() {
-                draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 72.0, (pw - 32) as f32, 28.0, "No paired Bluetooth devices");
+            } else if st.bt_devs.is_empty() && st.bt_nearby.is_empty() {
+                draw_text(11.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 72.0, (pw - 32) as f32, 28.0, "No paired devices — click Scan New to pair");
             } else {
-                for (bi, dev) in st.bt_devs.iter().take(6).enumerate() {
-                    let ry = 66.0 + (bi as f32) * 36.0;
-                    let hov = st.hover == bi as i32;
-                    if dev.connected || hov {
-                        fill_round(12.0, ry, (pw - 24) as f32, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
+                let p_count = st.bt_devs.len().min(6);
+                if st.bt_devs.is_empty() {
+                    draw_text(11.0, false, Align::Left, 0xFFA6_ADC8, 16.0, 70.0, (pw - 32) as f32, 26.0, "No paired devices yet");
+                } else {
+                    for (bi, dev) in st.bt_devs.iter().take(6).enumerate() {
+                        let ry = 66.0 + (bi as f32) * 36.0;
+                        let hov = st.hover == bi as i32;
+                        if dev.connected || hov {
+                            fill_round(12.0, ry, (pw - 24) as f32, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
+                        }
+                        draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 18.0, ry, 22.0, 32.0, "\u{E702}");
+                        let label = if dev.is_ble { format!("{}  [BLE]", dev.name) } else { dev.name.clone() };
+                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 148) as f32, 32.0, &label);
+                        let (badge, bcol) = if dev.connected {
+                            if hov { ("Disconnect", 0xFFF3_8BA8) } else { ("Connected", 0xFFA6_E3A1) }
+                        } else if hov {
+                            ("Connect", 0xFFA6_E3A1)
+                        } else {
+                            ("Paired", 0xFF8C_92AA)
+                        };
+                        draw_text(10.0, hov, Align::Right, bcol, (pw - 102) as f32, ry, 82.0, 32.0, badge);
                     }
-                    draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 18.0, ry, 22.0, 32.0, "\u{E702}");
-                    draw_text(11.5, dev.connected, Align::Left, fg, 44.0, ry, (pw - 148) as f32, 32.0, &dev.name);
-                    let (badge, bcol) = if dev.connected {
-                        if hov { ("Disconnect", 0xFFF3_8BA8) } else { ("Connected", 0xFFA6_E3A1) }
-                    } else if hov {
-                        ("Connect", 0xFFA6_E3A1)
-                    } else {
-                        ("Paired", 0xFF8C_92AA)
-                    };
-                    draw_text(10.0, hov, Align::Right, bcol, (pw - 102) as f32, ry, 82.0, 32.0, badge);
+                }
+                if !st.bt_nearby.is_empty() {
+                    let nb_hdr_y = 66.0 + (p_count.max(1) as f32) * 36.0 + 4.0;
+                    draw_text(10.5, true, Align::Left, sec, 16.0, nb_hdr_y, (pw - 32) as f32, 18.0, "Nearby Unpaired (Click to Pair)");
+                    for (ni, nd) in st.bt_nearby.iter().take(4).enumerate() {
+                        let ry = nb_hdr_y + 22.0 + (ni as f32) * 34.0;
+                        let hov = st.hover == 200 + ni as i32;
+                        fill_round(12.0, ry, (pw - 24) as f32, 30.0, 8.0, if hov { accent_soft } else { 0x12FF_FFFF });
+                        draw_icon(11.5, Align::Center, tert, 18.0, ry, 20.0, 30.0, "\u{E710}");
+                        let lbl = if nd.is_ble { format!("{} [BLE]", nd.name) } else { nd.name.clone() };
+                        draw_text(11.0, hov, Align::Left, fg, 42.0, ry, (pw - 122) as f32, 30.0, &lbl);
+                        draw_text(10.0, hov, Align::Right, if hov { accent } else { tert }, (pw - 86) as f32, ry, 66.0, 30.0, "Pair");
+                    }
                 }
             }
+            let fy = (ph - 36) as f32;
+            fill_round(16.0, fy, (pw - 32) as f32, 26.0, 8.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
+            draw_text(10.5, false, Align::Center, sec, 16.0, fy, (pw - 32) as f32, 26.0, if st.bt_scanning { "Scanning for nearby devices..." } else { "Discover & Pair New Devices" });
         }
         PopupKind::Tray => {
             let vis: Vec<&TrayItem> = st.tray_items.iter().filter(|it| !it.hidden).collect();

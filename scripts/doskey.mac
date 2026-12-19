@@ -1,0 +1,6 @@
+ll=dir /B /O:GN $*
+ls=dir /B $*
+ps=powershell.exe -NoLogo $*
+theme=powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.config\sync-theme.ps1"
+restore-win=powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.config\restore-taskbar.ps1"
+term-admin=powershell.exe -NoProfile -Command "Start-Process 'C:\Program Files\Alacritty\alacritty.exe' -Verb RunAs"

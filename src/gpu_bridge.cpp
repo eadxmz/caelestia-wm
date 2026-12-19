@@ -33,6 +33,13 @@ static IDWriteFactory*      g_dw_fac = nullptr;
 static IDCompositionDevice* g_dcomp = nullptr;
 static IWICImagingFactory*  g_wic = nullptr;
 static IDXGIOutput*         g_dxgi_out = nullptr;
+static int                  g_batch_depth = 0;
+
+static inline void dcomp_commit() {
+    if (g_dcomp && g_batch_depth <= 0) {
+        g_dcomp->Commit();
+    }
+}
 
 // Font cache: [family_idx: 0=JetBrainsMono, 1=Segoe Fluent/MDL2 Icons][size_bucket][weight:0=reg,1=bold]
 struct FontEntry {
@@ -224,14 +231,14 @@ void gpu_set_opacity(GpuSurface* s, float opacity) {
     if (opacity < 0.0f) opacity = 0.0f;
     if (opacity > 1.0f) opacity = 1.0f;
     s->eff->SetOpacity(opacity);
-    g_dcomp->Commit();
+    dcomp_commit();
 }
 
 void gpu_set_offset(GpuSurface* s, float dx, float dy) {
     if (!s || !s->visual || !g_dcomp) return;
     s->visual->SetOffsetX(dx);
     s->visual->SetOffsetY(dy);
-    g_dcomp->Commit();
+    dcomp_commit();
 }
 
 void gpu_set_visual_transform(GpuSurface* s, float opacity, float scale, float cx, float cy, float dx, float dy) {
@@ -244,7 +251,7 @@ void gpu_set_visual_transform(GpuSurface* s, float opacity, float scale, float c
     D2D1_MATRIX_3X2_F m = D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(cx, cy))
                         * D2D1::Matrix3x2F::Translation(dx, dy);
     s->visual->SetTransform(m);
-    g_dcomp->Commit();
+    dcomp_commit();
 }
 
 int gpu_begin_frame(GpuSurface* s, int w, int h) {
@@ -295,7 +302,20 @@ void gpu_end_frame(GpuSurface* s) {
         s->active_bmp = nullptr;
     }
     s->surface->EndDraw();
-    g_dcomp->Commit();
+    dcomp_commit();
+}
+
+void gpu_begin_batch() {
+    g_batch_depth++;
+}
+
+void gpu_end_batch() {
+    if (g_batch_depth > 0) {
+        g_batch_depth--;
+        if (g_batch_depth == 0 && g_dcomp) {
+            g_dcomp->Commit();
+        }
+    }
 }
 
 void gpu_commit() {
@@ -896,7 +916,7 @@ static const GUID kBtSvcGuids[5] = {
     { 0x00001124, 0x0000, 0x1000, { 0x80,0x00, 0x00,0x80,0x5F,0x9B,0x34,0xFB } }, // HID
 };
 
-struct RtVtbl { void* m[16]; };
+struct RtVtbl { void* m[24]; };
 struct RtObj  { RtVtbl* v; };
 typedef void* RT_HSTRING;
 
@@ -906,6 +926,7 @@ struct RtRuntime {
     HRESULT (WINAPI *RoAct)(RT_HSTRING, REFIID, void**);
     HRESULT (WINAPI *StrNew)(LPCWSTR, UINT32, RT_HSTRING*);
     HRESULT (WINAPI *StrDel)(RT_HSTRING);
+    LPCWSTR (WINAPI *StrRaw)(RT_HSTRING, UINT32*);
     bool inited;
     bool loaded;
 };
@@ -922,7 +943,8 @@ static bool rt_open(RtRuntime& rt) {
     rt.RoAct    = (HRESULT (WINAPI*)(RT_HSTRING, REFIID, void**))GetProcAddress(m_rt, "RoGetActivationFactory");
     rt.StrNew   = (HRESULT (WINAPI*)(LPCWSTR, UINT32, RT_HSTRING*))GetProcAddress(m_st, "WindowsCreateString");
     rt.StrDel   = (HRESULT (WINAPI*)(RT_HSTRING))GetProcAddress(m_st, "WindowsDeleteString");
-    if (!rt.RoInit || !rt.RoAct || !rt.StrNew || !rt.StrDel) return false;
+    rt.StrRaw   = (LPCWSTR (WINAPI*)(RT_HSTRING, UINT32*))GetProcAddress(m_st, "WindowsGetStringRawBuffer");
+    if (!rt.RoInit || !rt.RoAct || !rt.StrNew || !rt.StrDel || !rt.StrRaw) return false;
     HRESULT hr = rt.RoInit(1 /* RO_INIT_MULTITHREADED */);
     rt.inited = (hr == S_OK || hr == S_FALSE);
     rt.loaded = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
@@ -1069,14 +1091,518 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
     memset(&bdi, 0, sizeof(bdi));
     bdi.dwSize = sizeof(bdi);
     bdi.Address.ullLong = addr;
-    if (BluetoothGetDeviceInfo(nullptr, &bdi) != ERROR_SUCCESS) return -1;
-    DWORD flag = connect ? BLUETOOTH_SERVICE_ENABLE : BLUETOOTH_SERVICE_DISABLE;
-    int any_ok = 0;
-    for (int i = 0; i < 5; i++) {
-        DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], flag);
-        if (rc == ERROR_SUCCESS) any_ok = 1;
+    if (BluetoothGetDeviceInfo(nullptr, &bdi) == ERROR_SUCCESS) {
+        DWORD flag = connect ? BLUETOOTH_SERVICE_ENABLE : BLUETOOTH_SERVICE_DISABLE;
+        int any_ok = 0;
+        for (int i = 0; i < 5; i++) {
+            DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], flag);
+            if (rc == ERROR_SUCCESS) any_ok = 1;
+        }
+        if (any_ok) return 0;
     }
-    return any_ok ? 0 : -2;
+    if (connect) {
+        RtRuntime rt;
+        if (rt_open(rt)) {
+            static const GUID kIID_ILeStat = { 0xc8cf1a19, 0xf0b6, 0x4bf0, { 0x86,0x89, 0x41,0x30,0x3d,0xe2,0xd9,0xf4 } };
+            RT_HSTRING hs = nullptr;
+            const wchar_t* cls = L"Windows.Devices.Bluetooth.BluetoothLEDevice";
+            rt.StrNew(cls, (UINT32)wcslen(cls), &hs);
+            RtObj* stat = nullptr;
+            if (hs && SUCCEEDED(rt.RoAct(hs, kIID_ILeStat, (void**)&stat)) && stat) {
+                typedef HRESULT (STDMETHODCALLTYPE *FnFromAddr)(void*, UINT64, void**);
+                typedef HRESULT (STDMETHODCALLTYPE *FnGetResPtr)(void*, void**);
+                void* op = nullptr;
+                if (SUCCEEDED(((FnFromAddr)stat->v->m[7])(stat, addr, &op)) && op) {
+                    if (rt_wait_async(op, 2500) == 1) {
+                        RtObj* dev = nullptr;
+                        if (SUCCEEDED(((FnGetResPtr)((RtObj*)op)->v->m[8])(op, (void**)&dev)) && dev) {
+                            ((IUnknown*)dev)->Release();
+                            rt.StrDel(hs);
+                            ((IUnknown*)op)->Release();
+                            ((IUnknown*)stat)->Release();
+                            rt_close(rt);
+                            return 0;
+                        }
+                    }
+                    ((IUnknown*)op)->Release();
+                }
+                ((IUnknown*)stat)->Release();
+            }
+            if (hs) rt.StrDel(hs);
+            rt_close(rt);
+        }
+    }
+    return -2;
+}
+
+typedef void (__cdecl *FnBtEnumCb)(const wchar_t* name, const wchar_t* id, uint64_t addr, int connected, int paired, int is_ble, void* ctx);
+
+static const GUID kIID_IUnknown      = { 0x00000000, 0x0000, 0x0000, { 0xC0,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x46 } };
+static const GUID kIID_IDevInfoStatics = { 0xc17f100e, 0x3a46, 0x4a78, { 0x80,0x13, 0x76,0x9d,0xc9,0xb9,0x73,0x90 } };
+static const GUID kIID_IDevInfo2       = { 0xf156a638, 0x7997, 0x48d9, { 0xa1,0x0c, 0x26,0x9d,0x46,0x53,0x3f,0x48 } };
+static const GUID kIID_IDevPairing2    = { 0xf68612fd, 0x0aee, 0x4328, { 0x85,0xcc, 0x1c,0x74,0x2b,0xb1,0x79,0x0d } };
+static const GUID kIID_IBtDevStatics   = { 0x0991df51, 0x57db, 0x4725, { 0xbb,0xd7, 0x84,0xf6,0x43,0x27,0xec,0x2c } };
+static const GUID kIID_IBtLeStatics    = { 0xc8cf1a19, 0xf0b6, 0x4bf0, { 0x86,0x89, 0x41,0x30,0x3d,0xe2,0xd9,0xf4 } };
+static const GUID kIID_IAgileObj       = { 0x94ea2b94, 0xe9cc, 0x49e0, { 0xc0,0xff, 0xee,0x64,0xca,0x8f,0x5b,0x90 } };
+static const GUID kIID_IPairReqHandler = { 0xfa65231f, 0x4178, 0x5de1, { 0xb2,0xcc, 0x03,0xe2,0x2d,0x77,0x02,0xb4 } };
+
+struct PairReqHandler;
+struct PairHandlerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(PairReqHandler* This, REFIID riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(PairReqHandler* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(PairReqHandler* This);
+    HRESULT (STDMETHODCALLTYPE *Invoke)(PairReqHandler* This, void* sender, RtObj* args);
+};
+struct PairReqHandler {
+    PairHandlerVtbl* vtbl;
+    volatile LONG refs;
+    volatile LONG alive;
+};
+static HRESULT STDMETHODCALLTYPE pair_qi(PairReqHandler* This, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, kIID_IUnknown) || IsEqualGUID(riid, kIID_IAgileObj) || IsEqualGUID(riid, kIID_IPairReqHandler)) {
+        *ppv = This;
+        InterlockedIncrement(&This->refs);
+        return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE pair_addref(PairReqHandler* This) { return (ULONG)InterlockedIncrement(&This->refs); }
+static ULONG STDMETHODCALLTYPE pair_release(PairReqHandler* This) {
+    ULONG r = (ULONG)InterlockedDecrement(&This->refs);
+    if (r == 0) HeapFree(GetProcessHeap(), 0, This);
+    return r;
+}
+static HRESULT STDMETHODCALLTYPE pair_invoke(PairReqHandler* This, void*, RtObj* args) {
+    if (args && InterlockedCompareExchange(&This->alive, 0, 0) != 0) {
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetKind)(void*, int*);
+        typedef HRESULT (STDMETHODCALLTYPE *FnAccept)(void*);
+        int kind = 0;
+        ((FnGetKind)args->v->m[7])(args, &kind);
+        // ConfirmOnly (1) or ConfirmPinMatch (8) or DisplayPin (4): accept automatically
+        if (kind == 1 || kind == 4 || kind == 8) {
+            ((FnAccept)args->v->m[9])(args);
+        }
+    }
+    return S_OK;
+}
+static PairHandlerVtbl kPairHandlerVtbl = { pair_qi, pair_addref, pair_release, pair_invoke };
+
+static const GUID kIID_DevWatcherAdded = { 0x03c5a07b, 0x990c, 0x5d09, { 0xb0,0xb8, 0x57,0x34,0xea,0xa3,0x82,0x22 } };
+
+static uint64_t parse_mac_from_bt_id(const wchar_t* s) {
+    if (!s) return 0;
+    const wchar_t* dash = wcsrchr(s, L'-');
+    const wchar_t* p = dash ? (dash + 1) : s;
+    uint64_t val = 0;
+    int hex_digits = 0;
+    for (; *p; p++) {
+        wchar_t c = *p;
+        int d = -1;
+        if (c >= L'0' && c <= L'9') d = c - L'0';
+        else if (c >= L'a' && c <= L'f') d = 10 + (c - L'a');
+        else if (c >= L'A' && c <= L'F') d = 10 + (c - L'A');
+        else if (c == L':') continue;
+        else break;
+        val = (val << 4) | (uint64_t)d;
+        hex_digits++;
+        if (hex_digits > 12) return 0;
+    }
+    return (hex_digits == 12) ? val : 0;
+}
+
+struct WatcherItem {
+    wchar_t name[128];
+    wchar_t id[256];
+    uint64_t addr;
+    int is_ble;
+};
+
+struct WatcherCtx {
+    CRITICAL_SECTION cs;
+    volatile LONG refs;
+    volatile LONG alive;
+    RtRuntime* rt;
+    int count;
+    WatcherItem items[64];
+};
+static void watcher_ctx_addref(WatcherCtx* c) { if (c) InterlockedIncrement(&c->refs); }
+static void watcher_ctx_release(WatcherCtx* c) {
+    if (c && InterlockedDecrement(&c->refs) == 0) {
+        DeleteCriticalSection(&c->cs);
+        HeapFree(GetProcessHeap(), 0, c);
+    }
+}
+
+struct DevWatcherAddedHandler;
+struct DevWatcherVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(DevWatcherAddedHandler* This, REFIID riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(DevWatcherAddedHandler* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(DevWatcherAddedHandler* This);
+    HRESULT (STDMETHODCALLTYPE *Invoke)(DevWatcherAddedHandler* This, void* sender, RtObj* di);
+};
+struct DevWatcherAddedHandler {
+    DevWatcherVtbl* vtbl;
+    volatile LONG refs;
+    WatcherCtx* wctx;
+    int is_ble;
+};
+static HRESULT STDMETHODCALLTYPE dw_qi(DevWatcherAddedHandler* This, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, kIID_IUnknown) || IsEqualGUID(riid, kIID_IAgileObj) || IsEqualGUID(riid, kIID_DevWatcherAdded)) {
+        *ppv = This;
+        InterlockedIncrement(&This->refs);
+        return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE dw_addref(DevWatcherAddedHandler* This) { return (ULONG)InterlockedIncrement(&This->refs); }
+static ULONG STDMETHODCALLTYPE dw_release(DevWatcherAddedHandler* This) {
+    ULONG r = (ULONG)InterlockedDecrement(&This->refs);
+    if (r == 0) {
+        watcher_ctx_release(This->wctx);
+        HeapFree(GetProcessHeap(), 0, This);
+    }
+    return r;
+}
+static HRESULT STDMETHODCALLTYPE dw_invoke(DevWatcherAddedHandler* This, void*, RtObj* di) {
+    WatcherCtx* ctx = This->wctx;
+    if (!di || !ctx || InterlockedCompareExchange(&ctx->alive, 0, 0) == 0) return S_OK;
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetStr)(void*, RT_HSTRING*);
+    RT_HSTRING hs_id = nullptr, hs_nm = nullptr;
+    ((FnGetStr)di->v->m[6])(di, &hs_id);
+    ((FnGetStr)di->v->m[7])(di, &hs_nm);
+    EnterCriticalSection(&ctx->cs);
+    if (InterlockedCompareExchange(&ctx->alive, 0, 0) != 0 && ctx->rt) {
+        const wchar_t* w_id = hs_id ? ctx->rt->StrRaw(hs_id, nullptr) : L"";
+        const wchar_t* w_nm = hs_nm ? ctx->rt->StrRaw(hs_nm, nullptr) : L"";
+        if (w_nm && w_nm[0] && w_id && w_id[0] && ctx->count < 64) {
+            uint64_t addr = parse_mac_from_bt_id(w_id);
+            bool dup = false;
+            for (int i = 0; i < ctx->count; i++) {
+                if (_wcsicmp(ctx->items[i].id, w_id) == 0 || (addr && ctx->items[i].addr == addr)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                WatcherItem& dst = ctx->items[ctx->count++];
+                wcsncpy_s(dst.name, 128, w_nm, _TRUNCATE);
+                wcsncpy_s(dst.id, 256, w_id, _TRUNCATE);
+                dst.addr = addr;
+                dst.is_ble = This->is_ble;
+            }
+        }
+    }
+    if (ctx->rt) {
+        if (hs_nm) ctx->rt->StrDel(hs_nm);
+        if (hs_id) ctx->rt->StrDel(hs_id);
+    }
+    LeaveCriticalSection(&ctx->cs);
+    return S_OK;
+}
+static DevWatcherVtbl kDevWatcherVtbl = { dw_qi, dw_addref, dw_release, dw_invoke };
+
+static void query_bt_aqs(RtRuntime& rt, RtObj* di_stat, RtObj* bt_stat, const wchar_t* aqs, int is_ble, int paired_mode, int timeout_ms, FnBtEnumCb cb, void* ctx) {
+    RT_HSTRING hs_aqs = nullptr;
+    rt.StrNew(aqs, (UINT32)wcslen(aqs), &hs_aqs);
+    if (!hs_aqs) return;
+    typedef HRESULT (STDMETHODCALLTYPE *FnFindAqs)(void*, RT_HSTRING, void**);
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetResPtr)(void*, void**);
+    typedef HRESULT (STDMETHODCALLTYPE *FnSize)(void*, UINT32*);
+    typedef HRESULT (STDMETHODCALLTYPE *FnAt)(void*, UINT32, void**);
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetStr)(void*, RT_HSTRING*);
+    typedef HRESULT (STDMETHODCALLTYPE *FnFromId)(void*, RT_HSTRING, void**);
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetI)(void*, int*);
+    typedef HRESULT (STDMETHODCALLTYPE *FnGetU64)(void*, UINT64*);
+
+    void* op = nullptr;
+    if (SUCCEEDED(((FnFindAqs)di_stat->v->m[10])(di_stat, hs_aqs, &op)) && op) {
+        if (rt_wait_async(op, timeout_ms) == 1) {
+            RtObj* vec = nullptr;
+            if (SUCCEEDED(((FnGetResPtr)((RtObj*)op)->v->m[8])(op, (void**)&vec)) && vec) {
+                UINT32 sz = 0;
+                ((FnSize)vec->v->m[7])(vec, &sz);
+                for (UINT32 i = 0; i < sz && i < 32; i++) {
+                    RtObj* di = nullptr;
+                    if (SUCCEEDED(((FnAt)vec->v->m[6])(vec, i, (void**)&di)) && di) {
+                        RT_HSTRING hs_id = nullptr, hs_nm = nullptr;
+                        ((FnGetStr)di->v->m[6])(di, &hs_id);
+                        ((FnGetStr)di->v->m[7])(di, &hs_nm);
+                        const wchar_t* w_id = hs_id ? rt.StrRaw(hs_id, nullptr) : L"";
+                        const wchar_t* w_nm = hs_nm ? rt.StrRaw(hs_nm, nullptr) : L"";
+                        uint64_t addr = parse_mac_from_bt_id(w_id);
+                        int conn = 0;
+                        // Trust AQS pairing selector when paired_mode == 1 (Windows 11 24H2 AEP IsPaired often reads 0 without additionalProperties).
+                        int paired = paired_mode;
+                        if (paired_mode == 0) {
+                            RtObj* di2 = nullptr;
+                            if (SUCCEEDED(((IUnknown*)di)->QueryInterface(kIID_IDevInfo2, (void**)&di2)) && di2) {
+                                typedef HRESULT (STDMETHODCALLTYPE *FnGetPair)(void*, RtObj**);
+                                typedef HRESULT (STDMETHODCALLTYPE *FnGetBool)(void*, unsigned char*);
+                                RtObj* pr = nullptr;
+                                if (SUCCEEDED(((FnGetPair)di2->v->m[7])(di2, &pr)) && pr) {
+                                    unsigned char bp = 0;
+                                    if (SUCCEEDED(((FnGetBool)pr->v->m[6])(pr, &bp)) && bp) paired = 1;
+                                    ((IUnknown*)pr)->Release();
+                                }
+                                ((IUnknown*)di2)->Release();
+                            }
+                        }
+                        if (paired == paired_mode && bt_stat && hs_id) {
+                            void* op_dev = nullptr;
+                            if (SUCCEEDED(((FnFromId)bt_stat->v->m[6])(bt_stat, hs_id, &op_dev)) && op_dev) {
+                                if (rt_wait_async(op_dev, 600) == 1) {
+                                    RtObj* dev = nullptr;
+                                    if (SUCCEEDED(((FnGetResPtr)((RtObj*)op_dev)->v->m[8])(op_dev, (void**)&dev)) && dev) {
+                                        uint64_t daddr = 0;
+                                        if (is_ble) {
+                                            ((FnGetI)dev->v->m[9])(dev, &conn);
+                                            ((FnGetU64)dev->v->m[10])(dev, &daddr);
+                                        } else {
+                                            ((FnGetI)dev->v->m[12])(dev, &conn);
+                                            ((FnGetU64)dev->v->m[13])(dev, &daddr);
+                                        }
+                                        if (daddr != 0) addr = daddr;
+                                        if ((!w_nm || !w_nm[0])) {
+                                            RT_HSTRING dnm = nullptr;
+                                            if (SUCCEEDED(((FnGetStr)dev->v->m[is_ble ? 7 : 8])(dev, &dnm)) && dnm) {
+                                                const wchar_t* rnm = rt.StrRaw(dnm, nullptr);
+                                                if (rnm && rnm[0]) w_nm = rnm;
+                                            }
+                                            if (w_nm && w_nm[0]) cb(w_nm, w_id, addr, conn == 1 ? 1 : 0, paired, is_ble, ctx);
+                                            if (dnm) rt.StrDel(dnm);
+                                        } else {
+                                            cb(w_nm, w_id, addr, conn == 1 ? 1 : 0, paired, is_ble, ctx);
+                                        }
+                                        ((IUnknown*)dev)->Release();
+                                        goto dev_done;
+                                    }
+                                }
+                                ((IUnknown*)op_dev)->Release();
+                            }
+                        }
+                        if (paired == paired_mode && w_nm && w_nm[0]) {
+                            cb(w_nm, w_id, addr, conn == 1 ? 1 : 0, paired, is_ble, ctx);
+                        }
+dev_done:
+                        if (hs_nm) rt.StrDel(hs_nm);
+                        if (hs_id) rt.StrDel(hs_id);
+                        ((IUnknown*)di)->Release();
+                    }
+                }
+                ((IUnknown*)vec)->Release();
+            }
+        }
+        ((IUnknown*)op)->Release();
+    }
+    rt.StrDel(hs_aqs);
+}
+
+int gpu_bt_query_devices(int include_unpaired, FnBtEnumCb cb, void* ctx) {
+    if (!cb) return 0;
+    RtRuntime rt;
+    if (!rt_open(rt)) return 0;
+    auto act = [&](const wchar_t* cls, REFIID iid) -> RtObj* {
+        RT_HSTRING hs = nullptr;
+        rt.StrNew(cls, (UINT32)wcslen(cls), &hs);
+        RtObj* o = nullptr;
+        if (hs) {
+            rt.RoAct(hs, iid, (void**)&o);
+            rt.StrDel(hs);
+        }
+        return o;
+    };
+    RtObj* di_stat = act(L"Windows.Devices.Enumeration.DeviceInformation", kIID_IDevInfoStatics);
+    RtObj* bt_stat = act(L"Windows.Devices.Bluetooth.BluetoothDevice", kIID_IBtDevStatics);
+    RtObj* le_stat = act(L"Windows.Devices.Bluetooth.BluetoothLEDevice", kIID_IBtLeStatics);
+    if (di_stat) {
+        const wchar_t* aqs_cl_paired = L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}\" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True OR System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#False)";
+        const wchar_t* aqs_le_paired = L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{BB7BB05E-5972-42B5-94FC-76EAA7084D49}\" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True OR System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#False)";
+        query_bt_aqs(rt, di_stat, bt_stat, aqs_cl_paired, 0, 1, 1500, cb, ctx);
+        query_bt_aqs(rt, di_stat, le_stat, aqs_le_paired, 1, 1, 1500, cb, ctx);
+        if (include_unpaired) {
+            // Stream Classic & BLE nearby discovery concurrently with DeviceWatcher for ~2.4s instead of sequential blocking timeouts.
+            const wchar_t* aqs_le_new = L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{BB7BB05E-5972-42B5-94FC-76EAA7084D49}\" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#False OR System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#True)";
+            const wchar_t* aqs_cl_new = L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}\" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#False OR System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#True)";
+            typedef HRESULT (STDMETHODCALLTYPE *FnCreateWatcher)(void*, RT_HSTRING, RtObj**);
+            typedef HRESULT (STDMETHODCALLTYPE *FnAddAdded)(void*, DevWatcherAddedHandler*, INT64*);
+            typedef HRESULT (STDMETHODCALLTYPE *FnRemAdded)(void*, INT64);
+            typedef HRESULT (STDMETHODCALLTYPE *FnVoid)(void*);
+            WatcherCtx* wctx = (WatcherCtx*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WatcherCtx));
+            if (wctx) {
+                InitializeCriticalSection(&wctx->cs);
+                wctx->refs = 1;
+                wctx->alive = 1;
+                wctx->rt = &rt;
+                RT_HSTRING hs_le = nullptr, hs_cl = nullptr;
+                rt.StrNew(aqs_le_new, (UINT32)wcslen(aqs_le_new), &hs_le);
+                rt.StrNew(aqs_cl_new, (UINT32)wcslen(aqs_cl_new), &hs_cl);
+                RtObj *w_le = nullptr, *w_cl = nullptr;
+                DevWatcherAddedHandler* h_le = (DevWatcherAddedHandler*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(DevWatcherAddedHandler));
+                DevWatcherAddedHandler* h_cl = (DevWatcherAddedHandler*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(DevWatcherAddedHandler));
+                if (h_le) { h_le->vtbl = &kDevWatcherVtbl; h_le->refs = 1; h_le->wctx = wctx; h_le->is_ble = 1; watcher_ctx_addref(wctx); }
+                if (h_cl) { h_cl->vtbl = &kDevWatcherVtbl; h_cl->refs = 1; h_cl->wctx = wctx; h_cl->is_ble = 0; watcher_ctx_addref(wctx); }
+                INT64 tok_le = 0, tok_cl = 0;
+                if (h_le && hs_le && SUCCEEDED(((FnCreateWatcher)di_stat->v->m[14])(di_stat, hs_le, &w_le)) && w_le) {
+                    if (SUCCEEDED(((FnAddAdded)w_le->v->m[6])(w_le, h_le, &tok_le))) ((FnVoid)w_le->v->m[17])(w_le);
+                }
+                if (h_cl && hs_cl && SUCCEEDED(((FnCreateWatcher)di_stat->v->m[14])(di_stat, hs_cl, &w_cl)) && w_cl) {
+                    if (SUCCEEDED(((FnAddAdded)w_cl->v->m[6])(w_cl, h_cl, &tok_cl))) ((FnVoid)w_cl->v->m[17])(w_cl);
+                }
+                Sleep(2400);
+                InterlockedExchange(&wctx->alive, 0);
+                if (w_le) {
+                    ((FnVoid)w_le->v->m[18])(w_le);
+                    if (tok_le) ((FnRemAdded)w_le->v->m[7])(w_le, tok_le);
+                    ((IUnknown*)w_le)->Release();
+                }
+                if (w_cl) {
+                    ((FnVoid)w_cl->v->m[18])(w_cl);
+                    if (tok_cl) ((FnRemAdded)w_cl->v->m[7])(w_cl, tok_cl);
+                    ((IUnknown*)w_cl)->Release();
+                }
+                EnterCriticalSection(&wctx->cs);
+                for (int i = 0; i < wctx->count; i++) {
+                    cb(wctx->items[i].name, wctx->items[i].id, wctx->items[i].addr, 0, 0, wctx->items[i].is_ble, ctx);
+                }
+                wctx->rt = nullptr;
+                LeaveCriticalSection(&wctx->cs);
+                if (hs_le) rt.StrDel(hs_le);
+                if (hs_cl) rt.StrDel(hs_cl);
+                if (h_le) dw_release(h_le);
+                if (h_cl) dw_release(h_cl);
+                watcher_ctx_release(wctx);
+            }
+        }
+    }
+    if (le_stat) ((IUnknown*)le_stat)->Release();
+    if (bt_stat) ((IUnknown*)bt_stat)->Release();
+    if (di_stat) ((IUnknown*)di_stat)->Release();
+    rt_close(rt);
+    return 1;
+}
+
+int gpu_bt_pair_device(const wchar_t* dev_id) {
+    if (!dev_id || !dev_id[0]) return -1;
+    RtRuntime rt;
+    if (!rt_open(rt)) return -1;
+    RT_HSTRING hs_cls = nullptr, hs_id = nullptr;
+    const wchar_t* cls = L"Windows.Devices.Enumeration.DeviceInformation";
+    rt.StrNew(cls, (UINT32)wcslen(cls), &hs_cls);
+    rt.StrNew(dev_id, (UINT32)wcslen(dev_id), &hs_id);
+    RtObj* stat = nullptr;
+    int rc = -2;
+    if (hs_cls && hs_id && SUCCEEDED(rt.RoAct(hs_cls, kIID_IDevInfoStatics, (void**)&stat)) && stat) {
+        typedef HRESULT (STDMETHODCALLTYPE *FnCreate)(void*, RT_HSTRING, void**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetResPtr)(void*, void**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetPair)(void*, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetCustom)(void*, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnAddReq)(void*, PairReqHandler*, INT64*);
+        typedef HRESULT (STDMETHODCALLTYPE *FnRemReq)(void*, INT64);
+        typedef HRESULT (STDMETHODCALLTYPE *FnCustPair)(void*, UINT32, void**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnStdPair)(void*, void**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetI)(void*, int*);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetBool)(void*, unsigned char*);
+        void* op_di = nullptr;
+        if (SUCCEEDED(((FnCreate)stat->v->m[6])(stat, hs_id, &op_di)) && op_di) {
+            if (rt_wait_async(op_di, 2500) == 1) {
+                RtObj* di = nullptr;
+                if (SUCCEEDED(((FnGetResPtr)((RtObj*)op_di)->v->m[8])(op_di, (void**)&di)) && di) {
+                    RtObj* di2 = nullptr;
+                    if (SUCCEEDED(((IUnknown*)di)->QueryInterface(kIID_IDevInfo2, (void**)&di2)) && di2) {
+                        RtObj* pr = nullptr;
+                        if (SUCCEEDED(((FnGetPair)di2->v->m[7])(di2, &pr)) && pr) {
+                            unsigned char is_paired = 0;
+                            ((FnGetBool)pr->v->m[6])(pr, &is_paired);
+                            if (is_paired) {
+                                rc = 0;
+                            } else {
+                                RtObj* pr2 = nullptr;
+                                RtObj* cust = nullptr;
+                                void* op_pr = nullptr;
+                                INT64 tok = 0;
+                                PairReqHandler* handler = (PairReqHandler*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PairReqHandler));
+                                if (handler) { handler->vtbl = &kPairHandlerVtbl; handler->refs = 1; handler->alive = 1; }
+                                if (handler && SUCCEEDED(((IUnknown*)pr)->QueryInterface(kIID_IDevPairing2, (void**)&pr2)) && pr2) {
+                                    if (SUCCEEDED(((FnGetCustom)pr2->v->m[7])(pr2, &cust)) && cust) {
+                                        ((FnAddReq)cust->v->m[9])(cust, handler, &tok);
+                                        ((FnCustPair)cust->v->m[6])(cust, 0x1D /* ConfirmOnly | DisplayPin | ConfirmPinMatch */, &op_pr);
+                                    }
+                                }
+                                if (!op_pr) {
+                                    ((FnStdPair)pr->v->m[8])(pr, &op_pr);
+                                }
+                                if (op_pr) {
+                                    if (rt_wait_async(op_pr, 12000) == 1) {
+                                        RtObj* pres = nullptr;
+                                        if (SUCCEEDED(((FnGetResPtr)((RtObj*)op_pr)->v->m[8])(op_pr, (void**)&pres)) && pres) {
+                                            int st = -1;
+                                            if (SUCCEEDED(((FnGetI)pres->v->m[6])(pres, &st))) {
+                                                rc = (st == 0 || st == 19 /* AlreadyPaired */) ? 0 : -10 - st;
+                                            }
+                                            ((IUnknown*)pres)->Release();
+                                        }
+                                    }
+                                    ((IUnknown*)op_pr)->Release();
+                                }
+                                if (cust) {
+                                    if (tok) ((FnRemReq)cust->v->m[10])(cust, tok);
+                                    ((IUnknown*)cust)->Release();
+                                }
+                                if (handler) {
+                                    InterlockedExchange(&handler->alive, 0);
+                                    pair_release(handler);
+                                }
+                                if (pr2) ((IUnknown*)pr2)->Release();
+                            }
+                            ((IUnknown*)pr)->Release();
+                        }
+                        ((IUnknown*)di2)->Release();
+                    }
+                    ((IUnknown*)di)->Release();
+                }
+            }
+            ((IUnknown*)op_di)->Release();
+        }
+        ((IUnknown*)stat)->Release();
+    }
+    if (hs_id) rt.StrDel(hs_id);
+    if (hs_cls) rt.StrDel(hs_cls);
+    rt_close(rt);
+    return rc;
+}
+
+static const GUID kCLSID_DesktopWallpaper = { 0xC2CF3110, 0x460E, 0x4FC1, { 0xB9,0xD0, 0x8A,0x1C,0x0C,0x9C,0xC4,0xBD } };
+static const GUID kIID_IDesktopWallpaper   = { 0xB92B56A9, 0x8B55, 0x4E14, { 0x9A,0x89, 0x01,0x99,0xBB,0xB6,0xF9,0x3B } };
+struct DwVtbl { void* m[20]; };
+struct DwObj  { DwVtbl* v; };
+
+int gpu_set_desktop_wallpaper(const wchar_t* path) {
+    if (!path || !path[0]) return 0;
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool did_co = (ci == S_OK || ci == S_FALSE);
+    DwObj* dw = nullptr;
+    int ok = 0;
+    if (SUCCEEDED(CoCreateInstance(kCLSID_DesktopWallpaper, nullptr, CLSCTX_LOCAL_SERVER, kIID_IDesktopWallpaper, (void**)&dw)) && dw) {
+        typedef HRESULT (STDMETHODCALLTYPE *FnSetPos)(void*, int);
+        typedef HRESULT (STDMETHODCALLTYPE *FnSetWp)(void*, LPCWSTR, LPCWSTR);
+        typedef HRESULT (STDMETHODCALLTYPE *FnEnable)(void*, BOOL);
+        ((FnSetPos)dw->v->m[10])(dw, 4 /* DWPOS_FILL */);
+        ((FnEnable)dw->v->m[18])(dw, TRUE);
+        if (SUCCEEDED(((FnSetWp)dw->v->m[3])(dw, nullptr, path))) {
+            ok = 1;
+        }
+        ((IUnknown*)dw)->Release();
+    }
+    if (did_co) CoUninitialize();
+    if (!ok) {
+        // Fallback for shell replacement mode when Explorer COM server is unloaded (omit SPIF_SENDCHANGE to avoid bottom tray flash)
+        ok = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (PVOID)path, SPIF_UPDATEINIFILE) ? 1 : 0;
+    }
+    return ok;
 }
 
 } // extern "C"

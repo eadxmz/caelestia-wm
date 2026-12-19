@@ -292,7 +292,7 @@ live_config_reload = true
 
 [terminal.shell]
 program = "C:\\Windows\\System32\\cmd.exe"
-args = ["/K", "{init_path}"]
+args = ["/D", "/Q", "/K", "{init_path}"]
 
 [window]
 decorations = "None"
@@ -792,6 +792,25 @@ pub fn restore_taskbar_native(target_dir: Option<&Path>) -> Result<(), String> {
         }
 
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let desk_sub = to_wide("Control Panel\\Desktop");
+        let mut hdesk: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, desk_sub.as_ptr(), 0, KEY_WRITE, &mut hdesk) == 0 {
+            let one = to_wide("1");
+            let _ = RegSetValueExW(hdesk, to_wide("WindowArrangementActive").as_ptr(), 0, REG_SZ, one.as_ptr() as *const u8, (one.len() * 2) as DWORD);
+            RegCloseKey(hdesk);
+        }
+        let adv_sub = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+        let mut hadv: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, adv_sub.as_ptr(), 0, KEY_WRITE, &mut hadv) == 0 {
+            let one_dw: DWORD = 1;
+            for k in ["SnapAssist", "EnableSnapBar", "EnableSnapAssistFlyout", "SnapFill", "JointResize"] {
+                let _ = RegSetValueExW(hadv, to_wide(k).as_ptr(), 0, REG_DWORD, &one_dw as *const DWORD as *const u8, 4);
+            }
+            RegCloseKey(hadv);
+        }
+        SystemParametersInfoW(SPI_SETWINARRANGING, 1, null_mut(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        SystemParametersInfoW(SPI_SETSNAPSIZING, 1, null_mut(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+
         if !hmon.is_null() {
             let mut mi = MONITORINFO {
                 cbSize: core::mem::size_of::<MONITORINFO>() as DWORD,
@@ -872,6 +891,10 @@ pub fn install_all(opts: &InstallOptions, sink: &mut dyn ProgressSink) -> Result
     if !palette_cfg.exists() {
         fs::write(&palette_cfg, default_palette_json())
             .map_err(|e| format!("Failed writing {}: {}", palette_cfg.display(), e))?;
+    }
+
+    if !opts.portable {
+        crate::probe::ensure_hardware_keys_in_yaml(&opts.target_dir);
     }
 
     if opts.write_fastfetch_cfg {
@@ -1045,6 +1068,8 @@ pub fn uninstall_all(opts: &UninstallOptions, sink: &mut dyn ProgressSink) -> Re
     }
 
     if opts.purge_configs {
+        let _ = fs::remove_file(opts.target_dir.join("config.yaml"));
+        let _ = fs::remove_file(opts.target_dir.join("doskey.mac"));
         let _ = fs::remove_file(opts.target_dir.join("caelestia-bar.json"));
         let _ = fs::remove_file(opts.target_dir.join("caelestia-palette.json"));
         let _ = fs::remove_file(opts.target_dir.join("fastfetch\\config.jsonc"));

@@ -65,12 +65,14 @@ pub const SWP_SHOWWINDOW: u32 = 0x0040;
 pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 
 pub const HWND_TOP: Hwnd = 0 as Hwnd;
+pub const HWND_BOTTOM: Hwnd = 1 as Hwnd;
 pub const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
 pub const HWND_NOTOPMOST: Hwnd = (-2isize) as Hwnd;
 pub const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
 pub const HWND_BROADCAST: Hwnd = 0xFFFFisize as Hwnd;
 
 pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_CANCELMODE: u32 = 0x001F;
 pub const WM_NCHITTEST: u32 = 0x0084;
 pub const HTTRANSPARENT: isize = -1;
 pub const WM_SETFOCUS: u32 = 0x0007;
@@ -85,7 +87,20 @@ pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSKEYUP: u32 = 0x0105;
+pub const WM_SYSCOMMAND: u32 = 0x0112;
+pub const SC_CLOSE: Wparam = 0xF060;
 pub const WM_TIMER: u32 = 0x0113;
+
+pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+pub const FILE_SHARE_READ: u32 = 0x0001;
+pub const FILE_SHARE_WRITE: u32 = 0x0002;
+pub const FILE_SHARE_DELETE: u32 = 0x0004;
+pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008;
+pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010;
+pub const MSGFLT_ALLOW: u32 = 1;
+pub const SPI_SETWINARRANGEMENT: u32 = 0x0083;
+pub const SPI_GETWINARRANGEMENT: u32 = 0x0082;
 pub const WM_ENTERSIZEMOVE: u32 = 0x0231;
 pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const RDW_INVALIDATE: u32 = 0x0001;
@@ -127,6 +142,7 @@ pub const WM_APP_VSYNC_TICK: u32 = 0x8036;
 pub const WM_APP_LAUNCH_RUN: u32 = 0x8037;
 pub const WM_APP_DRAG_STATE: u32 = 0x8038;
 pub const WM_APP_NET_READY: u32 = 0x8039;
+pub const WM_APP_TITLE_CHANGED: u32 = 0x803A;
 
 // WinEvents
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -139,6 +155,8 @@ pub const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 pub const EVENT_OBJECT_SHOW: u32 = 0x8002;
 pub const EVENT_OBJECT_HIDE: u32 = 0x8003;
 pub const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+pub const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+pub const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
@@ -388,6 +406,11 @@ extern "system" {
     pub fn GetShellWindow() -> Hwnd;
     pub fn GetSystemMetrics(n_index: i32) -> i32;
     pub fn PostMessageW(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Bool;
+    pub fn SendMessageW(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresult;
+    pub fn AllowSetForegroundWindow(dw_process_id: u32) -> Bool;
+    pub fn ChangeWindowMessageFilterEx(hwnd: Hwnd, msg: u32, action: u32, change_info: *mut c_void) -> Bool;
+    pub fn FindWindowExW(parent: Hwnd, after: Hwnd, cls: *const u16, title: *const u16) -> Hwnd;
+    pub fn EnumChildWindows(parent: Hwnd, cb: unsafe extern "system" fn(Hwnd, Lparam) -> Bool, lp: Lparam) -> Bool;
     pub fn RegisterWindowMessageW(s: *const u16) -> u32;
     pub fn MonitorFromPoint(pt: Point, flags: u32) -> Hmonitor;
     pub fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
@@ -406,6 +429,9 @@ extern "system" {
     pub fn SetPropW(hwnd: Hwnd, name: *const u16, data: Handle) -> Bool;
     pub fn RemovePropW(hwnd: Hwnd, name: *const u16) -> Handle;
     pub fn RedrawWindow(hwnd: Hwnd, r: *const c_void, rgn: Handle, flags: u32) -> Bool;
+    pub fn OpenClipboard(hwnd: Hwnd) -> Bool;
+    pub fn CloseClipboard() -> Bool;
+    pub fn GetClipboardData(fmt: u32) -> Handle;
     fn SendInput(c: u32, p: *const c_void, cb: i32) -> u32;
 }
 
@@ -466,6 +492,44 @@ extern "system" {
     pub fn PowerGetActiveScheme(user_root: Handle, active_policy_guid: *mut *mut Guid) -> u32;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn RegOpenKeyExW(hkey: Handle, subkey: *const u16, opts: u32, sam: u32, out: *mut Handle) -> i32;
+    pub fn RegCreateKeyExW(hkey: Handle, subkey: *const u16, res: u32, cls: *mut u16, opts: u32, sam: u32, sec: *mut c_void, out: *mut Handle, disp: *mut u32) -> i32;
+    pub fn RegSetValueExW(hkey: Handle, name: *const u16, res: u32, ty: u32, data: *const u8, cb: u32) -> i32;
+    pub fn RegCloseKey(hkey: Handle) -> i32;
+}
+
+pub fn set_native_snap_enabled(enabled: bool) {
+    const HKEY_CU: Handle = 0x8000_0001u32 as usize as Handle;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const SPI_SETWINARRANGING: u32 = 0x0083;
+    const SPI_SETSNAPSIZING: u32 = 0x008F;
+    let en_u32: u32 = if enabled { 1 } else { 0 };
+    unsafe {
+        let mut hk: Handle = null_mut();
+        let desk = wide(r"Control Panel\Desktop");
+        if RegOpenKeyExW(HKEY_CU, desk.as_ptr(), 0, KEY_WRITE, &mut hk) == 0 {
+            let nm = wide("WindowArrangementActive");
+            let val = wide(if enabled { "1" } else { "0" });
+            let _ = RegSetValueExW(hk, nm.as_ptr(), 0, REG_SZ, val.as_ptr() as *const u8, (val.len() * 2) as u32);
+            let _ = RegCloseKey(hk);
+        }
+        let adv = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+        if RegCreateKeyExW(HKEY_CU, adv.as_ptr(), 0, null_mut(), 0, KEY_WRITE, null_mut(), &mut hk, null_mut()) == 0 {
+            for key_name in ["SnapAssist", "EnableSnapBar", "EnableSnapAssistFlyout", "SnapFill", "JointResize"] {
+                let kn = wide(key_name);
+                let _ = RegSetValueExW(hk, kn.as_ptr(), 0, REG_DWORD, &en_u32 as *const u32 as *const u8, 4);
+            }
+            let _ = RegCloseKey(hk);
+        }
+        let _ = SystemParametersInfoW(SPI_SETWINARRANGING, en_u32, null_mut(), 3);
+        let _ = SystemParametersInfoW(SPI_SETSNAPSIZING, en_u32, null_mut(), 3);
+    }
+}
+
 #[link(name = "winmm")]
 extern "system" {
     pub fn timeBeginPeriod(uPeriod: u32) -> u32;
@@ -483,6 +547,8 @@ extern "system" {
     pub fn OpenProcess(acc: u32, inh: Bool, pid: u32) -> Handle;
     pub fn QueryFullProcessImageNameW(hp: Handle, fl: u32, buf: *mut u16, sz: *mut u32) -> Bool;
     pub fn CloseHandle(h: Handle) -> Bool;
+    pub fn GlobalLock(hmem: Handle) -> *const c_void;
+    pub fn GlobalUnlock(hmem: Handle) -> Bool;
     pub fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     pub fn QueryPerformanceCounter(cnt: *mut i64) -> Bool;
     pub fn QueryPerformanceFrequency(freq: *mut i64) -> Bool;
@@ -490,6 +556,19 @@ extern "system" {
     pub fn GetTickCount64() -> u64;
     pub fn LoadLibraryW(name: *const u16) -> Handle;
     pub fn GetProcAddress(hmod: Handle, name: *const u8) -> *mut c_void;
+    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void, disp: u32, flags: u32, tmpl: Handle) -> Handle;
+    pub fn ReadDirectoryChangesW(h_dir: Handle, buf: *mut c_void, len: u32, watch_sub: Bool, filter: u32, ret_len: *mut u32, ov: *mut c_void, cb: *mut c_void) -> Bool;
+    pub fn GetSystemPowerStatus(sps: *mut SystemPowerStatus) -> Bool;
+}
+
+#[repr(C)]
+pub struct SystemPowerStatus {
+    pub ac_line_status: u8,
+    pub battery_flag: u8,
+    pub battery_life_percent: u8,
+    pub system_status_flag: u8,
+    pub battery_life_time: u32,
+    pub battery_full_life_time: u32,
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -557,11 +636,40 @@ pub fn process_image_path_by_pid(pid: u32) -> String {
     }
 }
 
-pub fn process_image_path(hwnd: Hwnd) -> String {
+pub fn raw_process_image_path(hwnd: Hwnd) -> String {
     if hwnd.is_null() { return String::new(); }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid); }
     process_image_path_by_pid(pid)
+}
+
+pub fn process_image_path(hwnd: Hwnd) -> String {
+    if hwnd.is_null() { return String::new(); }
+    let mut parent_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut parent_pid); }
+    let p = process_image_path_by_pid(parent_pid);
+    if p.to_ascii_lowercase().ends_with("\\applicationframehost.exe") {
+        struct UwpCtx { host_pid: u32, child_path: String }
+        unsafe extern "system" fn cb(ch: Hwnd, lp: Lparam) -> Bool {
+            let c = &mut *(lp as *mut UwpCtx);
+            let mut cpid = 0u32;
+            GetWindowThreadProcessId(ch, &mut cpid);
+            if cpid != 0 && cpid != c.host_pid {
+                let cp = process_image_path_by_pid(cpid);
+                if !cp.is_empty() && !cp.to_ascii_lowercase().ends_with("\\applicationframehost.exe") {
+                    c.child_path = cp;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut ctx = UwpCtx { host_pid: parent_pid, child_path: String::new() };
+        unsafe { let _ = EnumChildWindows(hwnd, cb, &mut ctx as *mut UwpCtx as Lparam); }
+        if !ctx.child_path.is_empty() {
+            return ctx.child_path;
+        }
+    }
+    p
 }
 
 pub fn window_class(hwnd: Hwnd) -> String {
@@ -754,26 +862,38 @@ pub fn insert_above_desktop_hwnd(wp_hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) 
 
 pub fn hide_native_taskbar_quick() {
     unsafe {
-        unsafe extern "system" fn cb(hwnd: Hwnd, _lp: Lparam) -> Bool {
-            let proxy = TRAY_PROXY_HWND.load(Ordering::Relaxed) as Hwnd;
-            if hwnd != proxy && IsWindowVisible(hwnd) != 0 {
+        let proxy = TRAY_PROXY_HWND.load(Ordering::Relaxed) as Hwnd;
+        unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
+            let proxy = lp as Hwnd;
+            if hwnd != proxy {
                 let cls = window_class(hwnd);
                 if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
-                    let mut abd = AppBarData {
-                        cb_size: size_of::<AppBarData>() as u32,
-                        h_wnd: hwnd,
-                        u_callback_message: 0,
-                        u_edge: ABE_BOTTOM,
-                        rc: Rect::default(),
-                        l_param: 1, // ABS_AUTOHIDE
-                    };
-                    let _ = SHAppBarMessage(0x0000_000A /* ABM_SETSTATE */, &mut abd);
-                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    if cls == "Shell_TrayWnd" {
+                        REAL_TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
+                        // Keep Explorer's hidden Shell_TrayWnd below Caelestia's proxy in Z-order
+                        // so FindWindowW("Shell_TrayWnd") hits Caelestia's tray proxy first!
+                        let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                    if IsWindowVisible(hwnd) != 0 {
+                        let mut abd = AppBarData {
+                            cb_size: size_of::<AppBarData>() as u32,
+                            h_wnd: hwnd,
+                            u_callback_message: 0,
+                            u_edge: ABE_BOTTOM,
+                            rc: Rect::default(),
+                            l_param: 1, // ABS_AUTOHIDE
+                        };
+                        let _ = SHAppBarMessage(0x0000_000A /* ABM_SETSTATE */, &mut abd);
+                        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    }
                 }
             }
             1
         }
-        let _ = EnumWindows(cb, 0);
+        let _ = EnumWindows(cb, proxy as Lparam);
+        if !proxy.is_null() {
+            let _ = SetWindowPos(proxy, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -832,14 +952,31 @@ pub fn spawn_ps_hidden(script: &str) {
 }
 
 pub fn launch_alacritty(admin: bool) {
-    let ala = r"C:\Program Files\Alacritty\alacritty.exe";
-    let exe_str = if std::path::Path::new(ala).exists() { ala } else { "alacritty.exe" };
+    let tcfg = crate::config::get_config_snapshot().terminal;
+    let prog = tcfg.program.trim();
+    let default_ala = r"C:\Program Files\Alacritty\alacritty.exe";
+    let exe_str = if !prog.is_empty() && prog != "alacritty.exe" && std::path::Path::new(prog).exists() {
+        prog
+    } else if std::path::Path::new(default_ala).exists() {
+        default_ala
+    } else if !prog.is_empty() {
+        prog
+    } else {
+        "alacritty.exe"
+    };
+    let ff_env = if tcfg.fastfetch { "1" } else { "0" };
+    let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
     if admin {
         let op = wide("runas");
         let f = wide(exe_str);
-        unsafe { let _ = ShellExecuteW(null_mut(), op.as_ptr(), f.as_ptr(), null(), null(), 1); }
+        let dir = wide(&home);
+        unsafe { let _ = ShellExecuteW(null_mut(), op.as_ptr(), f.as_ptr(), null(), dir.as_ptr(), 1); }
     } else {
-        let _ = Command::new(exe_str).creation_flags(CREATE_NO_WINDOW).spawn();
+        let _ = Command::new(exe_str)
+            .current_dir(&home)
+            .env("CAELESTIA_FASTFETCH", ff_env)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -943,6 +1080,12 @@ pub struct BarConfig {
     pub outer_margin: i32,
     pub pill_radius: i32,
     pub enable_animations: bool,
+    pub clock_12h: bool,
+    pub show_tray: bool,
+    pub show_media: bool,
+    pub show_network: bool,
+    pub show_bluetooth: bool,
+    pub show_volume: bool,
 }
 
 impl Default for BarConfig {
@@ -953,11 +1096,17 @@ impl Default for BarConfig {
             outer_margin: 5,
             pill_radius: 14,
             enable_animations: true,
+            clock_12h: true,
+            show_tray: true,
+            show_media: true,
+            show_network: true,
+            show_bluetooth: true,
+            show_volume: true,
         }
     }
 }
 
-pub fn load_config() -> BarConfig {
+pub fn load_legacy_bar_json() -> BarConfig {
     let mut c = BarConfig::default();
     if let Ok(raw) = fs::read_to_string(config_dir().join("caelestia-bar.json")) {
         if let Some(pos) = json_str(&raw, "position") { c.position = BarPos::from_str(&pos); }
@@ -970,8 +1119,13 @@ pub fn load_config() -> BarConfig {
                 }
             }
         }
-        if raw.contains("\"enable_animations\"") && raw.contains("false") {
-            c.enable_animations = false;
+        if let Some(idx) = raw.find("\"enable_animations\"") {
+            if let Some(col) = raw[idx + 19..].find(':') {
+                let tail = raw[idx + 19 + col + 1..].trim_start();
+                if tail.starts_with("false") {
+                    c.enable_animations = false;
+                }
+            }
         }
     }
     c.thickness = c.thickness.clamp(28, 44);
@@ -980,10 +1134,13 @@ pub fn load_config() -> BarConfig {
     c
 }
 
+pub fn load_config() -> BarConfig {
+    crate::config::get_config_snapshot().bar
+}
+
 pub fn save_config(c: &BarConfig) {
-    let txt = format!(
-        "{{\n  \"position\": \"{}\",\n  \"thickness\": {},\n  \"outer_margin\": {},\n  \"pill_radius\": {},\n  \"enable_animations\": {}\n}}\n",
-        c.position.as_str(), c.thickness, c.outer_margin, c.pill_radius, c.enable_animations
-    );
-    let _ = fs::write(config_dir().join("caelestia-bar.json"), txt);
+    let mut full = crate::config::get_config_snapshot();
+    full.bar = c.clone();
+    full.animations.enabled = c.enable_animations;
+    crate::config::save_live_config(&full);
 }

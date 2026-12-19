@@ -3,6 +3,7 @@
 mod ffi;
 mod gui;
 mod ops;
+mod probe;
 
 use ffi::{to_wide, MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
 use ops::{
@@ -24,6 +25,7 @@ enum Action {
     Install(InstallOptions, bool),
     Uninstall(UninstallOptions, bool),
     RestoreTaskbar(PathBuf, bool),
+    ProbeKeys(PathBuf, bool),
     Help,
 }
 
@@ -36,6 +38,7 @@ fn parse_args() -> Action {
     let mut mode_uninstall = false;
     let mut mode_gui_uninstall = false;
     let mut mode_restore = false;
+    let mut mode_probe = false;
     let mut silent = false;
 
     let mut i = 0;
@@ -47,6 +50,7 @@ fn parse_args() -> Action {
             "--uninstall" => mode_uninstall = true,
             "--gui-uninstall" => mode_gui_uninstall = true,
             "--restore-taskbar" => mode_restore = true,
+            "--probe-keys" => mode_probe = true,
             "--silent" | "/S" | "/s" => silent = true,
             "--skip-winget" => inst.install_winget_deps = false,
             "--skip-matugen" => inst.install_matugen = false,
@@ -100,6 +104,9 @@ fn parse_args() -> Action {
     inst.target_dir = dir.clone();
     uninst.target_dir = dir.clone();
 
+    if mode_probe {
+        return Action::ProbeKeys(dir, silent);
+    }
     if mode_restore {
         return Action::RestoreTaskbar(dir, silent);
     }
@@ -140,6 +147,7 @@ fn main() {
                  --install             Run unattended install\n\
                  --uninstall           Run unattended uninstall\n\
                  --gui-uninstall       Open GUI directly in Uninstall mode\n\
+                 --probe-keys          Launch interactive Fn/media hardware key probe\n\
                  --restore-taskbar     Restore Windows taskbar & work area\n\
                  --silent              Suppress completion dialogs\n\
                  --dir <path>          Custom install directory\n\
@@ -189,6 +197,28 @@ fn main() {
                         show_msg(&e, true);
                     }
                     process::exit(1);
+                }
+            }
+        }
+        Action::ProbeKeys(dir, silent) => {
+            if silent {
+                let res = probe::default_probe_result();
+                let _ = probe::save_hardware_keys_to_yaml(&dir, &res);
+            } else {
+                unsafe {
+                    let _ = ffi::SetProcessDPIAware();
+                }
+                if let Some(res) = probe::run_probe_dialog(null_mut(), &dir) {
+                    if !silent {
+                        show_msg(
+                            &format!(
+                                "Saved hardware bindings for {}:\nBrightness-: {}\nBrightness+: {}\nVol-: {}  Vol+: {}  Mute: {}\nFn-Lock: {}",
+                                res.device_model, res.brightness_down, res.brightness_up, res.volume_down, res.volume_up, res.volume_mute,
+                                if res.fn_lock_detected { "Yes" } else { "No" }
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
         }

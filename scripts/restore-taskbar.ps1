@@ -20,7 +20,19 @@ if (Test-Path $winlogonKey) {
     }
 }
 
-# 2. Ensure explorer.exe is running if the session had no Explorer shell
+# 2. Restore Windows Aero Snap / edge arrangement defaults cleanly
+$deskKey = 'HKCU:\Control Panel\Desktop'
+if (Test-Path $deskKey) {
+    Set-ItemProperty -Path $deskKey -Name 'WindowArrangementActive' -Value '1' -ErrorAction SilentlyContinue
+}
+$advKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+if (Test-Path $advKey) {
+    foreach ($n in @('SnapAssist','EnableSnapBar','EnableSnapAssistFlyout','SnapFill','JointResize')) {
+        Set-ItemProperty -Path $advKey -Name $n -Value 1 -Type DWord -ErrorAction SilentlyContinue
+    }
+}
+
+# 3. Ensure explorer.exe is running if the session had no Explorer shell
 $explorerProcs = Get-Process -Name 'explorer' -ErrorAction SilentlyContinue
 if (-not $explorerProcs) {
     Start-Process -FilePath "$env:SystemRoot\explorer.exe"

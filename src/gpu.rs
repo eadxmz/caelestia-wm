@@ -13,7 +13,10 @@ extern "C" {
     fn gpu_destroy_surface(s: *mut c_void);
     fn gpu_begin_frame(s: *mut c_void, w: i32, h: i32) -> i32;
     fn gpu_end_frame(s: *mut c_void);
+    fn gpu_begin_batch();
+    fn gpu_end_batch();
     fn gpu_commit();
+    fn gpu_set_desktop_wallpaper(path: *const u16) -> i32;
     fn gpu_release_surface_backing(s: *mut c_void);
     fn gpu_wait_vblank() -> i32;
     fn gpu_set_opacity(s: *mut c_void, opacity: f32);
@@ -45,6 +48,8 @@ extern "C" {
     pub fn gpu_get_radio_states(wifi_on: *mut i32, bt_on: *mut i32) -> i32;
     pub fn gpu_set_radio_state(kind: i32, enable: i32) -> i32;
     pub fn gpu_bt_set_connected(addr: u64, connect: i32) -> i32;
+    pub fn gpu_bt_query_devices(include_unpaired: i32, cb: unsafe extern "C" fn(*const u16, *const u16, u64, i32, i32, i32, *mut c_void), ctx: *mut c_void) -> i32;
+    pub fn gpu_bt_pair_device(dev_id: *const u16) -> i32;
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -64,6 +69,18 @@ pub fn shutdown_gpu() {
 
 pub fn commit_gpu() {
     unsafe { gpu_commit(); }
+}
+
+pub fn begin_batch() {
+    unsafe { gpu_begin_batch(); }
+}
+
+pub fn end_batch() {
+    unsafe { gpu_end_batch(); }
+}
+
+pub fn set_desktop_wallpaper(path_wide: &[u16]) -> bool {
+    unsafe { gpu_set_desktop_wallpaper(path_wide.as_ptr()) != 0 }
 }
 
 pub fn wait_vblank() -> bool {

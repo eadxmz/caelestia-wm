@@ -27,6 +27,7 @@ const ID_BTN_BROWSE: usize = 102;
 const ID_CHK_1: usize = 201;
 const ID_CHK_5: usize = 205;
 const ID_BTN_RESTORE: usize = 301;
+const ID_BTN_PROBE: usize = 304;
 const ID_BTN_MODE: usize = 302;
 const ID_BTN_PRIMARY: usize = 303;
 
@@ -51,6 +52,7 @@ struct UiState {
     chk: [HWND; 5],
     chk_vals: [bool; 5],
     btn_restore: HWND,
+    btn_probe: HWND,
     btn_mode: HWND,
     btn_primary: HWND,
     uninstall_mode: bool,
@@ -192,6 +194,7 @@ unsafe fn sync_controls_to_mode(st: &mut UiState) {
     EnableWindow(st.edit_path, if st.busy { FALSE } else { TRUE });
     EnableWindow(st.btn_browse, if st.busy { FALSE } else { TRUE });
     EnableWindow(st.btn_restore, if st.busy { FALSE } else { TRUE });
+    EnableWindow(st.btn_probe, if st.busy { FALSE } else { TRUE });
     EnableWindow(st.btn_mode, if st.busy { FALSE } else { TRUE });
     EnableWindow(st.btn_primary, if st.busy { FALSE } else { TRUE });
     for &h in &st.chk {
@@ -200,6 +203,7 @@ unsafe fn sync_controls_to_mode(st: &mut UiState) {
     }
     InvalidateRect(st.btn_primary, null(), TRUE);
     InvalidateRect(st.btn_mode, null(), TRUE);
+    InvalidateRect(st.btn_probe, null(), TRUE);
     InvalidateRect(st.btn_restore, null(), TRUE);
     InvalidateRect(st.btn_browse, null(), TRUE);
     InvalidateRect(st.hwnd, null(), FALSE);
@@ -587,9 +591,11 @@ unsafe fn layout_children(st: &UiState, hwnd: HWND) {
 
     let btn_y = scale(d, 434);
     let btn_h = scale(d, 38);
-    let btn_restore_w = scale(d, 136);
-    let btn_mode_w = scale(d, 118);
-    let btn_prim_w = scale(d, 184);
+    let btn_restore_w = scale(d, 118);
+    let btn_probe_w = scale(d, 102);
+    let btn_mode_w = scale(d, 98);
+    let btn_prim_w = scale(d, 166);
+    let gap = scale(d, 8);
 
     SetWindowPos(
         st.btn_restore,
@@ -601,9 +607,18 @@ unsafe fn layout_children(st: &UiState, hwnd: HWND) {
         SWP_NOZORDER,
     );
     SetWindowPos(
+        st.btn_probe,
+        null_mut(),
+        m + btn_restore_w + gap,
+        btn_y,
+        btn_probe_w,
+        btn_h,
+        SWP_NOZORDER,
+    );
+    SetWindowPos(
         st.btn_mode,
         null_mut(),
-        w - m - btn_prim_w - scale(d, 10) - btn_mode_w,
+        w - m - btn_prim_w - gap - btn_mode_w,
         btn_y,
         btn_mode_w,
         btn_h,
@@ -700,6 +715,7 @@ unsafe extern "system" fn wnd_proc(
                 st.chk[i] = mk_btn(ID_CHK_1 + i, "");
             }
             st.btn_restore = mk_btn(ID_BTN_RESTORE, "Restore Taskbar");
+            st.btn_probe = mk_btn(ID_BTN_PROBE, "Probe Fn Keys");
             st.btn_mode = mk_btn(ID_BTN_MODE, "Uninstall...");
             st.btn_primary = mk_btn(ID_BTN_PRIMARY, "Install Caelestia WM");
 
@@ -731,6 +747,7 @@ unsafe extern "system" fn wnd_proc(
                 let st = &*ptr;
                 let is_hand = target == st.btn_browse
                     || target == st.btn_restore
+                    || target == st.btn_probe
                     || target == st.btn_mode
                     || target == st.btn_primary
                     || st.chk.contains(&target);
@@ -752,6 +769,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if id == ID_BTN_BROWSE
                     || id == ID_BTN_RESTORE
+                    || id == ID_BTN_PROBE
                     || id == ID_BTN_MODE
                     || id == ID_BTN_PRIMARY
                 {
@@ -801,6 +819,21 @@ unsafe extern "system" fn wnd_proc(
                             let _ = restore_taskbar_native(Some(&path));
                             st.status_text = "Native Windows taskbar and work area restored.".into();
                             st.had_error = false;
+                            InvalidateRect(hwnd, null(), FALSE);
+                            return 0;
+                        }
+                        ID_BTN_PROBE => {
+                            let dir_text = get_edit_text(st.edit_path);
+                            let dir = if dir_text.trim().is_empty() { default_install_dir() } else { PathBuf::from(dir_text.trim()) };
+                            if let Some(res) = crate::probe::run_probe_dialog(hwnd, &dir) {
+                                st.status_text = format!(
+                                    "Saved hardware keys for {} (Bright: {} / {}).",
+                                    res.device_model, res.brightness_down, res.brightness_up
+                                );
+                                st.had_error = false;
+                            } else {
+                                st.status_text = "Hardware key probe canceled.".into();
+                            }
                             InvalidateRect(hwnd, null(), FALSE);
                             return 0;
                         }
@@ -1014,6 +1047,7 @@ pub fn run_gui(initial_dir: PathBuf, uninstall_mode: bool) -> i32 {
             chk: [null_mut(); 5],
             chk_vals: [true, true, true, true, true],
             btn_restore: null_mut(),
+            btn_probe: null_mut(),
             btn_mode: null_mut(),
             btn_primary: null_mut(),
             uninstall_mode,

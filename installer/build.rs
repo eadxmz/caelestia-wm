@@ -41,6 +41,7 @@ fn main() {
         "enable-admin-wm.ps1",
         "sync-theme.ps1",
         "alacritty-init.cmd",
+        "doskey.mac",
         "taskbar-ctl.rs",
     ];
 
