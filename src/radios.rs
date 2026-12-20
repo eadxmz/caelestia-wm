@@ -175,6 +175,15 @@ pub fn wifi_forget(ssid: &str, profile: &str) -> bool {
         }
     }
     wifi_close_handle(h);
+    if !ok && !profile.trim().is_empty() {
+        // Fallback: hidden netsh profile delete if WlanDeleteProfile failed.
+        ok = std::process::Command::new("netsh")
+            .args(["wlan", "delete", "profile", &format!("name={}", profile)])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
     ok
 }
 
@@ -213,6 +222,15 @@ pub fn wifi_connect_saved(profile: &str) -> bool {
         }
     }
     wifi_close_handle(h);
+    if !ok && !profile.trim().is_empty() {
+        // Fallback: hidden netsh profile delete if WlanDeleteProfile failed.
+        ok = std::process::Command::new("netsh")
+            .args(["wlan", "delete", "profile", &format!("name={}", profile)])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
     ok
 }
 
@@ -296,8 +314,26 @@ pub fn bt_pair(dev_id: &str) -> bool {
     rc == 0
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum BtForgetResult {
+    Removed,
+    NeedsSettings,
+    Failed,
+}
+
+pub fn bt_forget_ex(addr: u64) -> BtForgetResult {
+    let rc = unsafe { BluetoothRemoveDevice(&addr as *const u64) };
+    if rc == 0 {
+        BtForgetResult::Removed
+    } else if rc == 1168 /* ERROR_NOT_FOUND — common for BLE-only devices */ {
+        BtForgetResult::NeedsSettings
+    } else {
+        BtForgetResult::Failed
+    }
+}
+
 pub fn bt_forget(addr: u64) -> bool {
-    unsafe { BluetoothRemoveDevice(&addr as *const u64) == 0 }
+    bt_forget_ex(addr) == BtForgetResult::Removed
 }
 
 pub fn bt_toggle_device(addr: u64, connect: bool) -> bool {
@@ -378,8 +414,41 @@ pub fn snapshot() -> (bool, bool, String, u32, Vec<NetItem>, Vec<BtItem>, Vec<Bt
 }
 
 // ---------------------------------------------------------------------------
-// 2-tap confirm state machine
+// 2-tap confirm state machine (4s window, resets on mismatch/timeout)
 // ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ForgetStep {
+    Armed,
+    Confirmed,
+}
+
+/// Pure 2-click confirmation state transition.
+/// First click (or expired >4000ms, or different target key) arms `Sure?`;
+/// second click on the same target within 4000ms confirms deletion.
+pub fn forget_step(cur_key: Option<&str>, target_key: &str, armed_ms: f64, now_ms: f64) -> ForgetStep {
+    if cur_key == Some(target_key) && (now_ms - armed_ms) >= 0.0 && (now_ms - armed_ms) <= 4000.0 {
+        ForgetStep::Confirmed
+    } else {
+        ForgetStep::Armed
+    }
+}
+
+/// Pure Airplane denial classifier returning (short_status_msg, settings_uri).
+pub fn classify_airplane_denial(rc: u32, detail: &str) -> (&'static str, &'static str) {
+    let d = detail.to_ascii_lowercase();
+    if rc == 1 || d.contains("deniedbyuser") {
+        ("Airplane access denied — click to open Radio Privacy", "ms-settings:privacy-radios")
+    } else if d.contains("deniedbysystem") {
+        ("Airplane blocked by system — click to open Settings", "ms-settings:network-airplanemode")
+    } else if d.contains("rmsvc") {
+        ("Radio service unavailable — click to open Settings", "ms-settings:network-airplanemode")
+    } else if d.contains("noradio") {
+        ("No toggleable radios found", "ms-settings:network-airplanemode")
+    } else {
+        ("Airplane Mode switch failed — click to open Settings", "ms-settings:network-airplanemode")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ForgetKind {
@@ -444,8 +513,8 @@ function Await($op, $resultType) {
     $g = $method.MakeGenericMethod($resultType)
     $task = $g.Invoke($null, @($op))
     $task.Wait(30000) | Out-Null
-    if (-not $task.IsCompleted) { exit 2 } // timeout
-    if ($task.IsFaulted) { exit 2 }       // faulted
+    if (-not $task.IsCompleted) { Write-Output "DETAIL:timeout"; exit 2 }
+    if ($task.IsFaulted) { Write-Output ("DETAIL:" + ($task.Exception.Message -replace '\s+',' ')); exit 2 }
     $task.Result
 }
 
@@ -457,7 +526,7 @@ function StateOf($rads, $kind) {
 # 1) RequestAccessAsync -> RadioAccessStatus
 $acc = $R::RequestAccessAsync()
 $access = Await $acc $A
-if ($access -ne $A::Allowed) { exit 1 } // access denied
+if ($access -ne $A::Allowed) { Write-Output ("DETAIL:" + $access.ToString()); exit 1 }
 
 # 2) GetRadiosAsync -> snapshot current Wi-Fi/Bluetooth states
 $ro = $R::GetRadiosAsync()
@@ -465,7 +534,7 @@ $rads = Await $ro $il
 $cw = -1; $cb = -1
 foreach ($r in $rads) {
     $k = [int]$r.Kind
-    if ($k -ne 1 -and $k -ne 3) { continue } // 1=Wi-Fi, 3=Bluetooth
+    if ($k -ne 1 -and $k -ne 3) { continue } # 1=Wi-Fi, 3=Bluetooth
     $on = ($r.State -eq $S::On)
     if ($k -eq 1) { $cw = if ($on) { 1 } else { 0 } } else { $cb = if ($on) { 1 } else { 0 } }
 }
@@ -513,11 +582,11 @@ fn opt_i32(v: i32) -> Option<bool> { match v { -1 => None, 0 => Some(false), _ =
 fn arg_opt(o: Option<bool>) -> i32 { match o { None => -1, Some(false) => 0, Some(true) => 1 } }
 
 /// Runs the PowerShell airplane-mode helper and returns
-/// (rc, cur_wifi, cur_bt, wifi_final, bt_final).
-fn run_airplane_ps(enable: bool, prior_wifi: i32, prior_bt: i32) -> (u32, i32, i32, i32, i32) {
+/// (rc, cur_wifi, cur_bt, wifi_final, bt_final, detail).
+fn run_airplane_ps(enable: bool, prior_wifi: i32, prior_bt: i32) -> (u32, i32, i32, i32, i32, String) {
     let tmp = std::env::temp_dir().join(format!("caelestia_airplane_{}.ps1", std::process::id()));
-    if let Err(_) = std::fs::write(&tmp, PS_AIRPLANE) {
-        return (2, -1, -1, 0, 0);
+    if std::fs::write(&tmp, PS_AIRPLANE).is_err() {
+        return (2, -1, -1, 0, 0, "tmp_write".into());
     }
     let mut cmd = std::process::Command::new("powershell.exe");
     cmd.arg("-NoProfile")
@@ -532,27 +601,32 @@ fn run_airplane_ps(enable: bool, prior_wifi: i32, prior_bt: i32) -> (u32, i32, i
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd.output();
     let _ = std::fs::remove_file(&tmp);
-    let out = match out { Ok(o) => o, Err(_) => return (2, -1, -1, 0, 0) };
+    let out = match out { Ok(o) => o, Err(e) => return (2, -1, -1, 0, 0, e.to_string()) };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
-        return (out.status.code().unwrap_or(2) as u32, -1, -1, 0, 0);
+        let detail = stdout.lines()
+            .find_map(|l| l.strip_prefix("DETAIL:"))
+            .unwrap_or_else(|| stderr.lines().next().unwrap_or("unknown"))
+            .trim()
+            .to_string();
+        let rc = out.status.code().unwrap_or(2) as u32;
+        return (rc, -1, -1, 0, 0, detail);
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let mut p = s.split_whitespace();
+    let mut p = stdout.split_whitespace();
     let cw = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
     let cb = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
     let wf = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
     let bf = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
-    (0, cw, cb, wf, bf)
+    (0, cw, cb, wf, bf, String::new())
 }
 
-/// Returns (rc, wifi_final, bt_final): rc 0 = switched OK, 1 = access denied,
+/// Returns (rc, wifi_final, bt_final, detail): rc 0 = switched OK, 1 = access denied,
 /// 2 = failed. Runs the WinRT Radio API via a hidden, non-admin PowerShell
 /// helper (CREATE_NO_WINDOW); no raw COM/vtables, no HKLM writes.
-pub fn airplane_set(enable: bool) -> (u32, bool, bool) {
+pub fn airplane_set(enable: bool) -> (u32, bool, bool, String) {
     if enable {
-        // Entering: PowerShell reads current states and turns present radios Off.
-        // Reported curWifi/curBt become the saved prior states.
-        let (rc, cw, cb, wf, bf) = run_airplane_ps(true, -1, -1);
+        let (rc, cw, cb, wf, bf, detail) = run_airplane_ps(true, -1, -1);
         if rc == 0 {
             let mut g = AIRPLANE_PRIOR.lock().unwrap();
             if g.0.is_none() { g.0 = opt_i32(cw); }
@@ -561,17 +635,16 @@ pub fn airplane_set(enable: bool) -> (u32, bool, bool) {
             let mut g = AIRPLANE_PRIOR.lock().unwrap();
             *g = (None, None);
         }
-        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false))
+        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false), detail)
     } else {
-        // Leaving: restore only radios that were previously On, from AIRPLANE_PRIOR.
         let (pw, pb) = {
             let g = AIRPLANE_PRIOR.lock().unwrap();
             (arg_opt(g.0), arg_opt(g.1))
         };
-        let (rc, _cw, _cb, wf, bf) = run_airplane_ps(false, pw, pb);
+        let (rc, _cw, _cb, wf, bf, detail) = run_airplane_ps(false, pw, pb);
         let mut g = AIRPLANE_PRIOR.lock().unwrap();
-        *g = (None, None); // clear prior on exit (success or failure)
-        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false))
+        *g = (None, None);
+        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false), detail)
     }
 }
 
@@ -580,4 +653,33 @@ static AIRPLANE_PRIOR: Mutex<(Option<bool>, Option<bool>)> = Mutex::new((None, N
 /// Last observed (Wi-Fi, BT) on/off states before airplane mode was turned on.
 pub fn airplane_prior() -> (Option<bool>, Option<bool>) {
     *AIRPLANE_PRIOR.lock().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_airplane_denial, forget_step, ForgetStep};
+
+    #[test]
+    fn forget_two_step_confirm_tests() {
+        // First click arms
+        assert_eq!(forget_step(None, "wifi:Home", 0.0, 1000.0), ForgetStep::Armed);
+        // Second click on same key within 4s confirms
+        assert_eq!(forget_step(Some("wifi:Home"), "wifi:Home", 1000.0, 2500.0), ForgetStep::Confirmed);
+        // Click after 4s expiry resets to Armed (no accidental deletion)
+        assert_eq!(forget_step(Some("wifi:Home"), "wifi:Home", 1000.0, 5500.0), ForgetStep::Armed);
+        // Clicking a different network/device resets to Armed on the new item
+        assert_eq!(forget_step(Some("wifi:Home"), "wifi:Work", 1000.0, 1500.0), ForgetStep::Armed);
+    }
+
+    #[test]
+    fn airplane_denial_classification_tests() {
+        let (m1, u1) = classify_airplane_denial(1, "DeniedByUser");
+        assert!(m1.contains("Privacy") || m1.contains("denied"));
+        assert_eq!(u1, "ms-settings:privacy-radios");
+        let (m2, u2) = classify_airplane_denial(2, "DeniedBySystem");
+        assert!(m2.contains("system"));
+        assert_eq!(u2, "ms-settings:network-airplanemode");
+        let (_m3, u3) = classify_airplane_denial(2, "RmSvc stopped");
+        assert_eq!(u3, "ms-settings:network-airplanemode");
+    }
 }

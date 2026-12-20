@@ -43,7 +43,7 @@ use hooks::{
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
 use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output};
-use radios::{bt_forget, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_begin, forget_confirm, is_forget_pending, reset_pending_flags, snapshot, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, ForgetKind};
+use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, classify_airplane_denial, forget_cancel, forget_step, reset_pending_flags, snapshot, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetStep};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
 use tray_menu::{arm_menu_popup_hook, disarm_menu_popup_hook, read_menu_items, set_tray_menu_open, MenuItemInfo, MenuItemType};
@@ -69,6 +69,7 @@ const TIMER_OSD_HIDE: usize = 24;
 static WALL_GEN: AtomicUsize = AtomicUsize::new(0);
 static WALL_TRANS_GEN: AtomicUsize = AtomicUsize::new(0);
 static WM_DEBOUNCE_PENDING: AtomicBool = AtomicBool::new(false);
+static AIRPLANE_LAST_DETAIL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static WP_OS_DONE: AtomicBool = AtomicBool::new(true);
 // Resize event coalescing: at most one frame tick per burst (i5-4200U CPU hygiene)
 static RESIZE_COALESCE_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -297,6 +298,8 @@ struct AppCtx {
     wifi_auth_cipher: u32,
     wifi_auth_reveal: bool,
     forget_pending: Option<ForgetKind>,
+    forget_armed_ms: f64,
+    status_settings_uri: String,
     bt_radio_on: bool,
     bt_devs: Vec<BtItem>,
     bt_nearby: Vec<BtItem>,
@@ -880,6 +883,10 @@ fn render_popup() {
     unsafe {
         let _ = SetWindowPos(pop, HWND_TOPMOST, r.left, r.top, pw, ph, SWP_NOACTIVATE);
     }
+    let forget_key_owned = c.forget_pending.as_ref().map(|fk| match fk {
+        ForgetKind::Wifi { ssid, .. } => format!("wifi:{}", ssid),
+        ForgetKind::Bt { addr, .. } => format!("bt:{}", addr),
+    });
     render_popup_gpu(
         &c.pop_surf,
         PopupRenderState {
@@ -927,6 +934,7 @@ fn render_popup() {
             bt_nearby: &c.bt_nearby,
             bt_scanning: c.bt_scanning,
             net_status: &c.net_status,
+            forget_key: forget_key_owned.as_deref(),
             tray_items: &c.tray_items,
             tray_menu_items: &c.tray_menu_items,
             cpu_pct: c.cpu_pct,
@@ -971,7 +979,9 @@ fn finish_close_popup(c: &mut AppCtx) {
         c.tray_menu_items.clear();
     }
     // Clear forget confirmation when popup closes
+    forget_cancel();
     c.forget_pending = None;
+    c.forget_armed_ms = 0.0;
     let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
     if !pop.is_null() {
         unsafe {
@@ -1985,6 +1995,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             if w_param != 0 && c.wm.find_ws_for(w_param as isize).is_some_and(|wi| wi != c.wm.active_ws) {
                 return 0;
             }
+            if w_param != 0 {
+                c.wm.ensure_chrome_if_stripped(w_param as Hwnd);
+            }
             let (title, mode) = c.wm.focus_title_hint();
             if title != c.active_title || mode != c.active_mode {
                 c.active_title = title;
@@ -2021,6 +2034,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             let old_ws = c.wm.active_ws;
             let fg = GetForegroundWindow();
             if !fg.is_null() && !is_caelestia_own_hwnd(fg) && !WM_SELF_MOVING.load(Ordering::Relaxed) {
+                c.wm.ensure_chrome_if_stripped(fg);
                 if let Some(wi) = c.wm.find_ws_for(fg as isize) {
                     if wi != c.wm.active_ws {
                         let mut r = Rect::default();
@@ -2086,16 +2100,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             c.airplane_pending = false;
             if was_pending && ok {
                 c.airplane_mode = on;
-                // Verified final radio states (restore only what was previously On when leaving).
                 c.wifi_radio_on = wifi_final;
                 c.bt_radio_on = bt_final;
+                c.status_settings_uri.clear();
                 c.net_status = if on { "Airplane Mode on — Wi-Fi/Bluetooth off".into() } else { "Airplane Mode off — radios restored".into() };
             } else if was_pending {
-                c.net_status = match w_param {
-                    1 => "Airplane Mode access denied — open Settings".into(),
-                    _ => "Airplane Mode switch failed".into(),
-                };
-                if w_param == 1 { let _ = shell_open("ms-settings:network-airplane"); }
+                let detail = AIRPLANE_LAST_DETAIL.lock().map(|g| g.clone()).unwrap_or_default();
+                let (msg, uri) = classify_airplane_denial(w_param as u32, &detail);
+                c.net_status = msg.to_string();
+                c.status_settings_uri = uri.to_string();
             }
             render_popup();
             0
@@ -2704,7 +2717,15 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
             let fy_bot = (ph - 40) as f32;
             if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= fy_bot && fy <= fy_bot + 26.0 { return 91; }
             if c.wifi_radio_on {
-                for ni in 0..c.wifi_nets.len().min(6) { let ry = 66.0 + (ni as f32) * 34.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 30.0 { return ni as i32; } }
+                for (ni, net) in c.wifi_nets.iter().take(6).enumerate() {
+                    let ry = 66.0 + (ni as f32) * 34.0;
+                    let can_forget = net.saved || net.connected;
+                    if can_forget && fx >= (pw - 64) as f32 && fx <= (pw - 14) as f32 && fy >= ry + 4.0 && fy <= ry + 26.0 {
+                        return 300 + ni as i32;
+                    }
+                    let row_r = if can_forget { (pw - 68) as f32 } else { (pw - 12) as f32 };
+                    if fx >= 12.0 && fx <= row_r && fy >= ry && fy <= ry + 30.0 { return ni as i32; }
+                }
             }
             -1
         }
@@ -2715,7 +2736,13 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
             if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= fy_bot && fy <= fy_bot + 26.0 { return 91; }
             if c.bt_radio_on {
                 let p_cnt = c.bt_devs.len().min(6);
-                for bi in 0..p_cnt { let ry = 66.0 + (bi as f32) * 36.0; if fx >= 12.0 && fx <= (pw - 12) as f32 && fy >= ry && fy <= ry + 32.0 { return bi as i32; } }
+                for bi in 0..p_cnt {
+                    let ry = 66.0 + (bi as f32) * 36.0;
+                    if fx >= (pw - 64) as f32 && fx <= (pw - 14) as f32 && fy >= ry + 5.0 && fy <= ry + 27.0 {
+                        return 400 + bi as i32;
+                    }
+                    if fx >= 12.0 && fx <= (pw - 68) as f32 && fy >= ry && fy <= ry + 32.0 { return bi as i32; }
+                }
                 if !c.bt_nearby.is_empty() {
                     let nb_hdr_y = 66.0 + (p_cnt.max(1) as f32) * 36.0 + 4.0;
                     for ni in 0..c.bt_nearby.len().min(4) {
@@ -2760,6 +2787,8 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
                 if fx >= 16.0 && fx <= 38.0 && fy >= 200.0 && fy <= 224.0 { return 109; }
                 // Output Device Picker chevron (hover id 100).
                 if fx >= (pw - 40) as f32 && fx <= (pw - 12) as f32 && fy >= 198.0 && fy <= 226.0 { return 100; }
+                // Clickable Airplane / radio warning status text (hover id 125).
+                if !c.net_status.is_empty() && fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= 229.0 && fy <= 248.0 { return 125; }
                 // QoL chips row (1x4, no duplicates): 201=Mic Mute, 203=Display, 204=Screenshot, 205=Run
                 let qol_w = ((pw - 44) as f32) / 4.0;
                 let qol_y = 304.0;
@@ -2982,33 +3011,45 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             }
                             _ => {}
                         }
-                    } else if h >= 0 && c.wifi_radio_on {
-                        if let Some(net) = c.wifi_nets.get(h as usize).cloned() {
-                            if net.connected {
-                                // 2-tap confirm for Forget
-                                if is_forget_pending() {
-                                    if let Some(ForgetKind::Wifi { ssid, profile }) = c.forget_pending.as_ref() {
-                                        if ssid == &net.ssid {
-                                            if forget_confirm() {
-                                                c.net_status = format!("Forgetting {}...", net.ssid);
-                                                render_popup();
-                                                if wifi_forget(ssid, profile) {
-                                                    c.net_status = format!("Forgot {}", net.ssid);
-                                                } else {
-                                                    c.net_status = format!("Failed to forget {}", net.ssid);
-                                                }
-                                                c.forget_pending = None;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    c.net_status = format!("Disconnecting {}...", net.ssid);
-                                    render_popup();
-                                    wifi_disconnect();
-                                    let (_, _, _, _, nets, _, _) = snapshot();
-                                    c.wifi_nets = nets;
+                    } else if (300..306).contains(&h) && c.wifi_radio_on {
+                        let idx = (h - 300) as usize;
+                        if let Some(net) = c.wifi_nets.get(idx).cloned() {
+                            let target_key = format!("wifi:{}", net.ssid);
+                            let cur_key = c.forget_pending.as_ref().map(|fk| match fk {
+                                ForgetKind::Wifi { ssid, .. } => format!("wifi:{}", ssid),
+                                ForgetKind::Bt { addr, .. } => format!("bt:{}", addr),
+                            });
+                            let now = qpc_now_ms();
+                            match forget_step(cur_key.as_deref(), &target_key, c.forget_armed_ms, now) {
+                                ForgetStep::Armed => {
+                                    c.forget_pending = Some(ForgetKind::Wifi { ssid: net.ssid.clone(), profile: net.profile.clone() });
+                                    c.forget_armed_ms = now;
+                                    c.net_status = format!("Click Sure? to forget {}", net.ssid);
                                     render_popup();
                                 }
+                                ForgetStep::Confirmed => {
+                                    c.forget_pending = None;
+                                    c.forget_armed_ms = 0.0;
+                                    c.net_status = format!("Forgetting {}...", net.ssid);
+                                    render_popup();
+                                    let ssid = net.ssid.clone();
+                                    let prof = net.profile.clone();
+                                    thread::spawn(move || {
+                                        let _ = wifi_forget(&ssid, &prof);
+                                        spawn_snapshot_refresh(false);
+                                    });
+                                }
+                            }
+                        }
+                    } else if h >= 0 && c.wifi_radio_on {
+                        c.forget_pending = None;
+                        c.forget_armed_ms = 0.0;
+                        if let Some(net) = c.wifi_nets.get(h as usize).cloned() {
+                            if net.connected {
+                                c.net_status = format!("Disconnecting {}...", net.ssid);
+                                render_popup();
+                                wifi_disconnect();
+                                spawn_snapshot_refresh(false);
                             } else if !net.saved && net.secured {
                                 c.wifi_auth_ssid = Some(net.ssid);
                                 c.wifi_auth_auth = net.auth_alg;
@@ -3026,30 +3067,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 }
                                 render_popup();
                             } else {
-                                // 2-tap confirm for Forget saved network
-                                if is_forget_pending() {
-                                    if let Some(ForgetKind::Wifi { ssid, profile }) = c.forget_pending.as_ref() {
-                                        if ssid == &net.ssid {
-                                            if forget_confirm() {
-                                                c.net_status = format!("Forgetting {}...", net.ssid);
-                                                render_popup();
-                                                if wifi_forget(ssid, profile) {
-                                                    c.net_status = format!("Forgot {}", net.ssid);
-                                                } else {
-                                                    c.net_status = format!("Failed to forget {}", net.ssid);
-                                                }
-                                                c.forget_pending = None;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    c.net_status = format!("Connecting to {}...", net.ssid);
-                                    render_popup();
-                                    wifi_connect_saved(&net.profile);
-                                    let (_, _, _, _, nets, _, _) = snapshot();
-                                    c.wifi_nets = nets;
-                                    render_popup();
-                                }
+                                c.net_status = format!("Connecting to {}...", net.ssid);
+                                render_popup();
+                                wifi_connect_saved(&net.profile);
+                                spawn_snapshot_refresh(false);
                             }
                         }
                     }
@@ -3082,38 +3103,52 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             c.bt_nearby = nearby;
                             render_popup();
                         }
-                    } else if h >= 0 && c.bt_radio_on {
-                        if let Some(dev) = c.bt_devs.get(h as usize).cloned() {
-                            // 2-tap confirm for Forget
-                            if is_forget_pending() {
-                                if let Some(ForgetKind::Bt { ref addr, .. }) = c.forget_pending {
-                                    if *addr == dev.addr {
-                                        if forget_confirm() {
-                                            c.net_status = format!("Removing {}...", dev.name);
-                                            render_popup();
-                                            if bt_forget(dev.addr) {
-                                                c.net_status = format!("Removed {}", dev.name);
-                                            } else {
-                                                c.net_status = format!("Failed to remove {}", dev.name);
-                                            }
-                                            c.forget_pending = None;
-                                        }
-                                    }
-                                } else {
-                                    forget_begin(ForgetKind::Bt { addr: dev.addr, name: dev.name.clone() });
-                                    c.net_status = format!("Forget {}? (tap again to confirm)", dev.name);
+                    } else if (400..406).contains(&h) && c.bt_radio_on {
+                        let idx = (h - 400) as usize;
+                        if let Some(dev) = c.bt_devs.get(idx).cloned() {
+                            let target_key = format!("bt:{}", dev.addr);
+                            let cur_key = c.forget_pending.as_ref().map(|fk| match fk {
+                                ForgetKind::Wifi { ssid, .. } => format!("wifi:{}", ssid),
+                                ForgetKind::Bt { addr, .. } => format!("bt:{}", addr),
+                            });
+                            let now = qpc_now_ms();
+                            match forget_step(cur_key.as_deref(), &target_key, c.forget_armed_ms, now) {
+                                ForgetStep::Armed => {
+                                    c.forget_pending = Some(ForgetKind::Bt { addr: dev.addr, name: dev.name.clone() });
+                                    c.forget_armed_ms = now;
+                                    c.net_status = format!("Click Sure? to unpair {}", dev.name);
                                     render_popup();
                                 }
-                            } else {
-                                let nxt_conn = !dev.connected;
-                                c.net_status = format!("{} {}...", if nxt_conn { "Connecting" } else { "Disconnecting" }, dev.name);
-                                render_popup();
-                                if bt_toggle_device(dev.addr, nxt_conn) {
-                                    let (_, _, _, _, _, bts, _) = snapshot();
-                                    c.bt_devs = bts;
+                                ForgetStep::Confirmed => {
+                                    c.forget_pending = None;
+                                    c.forget_armed_ms = 0.0;
+                                    c.net_status = format!("Removing {}...", dev.name);
+                                    render_popup();
+                                    let addr = dev.addr;
+                                    let dname = dev.name.clone();
+                                    thread::spawn(move || {
+                                        let res = bt_forget_ex(addr);
+                                        if res == BtForgetResult::NeedsSettings {
+                                            let _ = shell_open("ms-settings:bluetooth");
+                                        } else if res == BtForgetResult::Failed {
+                                            let _ = dname;
+                                        }
+                                        spawn_snapshot_refresh(false);
+                                    });
                                 }
-                                render_popup();
                             }
+                        }
+                    } else if h >= 0 && c.bt_radio_on {
+                        c.forget_pending = None;
+                        c.forget_armed_ms = 0.0;
+                        if let Some(dev) = c.bt_devs.get(h as usize).cloned() {
+                            let nxt_conn = !dev.connected;
+                            c.net_status = format!("{} {}...", if nxt_conn { "Connecting" } else { "Disconnecting" }, dev.name);
+                            render_popup();
+                            if bt_toggle_device(dev.addr, nxt_conn) {
+                                spawn_snapshot_refresh(false);
+                            }
+                            render_popup();
                         }
                     }
                 }
@@ -3147,7 +3182,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 render_popup();
                                 let next_c = next;
                                 thread::spawn(move || {
-                                    let (rc, wifi_final, bt_final) = radios::airplane_set(next_c);
+                                    let (rc, wifi_final, bt_final, detail) = radios::airplane_set(next_c);
+                                    if let Ok(mut g) = AIRPLANE_LAST_DETAIL.lock() { *g = detail; }
                                     let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
                                     if !mh.is_null() {
                                         // Pack: bit0 = desired on/off, bit1 = final wifi, bit2 = final bt.
@@ -3213,6 +3249,15 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             c.vol_muted = vm;
                             render_bar();
                             render_popup();
+                        }
+                        // Clickable Airplane / radio warning status -> jump straight to Windows Settings.
+                        125 => {
+                            let uri = if !c.status_settings_uri.is_empty() {
+                                c.status_settings_uri.clone()
+                            } else {
+                                "ms-settings:privacy-radios".to_string()
+                            };
+                            let _ = shell_open(&uri);
                         }
                         // Picker Refresh button.
                         148 => {
@@ -3944,7 +3989,7 @@ fn main() {
             eye_warm: false, saved_gamma: None,
             batt_present: false, batt_pct: 100, batt_charging: false, batt_secs: 0, batt_alt: false,
             wifi_connected: false, wifi_radio_on: true, wifi_ssid: String::new(), wifi_sig: 0, wifi_alt: false,
-            wifi_nets: Vec::new(), wifi_auth_ssid: None, wifi_auth_pass: String::new(), wifi_auth_auth: 7, wifi_auth_cipher: 4, wifi_auth_reveal: false, forget_pending: None,
+            wifi_nets: Vec::new(), wifi_auth_ssid: None, wifi_auth_pass: String::new(), wifi_auth_auth: 7, wifi_auth_cipher: 4, wifi_auth_reveal: false, forget_pending: None, forget_armed_ms: 0.0, status_settings_uri: String::new(),
             bt_radio_on: true, bt_devs: Vec::new(), bt_nearby: Vec::new(), bt_scanning: false,
             airplane_mode: false,
             caffeine_state: 0, caffeine_deadline_ms: 0.0,

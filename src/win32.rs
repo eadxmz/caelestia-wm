@@ -37,6 +37,38 @@ pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const DWMWA_TEXT_COLOR: u32 = 36;
+
+/// Pure style-strip helper: removes native Win32 caption/frame chrome bits so
+/// Windows 11 never flashes a white titlebar or resize border on stripped panes.
+#[inline]
+pub fn stripped_style_bits(style: u32) -> u32 {
+    style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+}
+
+/// Idempotency guard: returns true only when at least one stripped chrome bit is set.
+#[inline]
+pub fn needs_style_strip(style: u32) -> bool {
+    stripped_style_bits(style) != style
+}
+
+/// Forces dark DWM caption/text colors immediately so even if Windows momentarily
+/// renders a non-client caption frame during spawn or cmd.exe title updates, it is
+/// never bright white.
+pub fn apply_dark_caption(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    let dark: i32 = 1;
+    let cap_col: u32 = 0x001E_1614; // dark BGR COLORREF
+    let txt_col: u32 = 0x00E6_D5D0; // light BGR COLORREF
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap_col as *const u32 as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &txt_col as *const u32 as *const c_void, 4);
+    }
+}
+
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;

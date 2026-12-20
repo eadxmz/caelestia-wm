@@ -44,7 +44,7 @@ pub fn unpark_needs_resize(has_os: bool, os_w: i32, os_h: i32, target_w: i32, ta
 #[inline]
 fn anim_ms() -> f64 {
     let a = crate::config::get_config_snapshot().animations;
-    if a.enabled { a.duration_ms } else { 0.0 }
+    if a.enabled { a.duration_ms.clamp(110.0, 185.0) } else { 0.0 }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -774,9 +774,30 @@ impl WmEngine {
         false
     }
 
+    /// Cheap idempotent re-strip guard for EVENT_OBJECT_NAMECHANGE / foreground
+    /// switches (1 GetWindowLongW call when already stripped — zero DWM/alloc).
+    pub fn ensure_chrome_if_stripped(&self, hwnd: Hwnd) {
+        let hi = hwnd as isize;
+        if self.known_titlebar_stripped.get(&hi).copied() != Some(true) || self.uipi_blocked.contains(&hi) {
+            return;
+        }
+        unsafe {
+            let st = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if needs_style_strip(st) {
+                apply_dark_caption(hwnd);
+                let clean = stripped_style_bits(st);
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, clean as i32);
+                let _ = SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+        }
+    }
+
     fn apply_window_chrome(&mut self, hwnd: Hwnd, cls: &str, path: &str) -> bool {
         let hi = hwnd as isize;
-        if self.known_titlebar_stripped.contains_key(&hi) {
+        if let Some(&stripped) = self.known_titlebar_stripped.get(&hi) {
+            if stripped && !self.uipi_blocked.contains(&hi) {
+                self.ensure_chrome_if_stripped(hwnd);
+            }
             return self.refresh_shadow_pad(hwnd);
         }
         apply_rounded_corners(hwnd);
@@ -808,10 +829,13 @@ impl WmEngine {
         };
         self.known_titlebar_stripped.insert(hi, should_strip);
         if should_strip {
+            // Force dark DWM caption BEFORE stripping styles so Windows 11 never
+            // flashes a bright white caption bar during spawn or cmd.exe title updates.
+            apply_dark_caption(hwnd);
             unsafe {
                 let st = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                let clean = st & !(WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-                if clean != st {
+                if needs_style_strip(st) {
+                    let clean = stripped_style_bits(st);
                     let _ = SetWindowLongW(hwnd, GWL_STYLE, clean as i32);
                     let _ = SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 }
@@ -1066,9 +1090,12 @@ impl WmEngine {
                 }
             }
         }
-        if drift_fix || had_new_spawn {
-            // Place newly spawned windows directly in their final tiled slot (no white center-spawn flash or slide lag).
+        if drift_fix {
             self.apply_layout(cfg, dock_reserve_left, false);
+        } else if had_new_spawn {
+            // Apply dark-caption/stripped chrome first (done above), then glide cleanly
+            // with exact final size (SWP_NOSIZE) — Hyprland feel, zero white-bar flash!
+            self.apply_layout(cfg, dock_reserve_left, cfg.enable_animations);
         } else if !was_animating || structure_changed || !animate {
             self.apply_layout(cfg, dock_reserve_left, animate);
         } else if fg_changed_to_tiled {
@@ -2820,6 +2847,8 @@ impl WmEngine {
             WmAction::FocusWs(wi) if wi < WS_COUNT => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 if self.active_ws == wi { return; }
+                let old_ws = self.active_ws;
+                let dir: i32 = if wi > old_ws { 1 } else { -1 };
                 // Stop any in-flight animation/morph from the outgoing workspace so
                 // an animating outgoing window never stays visible on the new WS.
                 self.cancel_all_morphs();
@@ -2828,11 +2857,11 @@ impl WmEngine {
                 self.animating = false;
                 self.active_ws = wi;
                 self.last_managed_title.clear();
-                // Crisp single-frame atomic swap (zero cross-process slide CPU spike on HD 4400
-                // and zero scan_and_reconcile() on empty WS switches).
-                self.pending_swipe_dx = 0;
+                // Lightweight Hyprland pure-slide (SWP_NOSIZE DWM texture glide —
+                // zero SWP_NOCOPYBITS, zero SetWindowRgn, zero scan_and_reconcile!).
+                self.pending_swipe_dx = if cfg.enable_animations { dir * 36 } else { 0 };
                 self.apply_cloak_state();
-                self.apply_layout_inner(cfg, dock_reserve_left, false, false);
+                self.apply_layout_inner(cfg, dock_reserve_left, cfg.enable_animations, false);
                 if let Some(fh) = self.valid_ws_focus(wi) {
                     self.workspaces[wi].focused = Some(fh);
                     focus_hwnd_clean(fh as Hwnd);
@@ -3762,5 +3791,17 @@ mod tests {
         let overlap_x = (r0.right.min(r1.right) - r0.left.max(r1.left)).max(0);
         let overlap_y = (r0.bottom.min(r1.bottom) - r0.top.max(r1.top)).max(0);
         assert_eq!(overlap_x * overlap_y, 0);
+    }
+
+    #[test]
+    fn style_strip_idempotency_tests() {
+        let decorated = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE;
+        assert!(needs_style_strip(decorated));
+        let clean = stripped_style_bits(decorated);
+        assert_eq!(clean & WS_CAPTION, 0);
+        assert_eq!(clean & WS_THICKFRAME, 0);
+        assert_eq!(clean & WS_VISIBLE, WS_VISIBLE);
+        // Second call is a strict no-op (prevents redundant SetWindowLongW/SWP_FRAMECHANGED).
+        assert!(!needs_style_strip(clean));
     }
 }

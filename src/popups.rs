@@ -92,6 +92,7 @@ pub struct PopupRenderState<'a> {
     pub bt_nearby: &'a [BtItem],
     pub bt_scanning: bool,
     pub net_status: &'a str,
+    pub forget_key: Option<&'a str>,
     pub tray_items: &'a [TrayItem],
     pub cpu_pct: u32,
     pub ram_pct: u32,
@@ -492,19 +493,33 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     for (ni, net) in st.wifi_nets.iter().take(6).enumerate() {
                         let ry = 66.0 + (ni as f32) * 34.0;
                         let hov = st.hover == ni as i32;
+                        let can_forget = net.saved || net.connected;
+                        let row_w = if can_forget { (pw - 80) as f32 } else { (pw - 24) as f32 };
                         if net.connected || hov {
-                            fill_round(12.0, ry, (pw - 24) as f32, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
+                            fill_round(12.0, ry, row_w, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
                         }
                         draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 18.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
-                        draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, (pw - 144) as f32, 30.0, &net.ssid);
+                        let name_w = if can_forget { (pw - 166) as f32 } else { (pw - 144) as f32 };
+                        draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, name_w, 30.0, &net.ssid);
                         let (badge, bcol) = if net.connected {
-                            if hov { ("Disconnect".to_string(), 0xFFF3_8BA8) } else { (format!("{}%", net.signal), accent) }
+                            if hov { ("Disc.".to_string(), 0xFFF3_8BA8) } else { (format!("{}%", net.signal), accent) }
                         } else if hov {
-                            if net.saved || !net.secured { ("Connect".to_string(), 0xFFA6_E3A1) } else { ("Password...".to_string(), accent) }
+                            if net.saved || !net.secured { ("Conn".to_string(), 0xFFA6_E3A1) } else { ("Pass".to_string(), accent) }
                         } else {
                             (format!("{}%", net.signal), 0xFFA6_ADC8)
                         };
-                        draw_text(10.0, hov, Align::Right, bcol, (pw - 102) as f32, ry, 82.0, 30.0, &badge);
+                        let badge_x = if can_forget { (pw - 122) as f32 } else { (pw - 102) as f32 };
+                        let badge_w = if can_forget { 50.0 } else { 82.0 };
+                        draw_text(10.0, hov, Align::Right, bcol, badge_x, ry, badge_w, 30.0, &badge);
+                        if can_forget {
+                            let fkey = format!("wifi:{}", net.ssid);
+                            let armed = st.forget_key == Some(fkey.as_str());
+                            let fhov = st.hover == 300 + ni as i32;
+                            let fbg = if armed { 0xFFF3_8BA8 } else if fhov { 0x35F3_8BA8 } else { 0x18FF_FFFF };
+                            let ffg = if armed { 0xFF1E_1E2E } else if fhov { 0xFFF3_8BA8 } else { 0xFFA6_ADC8 };
+                            fill_round((pw - 64) as f32, ry + 4.0, 50.0, 22.0, 6.0, fbg);
+                            draw_text(9.5, armed || fhov, Align::Center, ffg, (pw - 64) as f32, ry + 4.0, 50.0, 22.0, if armed { "Sure?" } else { "Forget" });
+                        }
                     }
                 }
                 let fy = (ph - 40) as f32;
@@ -549,20 +564,28 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     for (bi, dev) in st.bt_devs.iter().take(6).enumerate() {
                         let ry = 66.0 + (bi as f32) * 36.0;
                         let hov = st.hover == bi as i32;
+                        let row_w = (pw - 80) as f32;
                         if dev.connected || hov {
-                            fill_round(12.0, ry, (pw - 24) as f32, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
+                            fill_round(12.0, ry, row_w, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
                         }
                         draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 18.0, ry, 22.0, 32.0, "\u{E702}");
-                        let label = if dev.is_ble { format!("{}  [BLE]", dev.name) } else { dev.name.clone() };
-                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 148) as f32, 32.0, &label);
+                        let label = if dev.is_ble { format!("{} [BLE]", dev.name) } else { dev.name.clone() };
+                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 178) as f32, 32.0, &label);
                         let (badge, bcol) = if dev.connected {
-                            if hov { ("Disconnect", 0xFFF3_8BA8) } else { ("Connected", 0xFFA6_E3A1) }
+                            if hov { ("Disc.", 0xFFF3_8BA8) } else { ("On", 0xFFA6_E3A1) }
                         } else if hov {
-                            ("Connect", 0xFFA6_E3A1)
+                            ("Conn", 0xFFA6_E3A1)
                         } else {
                             ("Paired", 0xFF8C_92AA)
                         };
-                        draw_text(10.0, hov, Align::Right, bcol, (pw - 102) as f32, ry, 82.0, 32.0, badge);
+                        draw_text(9.5, hov, Align::Right, bcol, (pw - 128) as f32, ry, 54.0, 32.0, badge);
+                        let fkey = format!("bt:{}", dev.addr);
+                        let armed = st.forget_key == Some(fkey.as_str());
+                        let fhov = st.hover == 400 + bi as i32;
+                        let fbg = if armed { 0xFFF3_8BA8 } else if fhov { 0x35F3_8BA8 } else { 0x18FF_FFFF };
+                        let ffg = if armed { 0xFF1E_1E2E } else if fhov { 0xFFF3_8BA8 } else { 0xFFA6_ADC8 };
+                        fill_round((pw - 64) as f32, ry + 5.0, 50.0, 22.0, 6.0, fbg);
+                        draw_text(9.5, armed || fhov, Align::Center, ffg, (pw - 64) as f32, ry + 5.0, 50.0, 22.0, if armed { "Sure?" } else { "Forget" });
                     }
                 }
                 if !st.bt_nearby.is_empty() {
@@ -652,7 +675,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             let qt_toggles = [
                 ("\u{E701}", "Wi-Fi", st.wifi_radio_on, 101),
                 ("\u{E702}", "Bluetooth", bt_lit, 102),
-                ("\u{E797}", "Airplane", st.airplane_mode, 103),
+                ("\u{E709}", "Airplane", st.airplane_mode, 103),
                 ("\u{E823}", caffeine_lbl.as_str(), st.caffeine_state != 0, 104),
                 ("\u{E708}", "DND", st.dnd_enabled, 105),
                 ("\u{E706}", "Eye Care", st.eye_warm, 106),
@@ -730,7 +753,9 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 fill_round(pwf - 36.0, vy + 18.0, 20.0, 20.0, 10.0, if st.hover == 100 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
                 draw_icon(10.5, Align::Center, fg, pwf - 36.0, vy + 18.0, 20.0, 20.0, vol_chevron);
                 if !st.net_status.is_empty() {
-                    draw_text(10.5, false, Align::Left, 0xFFF9_E2AF, 16.0, vy + 46.0, (pw - 32) as f32, 18.0, st.net_status);
+                    let sh = st.hover == 125;
+                    fill_round(16.0, vy + 45.0, (pw - 32) as f32, 18.0, 5.0, if sh { 0x33F9_E2AF } else { 0x0000_0000 });
+                    draw_text(10.0, sh, Align::Left, 0xFFF9_E2AF, 18.0, vy + 45.0, (pw - 36) as f32, 18.0, st.net_status);
                 }
             }
 
@@ -753,7 +778,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 let qol_items = [
                     (if st.mic_muted { "\u{E74F}" } else { "\u{E720}" }, "Mic Mute", st.mic_muted, 201),
                     ("\u{E7F4}", "Display", false, 203),
-                    ("\u{E71A}", "Screenshot", false, 204),
+                    ("\u{E71A}", "Snip", false, 204),
                     ("\u{E762}", "Run", false, 205),
                 ];
                 for (qi, (ico, lbl, active, hov_base)) in qol_items.iter().enumerate() {
