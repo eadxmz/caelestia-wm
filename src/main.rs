@@ -1639,32 +1639,26 @@ fn step_vsync_frame(c: &mut AppCtx) {
                 c.wp_fade_phase = 1;
             }
         } else if c.wp_fade_phase == 1 {
-            // Keep WP_TRANS_HWND 100% opaque showing to_image until Windows
-            // actually confirms the wallpaper update (+ 200ms settle), with a
-            // generous 3500ms fallback ceiling that snaps off cleanly.
+            // Keep WP_TRANS_HWND 100% opaque showing to_image until the background
+            // worker confirms TranscodedWallpaper actually updated + Explorer settled
+            // (prevents the ~1s flash back to the old wallpaper).
             let waited = now - c.wp_trans_ms;
             if WP_OS_DONE.load(Ordering::Acquire) {
                 if !c.wp_os_confirmed {
-                    let cur_os = resolve_wallpaper_path(None);
-                    let target_match = cur_os.as_ref().zip(c.wp_pending_path.as_ref())
-                        .map(|(a, b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
-                        .unwrap_or(false);
-                    if target_match || waited > 2200.0 {
-                        c.wp_os_confirmed = true;
-                        c.wp_os_done_ms = now;
-                        hide_native_taskbar_quick();
-                    }
-                } else if (now - c.wp_os_done_ms) >= 200.0 {
+                    c.wp_os_confirmed = true;
+                    c.wp_os_done_ms = now;
+                    hide_native_taskbar_quick();
+                } else if (now - c.wp_os_done_ms) >= 100.0 {
                     c.wp_fade_phase = 2;
                     c.wp_fade_ms = now;
                 }
-            } else if waited >= 3500.0 {
+            } else if waited >= 4500.0 {
                 // Fallback ceiling: snap off cleanly without cross-fading over stale buffer.
                 c.wp_fade_phase = 2;
                 c.wp_fade_ms = now - 200.0;
             }
         } else {
-            let f = ((now - c.wp_fade_ms) / 90.0).clamp(0.0, 1.0) as f32;
+            let f = ((now - c.wp_fade_ms) / 75.0).clamp(0.0, 1.0) as f32;
             c.wp_trans_surf.set_transform(1.0 - ease_out_cubic(f), 1.0, mw * 0.5, mh * 0.5, 0.0, 0.0);
             if f >= 1.0 {
                 let wpt = WP_TRANS_HWND.load(Ordering::Relaxed) as Hwnd;
@@ -1872,6 +1866,28 @@ unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwn
 /// transition_id still match the current ones, otherwise a rapid successive
 /// wallpaper pick superseded it and the stale result is dropped cleanly.
 #[inline]
+fn transcoded_wallpaper_sig() -> Option<(u64, u128)> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let tc = PathBuf::from(appdata).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+    let meta = std::fs::metadata(&tc).ok()?;
+    if meta.len() == 0 { return None; }
+    let mtime = meta.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn wallpaper_wait_ready(same_path: bool, prev_sig: Option<(u64, u128)>, cur_sig: Option<(u64, u128)>, elapsed_ms: u64, max_wait_ms: u64) -> bool {
+    if same_path || elapsed_ms >= max_wait_ms {
+        return true;
+    }
+    match (prev_sig, cur_sig) {
+        (Some(p), Some(c)) => c != p && c.0 > 0,
+        (None, Some(c)) => c.0 > 0,
+        _ => false,
+    }
+}
+
 fn transition_result_applies(msg_gen: u64, wall_trans_gen: u64, msg_transition_id: u64, current_transition_id: u64) -> bool {
     msg_gen == wall_trans_gen && msg_transition_id == current_transition_id
 }
@@ -2122,13 +2138,28 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         c.wp_last_step_ms = t0;
                         c.wp_progress = 0.0;
                         c.wp_os_confirmed = false;
-                        // Swap real OS wallpaper asynchronously so blocking SPI_SETDESKWALLPAPER never eats UI frames!
+                        // Swap real OS wallpaper asynchronously so blocking SetWallpaper never eats UI frames,
+                        // and wait for TranscodedWallpaper to actually change + Explorer crossfade settle
+                        // before releasing WP_TRANS_HWND (eliminates the ~1s old-wallpaper flash).
                         let bg_path = p.new_path.clone();
+                        let old_os = resolve_wallpaper_path(None);
+                        let same_path = old_os.as_ref()
+                            .map(|op| op.to_string_lossy().eq_ignore_ascii_case(&bg_path.to_string_lossy()))
+                            .unwrap_or(false);
+                        let prev_sig = transcoded_wallpaper_sig();
                         WP_OS_DONE.store(false, Ordering::Release);
                         thread::spawn(move || {
                             set_desktop_wallpaper_only(&bg_path);
-                            // Ensure DWM has committed the wallpaper swap before
-                            // releasing the opaque backdrop, preventing ghost/double-exposure.
+                            let t_start = std::time::Instant::now();
+                            const MAX_WAIT_MS: u64 = 2600;
+                            while !wallpaper_wait_ready(same_path, prev_sig, transcoded_wallpaper_sig(), t_start.elapsed().as_millis() as u64, MAX_WAIT_MS) {
+                                thread::sleep(Duration::from_millis(40));
+                            }
+                            if !same_path {
+                                // Let Explorer finish its internal WorkerW decode/fade invisibly behind WP_TRANS_HWND.
+                                thread::sleep(Duration::from_millis(280));
+                            }
+                            dwm_flush();
                             dwm_flush();
                             WP_OS_DONE.store(true, Ordering::Release);
                         });
@@ -4002,5 +4033,22 @@ mod tests {
         assert!(!transition_result_applies(4, 5, 8, 9));
         // Wrapping ids still compare by equality
         assert!(transition_result_applies(u64::MAX, u64::MAX, 0, 0));
+    }
+
+    #[test]
+    fn wallpaper_transcoded_wait_tests() {
+        use super::wallpaper_wait_ready;
+        // Same path -> ready immediately
+        assert!(wallpaper_wait_ready(true, Some((100, 1)), Some((100, 1)), 0, 2600));
+        // Unchanged TranscodedWallpaper before timeout -> KEEP WAITING (prevents ~1s old-wallpaper flash!)
+        assert!(!wallpaper_wait_ready(false, Some((100, 1)), Some((100, 1)), 200, 2600));
+        // Size or mtime changed -> ready!
+        assert!(wallpaper_wait_ready(false, Some((100, 1)), Some((200, 1)), 200, 2600));
+        assert!(wallpaper_wait_ready(false, Some((100, 1)), Some((100, 2)), 200, 2600));
+        // Timeout ceiling -> never hang forever
+        assert!(wallpaper_wait_ready(false, Some((100, 1)), Some((100, 1)), 2600, 2600));
+        // Missing previous sig -> ready once new non-empty file exists
+        assert!(!wallpaper_wait_ready(false, None, None, 100, 2600));
+        assert!(wallpaper_wait_ready(false, None, Some((50, 9)), 100, 2600));
     }
 }

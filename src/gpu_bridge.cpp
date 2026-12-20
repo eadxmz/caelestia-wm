@@ -113,6 +113,8 @@ struct GpuSurface {
     POINT offset;
     int width;
     int height;
+    int surf_w;
+    int surf_h;
 };
 
 struct GpuBmp {
@@ -249,6 +251,8 @@ GpuSurface* gpu_create_surface(HWND hwnd, int w, int h) {
     s->hwnd = hwnd;
     s->width = w;
     s->height = h;
+    s->surf_w = w;
+    s->surf_h = h;
     if (FAILED(g_dcomp->CreateTargetForHwnd(hwnd, TRUE, &s->target)) || !s->target) {
         free(s);
         return nullptr;
@@ -310,18 +314,30 @@ int gpu_begin_frame(GpuSurface* s, int w, int h) {
     if (!s || !g_dcomp || !g_d2d_dc) return 0;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    if (!s->surface || s->width != w || s->height != h) {
+    bool need_realloc = !s->surface || w > s->surf_w || h > s->surf_h
+        || (s->surf_w > 256 && w * 2 < s->surf_w)
+        || (s->surf_h > 256 && h * 2 < s->surf_h);
+    if (need_realloc) {
         if (s->surface) { s->surface->Release(); s->surface = nullptr; }
-        s->width = w;
-        s->height = h;
+        s->surf_w = w;
+        s->surf_h = h;
         if (FAILED(g_dcomp->CreateSurface((UINT)w, (UINT)h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s->surface)) || !s->surface) {
+            s->surf_w = 0;
+            s->surf_h = 0;
             return 0;
         }
         s->visual->SetContent(s->surface);
     }
+    if (s->width != w || s->height != h || need_realloc) {
+        s->width = w;
+        s->height = h;
+        D2D1_RECT_F clip = D2D1::RectF(0.0f, 0.0f, (float)w, (float)h);
+        s->visual->SetClip(clip);
+    }
     IDXGISurface* dxgi_surf = nullptr;
     s->offset = {0, 0};
-    HRESULT hr = s->surface->BeginDraw(nullptr, __uuidof(IDXGISurface), (void**)&dxgi_surf, &s->offset);
+    RECT dirty = { 0, 0, w, h };
+    HRESULT hr = s->surface->BeginDraw(&dirty, __uuidof(IDXGISurface), (void**)&dxgi_surf, &s->offset);
     if (FAILED(hr) || !dxgi_surf) return 0;
 
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
@@ -381,6 +397,8 @@ void gpu_release_surface_backing(GpuSurface* s) {
     if (s->surface) { s->surface->Release(); s->surface = nullptr; }
     s->width = 0;
     s->height = 0;
+    s->surf_w = 0;
+    s->surf_h = 0;
     g_dcomp->Commit();
 }
 
@@ -807,17 +825,18 @@ void gpu_draw_bmp_radial_reveal(GpuBmp* b, float x, float y, float w, float h, f
 
 static ID2D1BitmapBrush1* create_scaled_bmp_brush(GpuBmp* b, float w, float h, float zoom, float opacity) {
     if (!g_d2d_dc || !b || !b->bmp || b->w <= 0 || b->h <= 0) return nullptr;
-    float zw = w * zoom;
-    float zh = h * zoom;
-    float zx = -(zw - w) * 0.5f;
-    float zy = -(zh - h) * 0.5f;
     D2D1_BITMAP_BRUSH_PROPERTIES1 bbp = D2D1::BitmapBrushProperties1(
-        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR
     );
-    D2D1_BRUSH_PROPERTIES bp = D2D1::BrushProperties(
-        opacity,
-        D2D1::Matrix3x2F::Scale(zw / (float)b->w, zh / (float)b->h) * D2D1::Matrix3x2F::Translation(zx, zy)
-    );
+    D2D1_MATRIX_3X2_F mat = D2D1::Matrix3x2F::Identity();
+    if (fabsf(zoom - 1.0f) > 0.0005f || b->w != (int)w || b->h != (int)h) {
+        float zw = w * zoom;
+        float zh = h * zoom;
+        float zx = -(zw - w) * 0.5f;
+        float zy = -(zh - h) * 0.5f;
+        mat = D2D1::Matrix3x2F::Scale(zw / (float)b->w, zh / (float)b->h) * D2D1::Matrix3x2F::Translation(zx, zy);
+    }
+    D2D1_BRUSH_PROPERTIES bp = D2D1::BrushProperties(opacity, mat);
     ID2D1BitmapBrush1* bb = nullptr;
     g_d2d_dc->CreateBitmapBrush(b->bmp, &bbp, &bp, &bb);
     return bb;
@@ -854,9 +873,9 @@ void gpu_draw_wallpaper_transition(
     if (e > 1.0f) e = 1.0f;
     // Once complete, draw ONLY the opaque target wallpaper across full bounds
     // so the old wallpaper can never ghost or snap back underneath.
+    D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, w, h);
     if (e >= 0.999f) {
-        D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, w, h);
-        g_d2d_dc->DrawBitmap(new_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        g_d2d_dc->DrawBitmap(new_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         return;
     }
     uint32_t glow_a = (uint32_t)((1.0f - e) * 205.0f);
@@ -864,31 +883,21 @@ void gpu_draw_wallpaper_transition(
     uint32_t ring_s = ((glow_a / 2) << 24) | (sec_rgb & 0x00FFFFFF);
 
     if (mode == 4) {
-        // Mode 4: Cinema Zoom Dissolve
+        // Mode 4: Crisp 1:1 GPU Dissolve (no zoom jump / zero HD 4400 bicubic cost)
         if (old_b && old_b->bmp) {
-            // Never shrink old wallpaper below 1.0x (prevents exposing bottom desktop repaint seam)
-            float oz = 1.0f + 0.025f * e;
-            float ow = w * oz, oh = h * oz;
-            D2D1_RECT_F od = D2D1::RectF(-(ow - w) * 0.5f, -(oh - h) * 0.5f, -(ow - w) * 0.5f + ow, -(oh - h) * 0.5f + oh);
-            g_d2d_dc->DrawBitmap(old_b->bmp, &od, 1.0f - e * 0.85f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+            g_d2d_dc->DrawBitmap(old_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         }
-        float nz = 1.06f - 0.06f * e;
-        float nw = w * nz, nh = h * nz;
-        D2D1_RECT_F nd = D2D1::RectF(-(nw - w) * 0.5f, -(nh - h) * 0.5f, -(nw - w) * 0.5f + nw, -(nh - h) * 0.5f + nh);
-        g_d2d_dc->DrawBitmap(new_b->bmp, &nd, e, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        g_d2d_dc->DrawBitmap(new_b->bmp, &full, e, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         return;
     }
 
-    // Modes 0..3 draw previous wallpaper as base first (full bounds >= 1.0x so desktop repaint never peeks through)
+    // Modes 0..3 draw previous wallpaper 1:1 as base first (exact monitor rect, zero bottom shift)
     if (old_b && old_b->bmp) {
-        float oz = 1.0f;
-        float ow = w * oz, oh = h * oz;
-        D2D1_RECT_F od = D2D1::RectF(-(ow - w) * 0.5f, -(oh - h) * 0.5f, -(ow - w) * 0.5f + ow, -(oh - h) * 0.5f + oh);
-        g_d2d_dc->DrawBitmap(old_b->bmp, &od, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        g_d2d_dc->DrawBitmap(old_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
     }
 
-    float zoom = 1.045f - 0.045f * e;
-    ID2D1BitmapBrush1* bb = create_scaled_bmp_brush(new_b, w, h, zoom, 1.0f);
+    // Keep exact 1:1 scale during wipe so the bottom edge never shifts/readjusts on handoff
+    ID2D1BitmapBrush1* bb = create_scaled_bmp_brush(new_b, w, h, 1.0f, 1.0f);
     if (!bb) return;
 
     if (mode == 0) {
@@ -1654,9 +1663,13 @@ int gpu_set_desktop_wallpaper(const wchar_t* path) {
     int ok = 0;
     if (SUCCEEDED(CoCreateInstance(kCLSID_DesktopWallpaper, nullptr, CLSCTX_LOCAL_SERVER, kIID_IDesktopWallpaper, (void**)&dw)) && dw) {
         typedef HRESULT (STDMETHODCALLTYPE *FnSetPos)(void*, int);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetPos)(void*, int*);
         typedef HRESULT (STDMETHODCALLTYPE *FnSetWp)(void*, LPCWSTR, LPCWSTR);
         typedef HRESULT (STDMETHODCALLTYPE *FnEnable)(void*, BOOL);
-        ((FnSetPos)dw->v->m[10])(dw, 4 /* DWPOS_FILL */);
+        int cur_pos = -1;
+        if (FAILED(((FnGetPos)dw->v->m[11])(dw, &cur_pos)) || cur_pos != 4) {
+            ((FnSetPos)dw->v->m[10])(dw, 4 /* DWPOS_FILL */);
+        }
         ((FnEnable)dw->v->m[18])(dw, TRUE);
         if (SUCCEEDED(((FnSetWp)dw->v->m[3])(dw, nullptr, path))) {
             ok = 1;

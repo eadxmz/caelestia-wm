@@ -27,6 +27,21 @@ fn gap_inner() -> i32 {
 }
 
 #[inline]
+pub fn commit_swp_flags(no_size: bool, async_pos: bool) -> u32 {
+    // Omit SWP_NOCOPYBITS so DWM preserves client GPU surfaces across slide/move frames
+    // instead of forcing every app to repaint its entire window 60x/second.
+    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE;
+    if no_size { fl |= SWP_NOSIZE; }
+    if async_pos { fl |= SWP_ASYNCWINDOWPOS; }
+    fl
+}
+
+#[inline]
+pub fn unpark_needs_resize(has_os: bool, os_w: i32, os_h: i32, target_w: i32, target_h: i32) -> bool {
+    !has_os || (os_w - target_w).abs() > 2 || (os_h - target_h).abs() > 2
+}
+
+#[inline]
 fn anim_ms() -> f64 {
     let a = crate::config::get_config_snapshot().animations;
     if a.enabled { a.duration_ms } else { 0.0 }
@@ -489,6 +504,7 @@ pub struct WmEngine {
     pub border_opacity: f32,
     pub border_fade_ms: f64,
     last_border_rgn_size: (i32, i32),
+    last_border_rect: Rect,
     last_border_color: u32,
     pub suppressed_hide: bool,
     pub pending_swipe_dx: i32,
@@ -540,6 +556,7 @@ impl WmEngine {
             border_opacity: 0.0,
             border_fade_ms: 0.0,
             last_border_rgn_size: (0, 0),
+            last_border_rect: Rect::default(),
             last_border_color: 0,
             suppressed_hide: false,
             pending_swipe_dx: 0,
@@ -1649,6 +1666,10 @@ impl WmEngine {
     }
 
     pub fn apply_layout(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool) {
+        self.apply_layout_inner(cfg, dock_reserve_left, animate, true);
+    }
+
+    fn apply_layout_inner(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool, finalize_z: bool) {
         self.cancel_all_morphs();
         let bounds = self.workspace_bounds(cfg, dock_reserve_left);
         if !self.workspaces[self.active_ws].monocle {
@@ -1886,7 +1907,7 @@ impl WmEngine {
                 self.last_rects.insert(hi, req);
             }
             self.update_border_target(cfg, false);
-            self.enforce_z_order();
+            if finalize_z { self.enforce_z_order(); }
             return;
         }
 
@@ -1923,6 +1944,10 @@ impl WmEngine {
                     WM_SELF_MOVING.store(true, Ordering::Relaxed);
                     if zoomed { let _ = ShowWindow(hi as Hwnd, SW_RESTORE); }
                     let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                    let already_sized = !zoomed && !unpark_needs_resize(has_os, os_r.right - os_r.left, os_r.bottom - os_r.top, target_w, target_h);
+                    if already_sized {
+                        fl |= SWP_NOSIZE;
+                    }
                     let is_nosend = self.nosendchanging_wins.contains(&hi) && !self.workspaces[active_ws].floating.contains(&hi);
                     if is_nosend {
                         fl = SWP_NOZORDER | SWP_NOACTIVATE | 0x0400; // SWP_NOSENDCHANGING: bypasses Gecko's artificial min-height clamp while tiled
@@ -1971,8 +1996,10 @@ impl WmEngine {
             self.anim_step_idx = 0;
             self.animating = true;
         }
-        self.update_border_target(cfg, cfg.enable_animations);
-        self.enforce_z_order();
+        if finalize_z {
+            self.update_border_target(cfg, cfg.enable_animations);
+            self.enforce_z_order();
+        }
     }
 
     fn adjusted_target_rect(&self, hi: isize, to: Rect, bounds: Rect) -> Rect {
@@ -2178,8 +2205,13 @@ impl WmEngine {
                     let bw = br.right - br.left;
                     let bh = br.bottom - br.top;
                     if bw >= 20 && bh >= 20 {
+                        let size_or_col = (bw, bh) != self.last_border_rgn_size || self.last_border_color != pal.primary;
                         self.prepare_border_surface(pal, bw, bh);
-                        batch.push((self.border_hwnd as isize, br, false));
+                        let vis = unsafe { IsWindowVisible(self.border_hwnd) != 0 };
+                        if size_or_col || br != self.last_border_rect || !vis {
+                            self.last_border_rect = br;
+                            batch.push((self.border_hwnd as isize, br, false));
+                        }
                     }
                 }
             }
@@ -2244,7 +2276,6 @@ impl WmEngine {
                         unsafe {
                             let h = *hi as Hwnd;
                             let _ = PostMessageW(h, WM_EXITSIZEMOVE, 0, 0);
-                            let _ = RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
                         }
                     }
                     let _ = self.refresh_shadow_pad(*hi as Hwnd);
@@ -2369,7 +2400,7 @@ impl WmEngine {
                 bottom: lerp_i32(self.border_anim.from.bottom, self.border_anim.to.bottom, be),
             };
             self.border_anim.cur = r;
-            self.render_border(pal);
+            self.place_border_fast(pal, r);
             if bp >= 1.0 {
                 self.border_anim.cur = self.border_anim.to;
                 self.border_anim.active = false;
@@ -2397,18 +2428,32 @@ impl WmEngine {
                 }
             }
             let hdwp = BeginDeferWindowPos(batch.len() as i32);
+            let mut batch_ok = false;
             if !hdwp.is_null() {
                 let mut cur = hdwp;
+                let mut ok = true;
                 for &(hi, r, no_size) in batch {
                     let h = hi as Hwnd;
                     if IsWindow(h) == 0 || is_true_fullscreen_hwnd(h) || is_window_shifted_fullscreen(h).is_some() { continue; }
-                    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
-                    if no_size { fl |= SWP_NOSIZE; }
-                    if async_pos { fl |= SWP_ASYNCWINDOWPOS; }
+                    let fl = commit_swp_flags(no_size, async_pos);
                     let next = DeferWindowPos(cur, h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
-                    if !next.is_null() { cur = next; }
+                    if next.is_null() {
+                        ok = false;
+                        break;
+                    }
+                    cur = next;
                 }
-                let _ = EndDeferWindowPos(cur);
+                if ok && EndDeferWindowPos(cur) != 0 {
+                    batch_ok = true;
+                }
+            }
+            if !batch_ok {
+                for &(hi, r, no_size) in batch {
+                    let h = hi as Hwnd;
+                    if IsWindow(h) == 0 || is_true_fullscreen_hwnd(h) || is_window_shifted_fullscreen(h).is_some() { continue; }
+                    let fl = commit_swp_flags(no_size, async_pos);
+                    let _ = SetWindowPos(h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
+                }
             }
             // DeferWindowPos rejects SWP_NOSENDCHANGING (0x0400, err 87), so apply it via SetWindowPos for tiled Gecko windows
             // that report an oversized fake minTrack (516x503) when clamped below target on vertical splits.
@@ -2654,19 +2699,33 @@ impl WmEngine {
         }
         let need_rebuild = (w, h) != self.last_border_rgn_size || self.last_border_color != pal.primary;
         if !need_rebuild { return; }
-        let outer_rad = (bcfg.radius + 2.0).round() as i32;
-        let ring_cut = (bw.ceil() as i32 + 2).clamp(3, 12);
-        if (w, h) != self.last_border_rgn_size {
-            set_hollow_border_region(self.border_hwnd, w, h, ring_cut, outer_rad.clamp(4, 24));
-            self.last_border_rgn_size = (w, h);
-        }
+        self.last_border_rgn_size = (w, h);
         self.last_border_color = pal.primary;
+        // CaelestiaBorderWnd uses WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT +
+        // HTTRANSPARENT, so DComp handles alpha transparency and click-through on
+        // the GPU with zero per-frame GDI CreateRoundRectRgn/SetWindowRgn churn.
         if let Some(ref s) = self.border_surf {
             if s.begin(w, h) {
                 let rad_in = bcfg.radius.clamp(2.0, 22.0);
                 stroke_round(1.25, 1.25, (w as f32 - 2.5).max(8.0), (h as f32 - 2.5).max(8.0), rad_in + 1.5, 0x4200_0000 | pal.primary, (bw * 0.75).max(1.0));
                 stroke_round(2.5, 2.5, (w as f32 - 5.0).max(8.0), (h as f32 - 5.0).max(8.0), rad_in, 0xFF00_0000 | pal.primary, bw);
                 s.end();
+            }
+        }
+    }
+
+    fn place_border_fast(&mut self, pal: Palette, r: Rect) {
+        if self.border_hwnd.is_null() || self.suppressed_hide { return; }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w < 20 || h < 20 { return; }
+        let need_rebuild = (w, h) != self.last_border_rgn_size || self.last_border_color != pal.primary;
+        self.prepare_border_surface(pal, w, h);
+        if need_rebuild || r != self.last_border_rect {
+            self.last_border_rect = r;
+            let fl = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOOWNERZORDER;
+            unsafe {
+                let _ = SetWindowPos(self.border_hwnd, HWND_TOP, r.left, r.top, w, h, fl);
             }
         }
     }
@@ -2679,6 +2738,7 @@ impl WmEngine {
         self.border_anim.cur = Rect::default();
         self.border_anim.to = Rect::default();
         self.last_border_rgn_size = (0, 0);
+        self.last_border_rect = Rect::default();
         if !self.border_hwnd.is_null() {
             unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
         }
@@ -2706,6 +2766,7 @@ impl WmEngine {
             return;
         }
         self.border_anim.cur = r;
+        self.last_border_rect = r;
         self.prepare_border_surface(pal, w, h);
         unsafe {
             let mut fl = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOOWNERZORDER;
@@ -2732,9 +2793,9 @@ impl WmEngine {
                 self.animating = false;
                 self.active_ws = wi;
                 self.last_managed_title.clear();
-                self.pending_swipe_dx = if cfg.enable_animations { dir * 56 } else { 0 };
+                self.pending_swipe_dx = if cfg.enable_animations { dir * 32 } else { 0 };
                 self.apply_cloak_state();
-                self.apply_layout(cfg, dock_reserve_left, true);
+                self.apply_layout_inner(cfg, dock_reserve_left, true, false);
                 if self.workspaces[wi].tree.is_none() && self.workspaces[wi].floating.is_empty() && self.workspaces[wi].tab_parked.is_empty() {
                     self.scan_and_reconcile(cfg, dock_reserve_left, false);
                 }
@@ -3620,5 +3681,21 @@ mod tests {
         // Only palette-animation ticks defer during active tiling animation
         assert!(should_defer_bar_repaint(true, true));
         assert!(!should_defer_bar_repaint(true, false));
+    }
+
+    #[test]
+    fn commit_swp_flags_and_unpark_resize_tests() {
+        // Never include SWP_NOCOPYBITS (forces full client repaint on every animation frame!)
+        assert_eq!(commit_swp_flags(true, false) & SWP_NOCOPYBITS, 0);
+        assert_eq!(commit_swp_flags(false, false) & SWP_NOCOPYBITS, 0);
+        assert_eq!(commit_swp_flags(true, true) & SWP_NOCOPYBITS, 0);
+        assert_ne!(commit_swp_flags(true, false) & SWP_NOSIZE, 0);
+        assert_eq!(commit_swp_flags(false, false) & SWP_NOSIZE, 0);
+
+        // Parked window already matching target size -> skip redundant resize IPC
+        assert!(!unpark_needs_resize(true, 640, 700, 640, 700));
+        assert!(!unpark_needs_resize(true, 641, 701, 640, 700));
+        assert!(unpark_needs_resize(true, 640, 700, 800, 700));
+        assert!(unpark_needs_resize(false, 640, 700, 640, 700));
     }
 }
