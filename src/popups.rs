@@ -625,16 +625,24 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     }
                 }
             } else {
-                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, qt_start_y + 2.0 * (qt_h + 8.0), 100.0, 18.0, "Audio Output");
-                fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 24.0, sw, 8.0, 4.0, 0x30FF_FFFF);
-                let vw = (sw * (st.vol_pct as f32 / 100.0)).max(6.0);
-                fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 24.0, vw, 8.0, 4.0, accent);
-                fill_circle(16.0 + vw, qt_start_y + 2.0 * (qt_h + 8.0) + 28.0, 7.0, fg);
+                let vy = qt_start_y + 2.0 * (qt_h + 8.0);
+                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, vy, 120.0, 18.0, "Audio Output");
+                // Clickable volume/mute icon (hover id 109)
+                let mute_hov = st.hover == 109;
+                fill_round(16.0, vy + 18.0, 22.0, 20.0, 6.0, if st.vol_muted { 0x3AF3_8BA8 } else if mute_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                let vol_ico = if st.vol_muted { "\u{E74F}" } else if st.vol_pct >= 66 { "\u{E995}" } else if st.vol_pct >= 25 { "\u{E994}" } else { "\u{E993}" };
+                draw_icon(11.5, Align::Center, if st.vol_muted { 0xFFF3_8BA8 } else { fg }, 16.0, vy + 18.0, 22.0, 20.0, vol_ico);
+                let sl_x = 44.0;
+                let sl_w = (pw - 88) as f32;
+                fill_round(sl_x, vy + 24.0, sl_w, 8.0, 4.0, 0x30FF_FFFF);
+                let vw = (sl_w * (st.vol_pct as f32 / 100.0)).max(6.0);
+                fill_round(sl_x, vy + 24.0, vw, 8.0, 4.0, if st.vol_muted { 0xFFF3_8BA8 } else { accent });
+                fill_circle(sl_x + vw, vy + 28.0, 7.0, fg);
                 let vol_chevron = "\u{E72A}";
-                fill_round(pwf - 36.0, qt_start_y + 2.0 * (qt_h + 8.0) + 18.0, 20.0, 20.0, 10.0, 0x18FF_FFFF);
-                draw_icon(11.0, Align::Center, fg, pwf - 26.0, qt_start_y + 2.0 * (qt_h + 8.0) + 20.0, 12.0, 12.0, vol_chevron);
+                fill_round(pwf - 36.0, vy + 18.0, 20.0, 20.0, 10.0, if st.hover == 100 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(11.0, Align::Center, fg, pwf - 26.0, vy + 20.0, 12.0, 12.0, vol_chevron);
                 if !st.net_status.is_empty() {
-                    draw_text(10.5, false, Align::Left, 0xFFF9_E2AF, 16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 46.0, (pw - 32) as f32, 18.0, st.net_status);
+                    draw_text(10.5, false, Align::Left, 0xFFF9_E2AF, 16.0, vy + 46.0, (pw - 32) as f32, 18.0, st.net_status);
                 }
             }
 

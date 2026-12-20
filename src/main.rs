@@ -58,6 +58,7 @@ const TIMER_HIDE_TRAY: usize = 7;
 const TIMER_FFM: usize = 8;
 const TIMER_STARTUP_DEFER: usize = 9;
 const TIMER_POST_SPAWN_DRIFT: usize = 25;
+const TIMER_AUDIO_REBIND: usize = 26;
 
 const TIMER_OUTSIDE_CLICK: usize = 12;
 
@@ -673,13 +674,16 @@ fn render_dock() {
     let hwnd = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
     if hwnd.is_null() { return; }
     let c = ctx_mut();
-    if c.suppressed_hide { return; }
-    let w = c.dock_cur_w;
-    let h = c.dock_cur_h;
+    if c.suppressed_hide || !config::get_config_snapshot().general.dock_enabled {
+        unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+        return;
+    }
+    let w = c.dock_cur_w.max(RAIL_W);
+    let h = c.dock_cur_h.max(100);
     let r = dock_layout(c);
-    if r != c.dock_rect {
+    if r != c.dock_rect || unsafe { IsWindowVisible(hwnd) == 0 } {
         unsafe {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         c.dock_rect = r;
     }
@@ -696,11 +700,30 @@ fn dock_layout(c: &AppCtx) -> Rect {
     let m = c.cfg.outer_margin;
     let w = c.dock_cur_w.max(RAIL_W);
     let h = c.dock_cur_h.max(100);
-    let (x, y) = match c.cfg.dock_edge {
-        BarPos::Left => (mon.left + m, mon.top + m),
-        BarPos::Right => (mon.right - m - w, mon.top + m),
-        BarPos::Top => (mon.left + m, mon.top + m),
-        BarPos::Bottom => (mon.left + m, mon.bottom - m - h),
+    // Vertically center the side dock and clear the top/bottom bar so it never
+    // overlaps the bar or Zen's top-left toolbar / Back button.
+    let min_top = if c.cfg.position == BarPos::Top {
+        mon.top + c.cfg.thickness + m + 10
+    } else {
+        mon.top + 14
+    };
+    let max_bottom = if c.cfg.position == BarPos::Bottom {
+        mon.bottom - c.cfg.thickness - m - 10
+    } else {
+        mon.bottom - 14
+    };
+    let mut y = mon.top + (mon.bottom - mon.top - h) / 2;
+    if y + h > max_bottom { y = max_bottom - h; }
+    if y < min_top { y = min_top; }
+    let x = match c.cfg.dock_edge {
+        BarPos::Right => {
+            let right_off = if c.cfg.position == BarPos::Right { 48 + m * 2 } else { DOCK_MARGIN_LEFT };
+            mon.right - right_off - w
+        }
+        BarPos::Left | BarPos::Top | BarPos::Bottom => {
+            let left_off = if c.cfg.position == BarPos::Left { 48 + m * 2 } else { DOCK_MARGIN_LEFT };
+            mon.left + left_off
+        }
     };
     Rect { left: x, top: y, right: x + w, bottom: y + h }
 }
@@ -709,9 +732,7 @@ fn position_dock(c: &AppCtx) {
     let dock = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
     if dock.is_null() { return; }
     let r = dock_layout(c);
-    if r != c.dock_rect {
-        unsafe { let _ = SetWindowPos(dock, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER); }
-    }
+    unsafe { let _ = SetWindowPos(dock, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
 }
 
 fn dock_slide_sign(c: &AppCtx) -> f32 {
@@ -1279,6 +1300,8 @@ fn set_bar_pos(pos: BarPos) {
     let c = ctx_mut();
     if c.cfg.position == pos { return; }
     c.cfg.position = pos;
+    c.cfg.dock_edge = mirror_dock_edge_for_bar(pos);
+    enforce_dock_edge(&mut c.cfg);
     save_config(&c.cfg);
     unregister_appbar();
     apply_work_area(&c.cfg);
@@ -1471,8 +1494,12 @@ fn step_vsync_frame(c: &mut AppCtx) {
             let eo = ease_out_expo(t);
             c.dock_surf.set_transform(1.0 - eo, 1.0 - 0.06 * eo, 0.0, ch * 0.5, sgn * 20.0 * eo, 0.0);
             if t >= 1.0 {
-                c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
+                c.dock_cur_w = RAIL_W;
+                c.dock_target_h = rail_target_height(c.dock_apps.len());
+                c.dock_cur_h = c.dock_target_h;
                 c.dock_state = DockState::Hidden;
+                render_dock();
+                c.dock_surf.set_transform(1.0, 1.0, 0.0, c.dock_cur_h as f32 * 0.5, 0.0, 0.0);
                 refresh_hires_timer(c);
             }
         }
@@ -1481,8 +1508,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
             c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
         }
         DockState::Hidden => {
+            // Collapsed rail stays visibly rendered at opacity 1.0 / scale 1.0.
             let ch = c.dock_cur_h.max(100) as f32;
-            c.dock_surf.set_transform(0.0, 0.0, 0.0, ch * 0.5, 0.0, 0.0);
+            c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
         }
     }
 
@@ -2101,6 +2129,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             refresh_hires_timer(c);
             0
         }
+        WM_DEVICECHANGE => {
+            if matches!(w_param, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) {
+                let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 250, null_mut());
+            }
+            0
+        }
         WM_POWERBROADCAST => {
             if w_param == PBT_APMRESUMEAUTOMATIC as usize {
                 // Wake from sleep: rate-limited SMTC rescan and audio re-read.
@@ -2239,6 +2273,20 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     apply_work_area(&c.cfg);
                     update_net_bt(c);
                 }
+                TIMER_AUDIO_REBIND => {
+                    let _ = KillTimer(hwnd, TIMER_AUDIO_REBIND);
+                    audio_backend().rebind_endpoint();
+                    let (vp, vm) = audio_backend().read();
+                    c.vol_pct = vp;
+                    c.vol_muted = vm;
+                    if c.popup == PopupKind::ControlCenter && c.cc_tab == 1 {
+                        c.output_devices = list_output_devices();
+                    }
+                    render_bar();
+                    if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
+                        render_popup();
+                    }
+                }
                 TIMER_POST_SPAWN_DRIFT => {
                     let _ = KillTimer(hwnd, TIMER_POST_SPAWN_DRIFT);
                     let cfg = c.cfg.clone();
@@ -2311,6 +2359,9 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_
         WM_LBUTTONUP => {
             let mx = (l_param & 0xFFFF) as i16 as i32;
             let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.suppressed_hide || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.bar_rect.right - c.bar_rect.left, c.bar_rect.bottom - c.bar_rect.top) {
+                return 0;
+            }
             if let Some((kind, g_r)) = hit_pill(c, mx, my) {
                 match kind {
                     PillKind::Home => open_popup(PopupKind::Home, Some(g_r)),
@@ -2339,6 +2390,9 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_
         WM_RBUTTONUP => {
             let mx = (l_param & 0xFFFF) as i16 as i32;
             let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.suppressed_hide || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.bar_rect.right - c.bar_rect.left, c.bar_rect.bottom - c.bar_rect.top) {
+                return 0;
+            }
             if let Some((kind, g_r)) = hit_pill(c, mx, my) {
                 match kind {
                     PillKind::Walls => {
@@ -2511,6 +2565,8 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
                     let ty = 96.0 + ((ti / 4) as f32) * 44.0;
                     if fx >= tx && fx <= tx + qtw && fy >= ty && fy <= ty + 36.0 { return 101 + ti; }
                 }
+                // Volume mute icon (hover id 109).
+                if fx >= 16.0 && fx <= 38.0 && fy >= 202.0 && fy <= 222.0 { return 109; }
                 // Output Device Picker chevron.
                 if fx >= (pw - 36) as f32 && fx <= (pw - 16) as f32 && fy >= 202.0 && fy <= 222.0 { return 100; }
             }
@@ -2573,7 +2629,13 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
 
 fn update_slider_from_mouse(c: &mut AppCtx, mx: i32, kind: u8) {
     let (pw, _) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), 1);
-    let (sx, sw) = if c.popup == PopupKind::Volume { (54.0, (pw - 70) as f32) } else { (16.0, (pw - 32) as f32) };
+    let (sx, sw) = if c.popup == PopupKind::Volume {
+        (54.0, (pw - 70) as f32)
+    } else if c.popup == PopupKind::ControlCenter && kind == 1 {
+        (44.0, (pw - 88) as f32)
+    } else {
+        (16.0, (pw - 32) as f32)
+    };
     let pct = (((mx as f32 - sx) / sw).clamp(0.0, 1.0) * 100.0).round() as u32;
     if kind == 1 {
         if pct != c.vol_pct {
@@ -2603,19 +2665,25 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
         }
         WM_LBUTTONDOWN => {
             let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.popup == PopupKind::None || matches!(c.popup_state, PopupState::Hidden | PopupState::Closing(_)) || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.popup_w, c.popup_h) {
+                return 0;
+            }
             let (pw, _) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), 1);
             if c.popup == PopupKind::Volume && mx >= 50 && mx <= pw - 12 && my >= 48 && my <= 78 {
                 c.slider_drag = 1; update_slider_from_mouse(c, mx, 1);
             } else if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 && mx >= 14 && mx <= pw - 14 {
-                if my >= 204 && my <= 232 && !(mx >= pw - 36 && mx <= pw - 16) {
+                if my >= 202 && my <= 228 && mx >= 42 && mx <= pw - 40 {
                     c.slider_drag = 1; update_slider_from_mouse(c, mx, 1);
-                } else if my >= 274 && my <= 294 { c.slider_drag = 2; update_slider_from_mouse(c, mx, 2); }
+                } else if my >= 260 && my <= 284 { c.slider_drag = 2; update_slider_from_mouse(c, mx, 2); }
             }
             0
         }
         WM_LBUTTONUP => {
             if c.slider_drag != 0 { c.slider_drag = 0; return 0; }
             let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.popup == PopupKind::None || matches!(c.popup_state, PopupState::Hidden | PopupState::Closing(_)) || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.popup_w, c.popup_h) {
+                return 0;
+            }
             let h = compute_popup_hover(c, mx, my);
             match c.popup {
                 PopupKind::Home => {
@@ -2897,8 +2965,26 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         }
                         107 => { c.high_perf = toggle_power_plan(); render_popup(); render_dock(); }
                         108 => { close_popup(); trigger_sync_theme(); }
+                        // Volume mute icon -> verified mute across all 3 ERoles.
+                        109 => {
+                            let (pct, muted) = audio_backend().set_mute_verified(!c.vol_muted);
+                            c.vol_pct = pct;
+                            c.vol_muted = muted;
+                            render_bar();
+                            render_popup();
+                            show_osd(true, c.vol_pct, c.vol_muted);
+                        }
                         // Volume chevron -> open inline output device picker.
-                        100 => { c.cc_tab = 1; c.output_devices = list_output_devices(); render_popup(); }
+                        100 => {
+                            audio_backend().rebind_endpoint();
+                            c.cc_tab = 1;
+                            c.output_devices = list_output_devices();
+                            let (vp, vm) = audio_backend().read();
+                            c.vol_pct = vp;
+                            c.vol_muted = vm;
+                            render_bar();
+                            render_popup();
+                        }
                         // Picker <- Back header.
                         149 => { c.cc_tab = 0; render_popup(); }
                         // Picker device rows -> 1-click default-output switch.
@@ -2907,7 +2993,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             if let Some((dev_id, _, _)) = c.output_devices.get(idx) {
                                 if set_default_output(dev_id) {
                                     c.output_devices = list_output_devices();
+                                    let (vp, vm) = audio_backend().read();
+                                    c.vol_pct = vp;
+                                    c.vol_muted = vm;
                                 }
+                                render_bar();
                                 render_popup();
                             }
                         }
@@ -3261,9 +3351,12 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
     let c = ctx_mut();
     match msg {
         WM_MOUSEMOVE => {
+            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.suppressed_hide || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.dock_cur_w, c.dock_cur_h) {
+                return 0;
+            }
             let mut tme = TrackMouseEvent { cb_size: size_of::<TrackMouseEvent>() as u32, dw_flags: TME_LEAVE, hwnd_track: hwnd, dw_hover_time: 0 };
             let _ = TrackMouseEvent(&mut tme);
-            let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             let (z, item, cls) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
             if (z, item, cls) != (c.dock_hov_zone, c.dock_hov_item, c.dock_hov_close) {
                 c.dock_hov_zone = z; c.dock_hov_item = item; c.dock_hov_close = cls; render_dock();
@@ -3278,6 +3371,9 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_LBUTTONUP => {
             let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.suppressed_hide || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.dock_cur_w, c.dock_cur_h) {
+                return 0;
+            }
             let (z, item, cls) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
             match z {
                 1 => set_dock_open(!c.dock_open),
@@ -3345,6 +3441,9 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_RBUTTONUP | WM_MBUTTONUP => {
             let mx = (l_param & 0xFFFF) as i16 as i32; let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            if c.suppressed_hide || IsWindowVisible(hwnd) == 0 || !point_in_window_rect(mx, my, c.dock_cur_w, c.dock_cur_h) {
+                return 0;
+            }
             let (z, item, _) = hit_test_dock(mx, my, c.dock_cur_w, c.dock_cur_h, c.dock_apps.len());
             if z == 2 && item == 0 { launch_alacritty(true); }
             else if (z == 3 || z == 8) && item >= 0 {
@@ -3660,6 +3759,8 @@ fn main() {
 
         let _ = ShowWindow(h_bar, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(h_dock, SW_SHOWNOACTIVATE);
+        c.dock_rect = dock_layout(c);
+        c.dock_surf.set_transform(1.0, 1.0, 0.0, c.dock_cur_h as f32 * 0.5, 0.0, 0.0);
         render_bar();
         render_dock();
 

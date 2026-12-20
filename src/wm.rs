@@ -657,7 +657,7 @@ impl WmEngine {
             }
 
             let owner = GetWindow(hwnd, GW_OWNER);
-            let owned_by_managed = !owner.is_null() && self.find_ws_for(owner as isize).is_some();
+            let is_dlg_or_picker = is_dialog_or_picker_window(&cls, style, !owner.is_null(), &title);
             let is_non_resizable_dlg = (style & WS_THICKFRAME) == 0;
             if is_non_resizable_dlg {
                 let mut fwr = Rect::default();
@@ -677,8 +677,10 @@ impl WmEngine {
                 }
                 _ => {
                     self.rule_float_wins.remove(&hi);
-                    // Tile UWP / system apps cleanly when tile_system_apps is enabled; float only UIPI elevated, owned modals, or non-resizable dialogs (#32770 / fixed popups).
-                    if uipi || owned_by_managed || (is_non_resizable_dlg && cls == "#32770") {
+                    // Float UIPI elevated windows, owned dialogs (even if owner is fullscreen/unmanaged),
+                    // #32770 / IFileDialog file pickers (even when resizable), and popup pickers so they
+                    // never get tiled behind maximized parent windows.
+                    if uipi || is_dlg_or_picker {
                         self.rule_float_wins.insert(hi);
                         true
                     } else if !full_cfg.general.tile_system_apps && cls == "ApplicationFrameWindow" {
@@ -1511,6 +1513,23 @@ impl WmEngine {
         } else if let Some(pos) = tiled.iter().position(|&h| h == fg) {
             let th = tiled.remove(pos);
             tiled.insert(0, th);
+        }
+        // Keep owned dialogs / file pickers strictly above their owner (even when the
+        // owner temporarily holds foreground).
+        if fg != 0 {
+            let mut owned_by_fg = Vec::new();
+            floats.retain(|&fh| {
+                let owner = unsafe { GetWindow(fh as Hwnd, GW_OWNER) as isize };
+                if owner == fg {
+                    owned_by_fg.push(fh);
+                    false
+                } else {
+                    true
+                }
+            });
+            for h in owned_by_fg.into_iter().rev() {
+                floats.insert(0, h);
+            }
         }
 
         let border = self.border_hwnd;

@@ -1209,6 +1209,11 @@ pub fn resolve_files_app() -> String {
 }
 
 pub fn open_files_app() {
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    if let Some(hwnd) = find_existing_exe_hwnd("\\rustyfiles.exe") {
+        bring_hwnd_to_front(hwnd);
+        return;
+    }
     shell_open(&resolve_files_app());
 }
 

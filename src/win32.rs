@@ -102,6 +102,11 @@ pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+pub const WM_DEVICECHANGE: u32 = 0x0219;
+pub const DBT_DEVNODES_CHANGED: usize = 0x0007;
+pub const DBT_DEVICEARRIVAL: usize = 0x8000;
+pub const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+pub const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
 // Thread execution state (SetThreadExecutionState)
 pub const ES_CONTINUOUS: u32 = 0x8000_0000;
@@ -1028,8 +1033,78 @@ pub fn shell_open(target: &str) {
     let t = wide(target);
     let op = wide("open");
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShellExecuteW(null_mut(), op.as_ptr(), t.as_ptr(), null(), null(), 1);
     }
+}
+
+pub fn bring_hwnd_to_front(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    unsafe {
+        if IsWindow(hwnd) == 0 { return; }
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() { GetWindowThreadProcessId(fg, null_mut()) } else { 0 };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+pub fn find_existing_exe_hwnd(exe_suffix_lower: &str) -> Option<Hwnd> {
+    struct Ctx<'a> {
+        suffix: &'a str,
+        found: Option<Hwnd>,
+    }
+    unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
+        let ctx = &mut *(lp as *mut Ctx<'_>);
+        if ctx.found.is_some() { return 0; }
+        if IsWindow(hwnd) == 0 || is_caelestia_own_hwnd(hwnd) { return 1; }
+        if IsWindowVisible(hwnd) == 0 && IsIconic(hwnd) == 0 { return 1; }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD) != 0 { return 1; }
+        if GetWindowTextLengthW(hwnd) == 0 { return 1; }
+        let p = process_image_path(hwnd).to_ascii_lowercase();
+        if p.ends_with(ctx.suffix) {
+            ctx.found = Some(hwnd);
+            return 0;
+        }
+        1
+    }
+    let mut ctx = Ctx { suffix: exe_suffix_lower, found: None };
+    unsafe { let _ = EnumWindows(cb, &mut ctx as *mut Ctx<'_> as Lparam); }
+    ctx.found
+}
+
+/// Pure click-bounds gate: true iff (mx, my) lies strictly inside [0, w) x [0, h).
+#[inline]
+pub fn point_in_window_rect(mx: i32, my: i32, w: i32, h: i32) -> bool {
+    w > 0 && h > 0 && mx >= 0 && my >= 0 && mx < w && my < h
+}
+
+/// Pure classification helper: true for Win32 dialogs, resizable file pickers
+/// (#32770 / IFileDialog), and owned modal/popup windows that must float above
+/// maximized/tiled parent windows rather than getting tiled behind them.
+pub fn is_dialog_or_picker_window(cls: &str, style: u32, has_owner: bool, title: &str) -> bool {
+    if cls == "#32770" {
+        return true;
+    }
+    if has_owner {
+        return true;
+    }
+    let tlow = title.to_ascii_lowercase();
+    let is_popup = (style & WS_POPUP) != 0;
+    if is_popup && (tlow.contains("open") || tlow.contains("save as") || tlow.contains("select file") || tlow.contains("choose file") || tlow.contains("upload") || tlow.contains("attach")) {
+        return true;
+    }
+    false
 }
 
 pub fn spawn_hidden(exe: &str, args: &[&str]) {
@@ -1059,8 +1134,12 @@ pub fn launch_alacritty(admin: bool) {
         let op = wide("runas");
         let f = wide(exe_str);
         let dir = wide(&home);
-        unsafe { let _ = ShellExecuteW(null_mut(), op.as_ptr(), f.as_ptr(), null(), dir.as_ptr(), 1); }
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ShellExecuteW(null_mut(), op.as_ptr(), f.as_ptr(), null(), dir.as_ptr(), 1);
+        }
     } else {
+        unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
         let _ = Command::new(exe_str)
             .current_dir(&home)
             .env("CAELESTIA_FASTFETCH", ff_env)
@@ -1442,11 +1521,12 @@ pub const DEVICE_STATE_DISABLED: u32 = 0x00000002;
 pub const DEVICE_STATE_NOTPRESENT: u32 = 0x00000004;
 pub const DEVICE_STATE_UNPLUGGED: u32 = 0x00000008;
 
-pub const EDATA_FLOW_E_CONSOLE: u32 = 0;
-pub const EDATA_FLOW_E_MULTIMEDIA: u32 = 1;
-pub const EDATA_FLOW_E_COMMUNICATIONS: u32 = 2;
-pub const EDATA_FLOW_E_ALL: u32 = 3;
+// EDataFlow enum: eRender = 0, eCapture = 1, eAll = 2
+pub const EDATA_FLOW_E_RENDER: u32 = 0;
+pub const EDATA_FLOW_E_CAPTURE: u32 = 1;
+pub const EDATA_FLOW_E_ALL: u32 = 2;
 
+// ERole enum: eConsole = 0, eMultimedia = 1, eCommunications = 2
 pub const ER_E_CONSOLE: u32 = 0;
 pub const ER_E_MULTIMEDIA: u32 = 1;
 pub const ER_E_COMMUNICATIONS: u32 = 2;
@@ -1463,11 +1543,10 @@ pub const IID_IMMDEV_ENUM: Guid = make_guid(0xA95664D2, 0x9614, 0x4F35, [0xA7, 0
 pub const IID_IAUDIO_END_VOL: Guid = make_guid(0x5CDF2C82, 0x841E, 0x4546, [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A]);
 // IID_IMMNotificationClient = {7991EEC9-7E89-4D89-84C8-1C619606008F}
 pub const IID_IMM_NOTIF_CLIENT: Guid = make_guid(0x7991EEC9, 0x7E89, 0x4D89, [0x84, 0xC8, 0x1C, 0x61, 0x96, 0x06, 0x00, 0x8F]);
-// IID_IPolicyConfig = {870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}
-pub const IID_IPOLICY_CONFIG: Guid = make_guid(0x870AF99C, 0x171D, 0x4F9E, [0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9]);
-// CLSID_PolicyConfigClient (CLSID_POLICY_CONFIG) - CoCreateInstance this with
-// IID_IPOLICY_CONFIG to get IPolicyConfig for SetDefaultEndpoint.
-pub const CLSID_POLICY_CONFIG: Guid = make_guid(0x294D55C0, 0xFB45, 0x40D8, [0x81, 0x77, 0x29, 0xC9, 0x5A, 0x69, 0xE1, 0xB4]);
+// CLSID_CPolicyConfigClient = {870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}
+pub const CLSID_POLICY_CONFIG: Guid = make_guid(0x870AF99C, 0x171D, 0x4F9E, [0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9]);
+// IID_IPolicyConfig = {F8679F50-850A-41CF-9C72-430F290290C8}
+pub const IID_IPOLICY_CONFIG: Guid = make_guid(0xF8679F50, 0x850A, 0x41CF, [0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8]);
 // IID_IAudioEndpointVolumeCallback
 pub const IID_AEPV_CALLBACK: Guid = make_guid(0x657804FA, 0xD6AD, 0x4492, [0xAE, 0x14, 0x22, 0x47, 0xD9, 0xE7, 0x7D, 0x48]);
 
@@ -1477,6 +1556,11 @@ pub const IID_AEPV_CALLBACK: Guid = make_guid(0x657804FA, 0xD6AD, 0x4492, [0xAE,
 pub const IMMDEV_ENUM_REGISTER_CALLBACK: usize = 6;
 pub const IMMDEV_ENUM_UNREGISTER_CALLBACK: usize = 7;
 
+// IMMDeviceCollection vtable offsets (IUnknown = 0..2)
+// 3: GetCount, 4: Item
+pub const IMMDEV_COLL_GET_COUNT: usize = 3;
+pub const IMMDEV_COLL_ITEM: usize = 4;
+
 // IMMDevice vtable offsets (IUnknown = 0..2)
 // 3: Activate, 4: OpenPropertyStore, 5: GetId, 6: GetState
 pub const IMMDEV_OPEN_PROP_STORE: usize = 4;
@@ -1484,9 +1568,21 @@ pub const IMMDEV_GET_ID: usize = 5;
 pub const IMMDEV_GET_STATE: usize = 6;
 
 // IAudioEndpointVolume vtable offsets (IUnknown = 0..2)
-// 3: RegisterControlChangeNotify, 4: UnregisterControlChangeNotify
+// 3: RegisterControlChangeNotify, 4: UnregisterControlChangeNotify,
+// 5: GetChannelCount, 6: SetMasterVolumeLevel, 7: SetMasterVolumeLevelScalar,
+// 8: GetMasterVolumeLevel, 9: GetMasterVolumeLevelScalar,
+// 10: SetChannelVolumeLevel, 11: SetChannelVolumeLevelScalar,
+// 12: GetChannelVolumeLevel, 13: GetChannelVolumeLevelScalar,
+// 14: SetMute, 15: GetMute
 pub const AEPV_REGISTER_CALLBACK: usize = 3;
 pub const AEPV_UNREGISTER_CALLBACK: usize = 4;
+pub const AEPV_SET_MASTER_VOL_SCALAR: usize = 7;
+pub const AEPV_GET_MASTER_VOL_SCALAR: usize = 9;
+pub const AEPV_SET_MUTE: usize = 14;
+pub const AEPV_GET_MUTE: usize = 15;
+
+// IPolicyConfig vtable offset (IUnknown = 0..2, 10 preceding methods = 3..12)
+pub const IPOLICY_CONFIG_SET_DEFAULT_ENDPOINT: usize = 13;
 
 // IPropertyStore vtable offsets (IUnknown = 0..2)
 // 3: GetCount, 4: GetAt, 5: GetValue
@@ -1642,5 +1738,30 @@ mod tests {
 
         let layout = resolve_shell_layout(BarPos::Left, monitor, 1.0, 34, 5, 34, 400);
         assert!(layout.work_area.left > monitor.left);
+    }
+
+    #[test]
+    fn point_in_window_rect_tests() {
+        assert!(point_in_window_rect(0, 0, 100, 40));
+        assert!(point_in_window_rect(99, 39, 100, 40));
+        assert!(!point_in_window_rect(-1, 0, 100, 40));
+        assert!(!point_in_window_rect(0, -1, 100, 40));
+        assert!(!point_in_window_rect(100, 0, 100, 40));
+        assert!(!point_in_window_rect(0, 40, 100, 40));
+        assert!(!point_in_window_rect(0, 0, 0, 40));
+        assert!(!point_in_window_rect(0, 0, 100, 0));
+    }
+
+    #[test]
+    fn is_dialog_or_picker_window_tests() {
+        // #32770 resizable file picker (has WS_THICKFRAME, no owner) -> must float!
+        assert!(is_dialog_or_picker_window("#32770", WS_POPUP | WS_THICKFRAME, false, "Open"));
+        // Owned window (even when owner is fullscreen/unmanaged) -> must float!
+        assert!(is_dialog_or_picker_window("MozillaDialogClass", WS_POPUP | WS_THICKFRAME, true, "Save"));
+        // Popup file picker by title -> must float!
+        assert!(is_dialog_or_picker_window("CustomPicker", WS_POPUP | WS_THICKFRAME, false, "Select File to Upload"));
+        // Normal top-level unowned app window -> must NOT be forced to float!
+        assert!(!is_dialog_or_picker_window("MozillaWindowClass", 0x00CF_0000, false, "Zen Browser"));
+        assert!(!is_dialog_or_picker_window("CabinetWClass", 0x00CF_0000, false, "Open Documents"));
     }
 }

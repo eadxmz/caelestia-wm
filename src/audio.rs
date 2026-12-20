@@ -1,12 +1,10 @@
 #![allow(dead_code, non_snake_case)]
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
 
 use crate::win32::*;
 
@@ -14,28 +12,171 @@ use crate::win32::*;
 // Raw COM helpers (mirrors sys.rs style: raw vtable, no windows crate)
 // ---------------------------------------------------------------------------
 
+const VT_LPWSTR: u16 = 31;
+const ALL_ROLES: [u32; 3] = [ER_E_CONSOLE, ER_E_MULTIMEDIA, ER_E_COMMUNICATIONS];
+
 #[inline]
 unsafe fn vt(obj: *mut c_void, idx: usize) -> usize {
     let vtbl = *(obj as *const *const usize);
     *vtbl.add(idx)
 }
 
-unsafe fn release(obj: *mut c_void) {
+unsafe fn add_ref(obj: *mut c_void) {
     if !obj.is_null() {
-        let f: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt(obj, 2));
-        f(obj);
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt(obj, 1));
+        let _ = f(obj);
     }
 }
 
-unsafe extern "system" fn qi_raw(obj: *mut c_void, iid: *const Guid) -> *mut c_void {
-    let mut out: *mut c_void = null_mut();
-    let f: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
-        std::mem::transmute(vt(obj, 0));
-    if f(obj, iid, &mut out) == 0 && !out.is_null() {
-        out
+unsafe fn release(obj: *mut c_void) {
+    if !obj.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt(obj, 2));
+        let _ = f(obj);
+    }
+}
+
+/// Ensure COM is initialized on the calling thread without fighting an existing
+/// STA or MTA apartment (S_OK=0, S_FALSE=1, RPC_E_CHANGED_MODE=0x80010106 are all OK).
+unsafe fn ensure_com_init() {
+    let _ = CoInitializeEx(null_mut(), 2 /* COINIT_APARTMENTTHREADED */);
+}
+
+unsafe fn create_mm_enumerator() -> *mut c_void {
+    ensure_com_init();
+    let mut en: *mut c_void = null_mut();
+    let hr = CoCreateInstance(&CLSID_MMDEV_ENUM, null_mut(), CLSCTX_ALL, &IID_IMMDEV_ENUM, &mut en);
+    if hr == 0 && !en.is_null() { en } else { null_mut() }
+}
+
+unsafe fn get_device_id(dev: *mut c_void) -> Option<String> {
+    if dev.is_null() { return None; }
+    let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+        std::mem::transmute(vt(dev, IMMDEV_GET_ID));
+    let mut buf: *mut u16 = null_mut();
+    if get_id(dev, &mut buf) == 0 && !buf.is_null() {
+        let s = wide_to_string(buf);
+        CoTaskMemFree(buf as *mut c_void);
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        None
+    }
+}
+
+unsafe fn get_default_render_device(en: *mut c_void, role: u32) -> *mut c_void {
+    if en.is_null() { return null_mut(); }
+    let get_def: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
+        std::mem::transmute(vt(en, 4));
+    let mut dev: *mut c_void = null_mut();
+    if get_def(en, EDATA_FLOW_E_RENDER as i32, role as i32, &mut dev) == 0 && !dev.is_null() {
+        dev
     } else {
         null_mut()
     }
+}
+
+unsafe fn activate_endpoint_volume(dev: *mut c_void) -> *mut c_void {
+    if dev.is_null() { return null_mut(); }
+    let act: unsafe extern "system" fn(*mut c_void, *const Guid, u32, *mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(vt(dev, 3));
+    let mut ep: *mut c_void = null_mut();
+    if act(dev, &IID_IAUDIO_END_VOL, CLSCTX_ALL, null_mut(), &mut ep) == 0 && !ep.is_null() {
+        ep
+    } else {
+        null_mut()
+    }
+}
+
+unsafe fn read_ep_state(ep: *mut c_void) -> Option<(u32, bool)> {
+    if ep.is_null() { return None; }
+    let get_lvl: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+        std::mem::transmute(vt(ep, AEPV_GET_MASTER_VOL_SCALAR));
+    let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+        std::mem::transmute(vt(ep, AEPV_GET_MUTE));
+    let mut s = 0.0f32;
+    let mut m = 0i32;
+    let hr1 = get_lvl(ep, &mut s);
+    let hr2 = get_mute(ep, &mut m);
+    if hr1 != 0 || hr2 != 0 { return None; }
+    Some(((s.clamp(0.0, 1.0) * 100.0).round() as u32, m != 0))
+}
+
+unsafe fn current_default_render_id() -> Option<String> {
+    let en = create_mm_enumerator();
+    if en.is_null() { return None; }
+    let mut dev = get_default_render_device(en, ER_E_MULTIMEDIA);
+    if dev.is_null() {
+        dev = get_default_render_device(en, ER_E_CONSOLE);
+    }
+    let id = if !dev.is_null() {
+        let s = get_device_id(dev);
+        release(dev);
+        s
+    } else {
+        None
+    };
+    release(en);
+    id
+}
+
+/// Pure helper: deduplicate endpoint IDs across the 3 ERole slots preserving order.
+pub fn dedup_endpoint_ids(ids: &[Option<String>]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for opt in ids {
+        if let Some(id) = opt {
+            if !id.is_empty() && seen.insert(id.to_ascii_lowercase()) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Pure helper: detect when a connected Bluetooth audio device matches a
+/// non-default active render endpoint.
+pub fn bt_connected_but_not_default_from_lists(
+    output_devices: &[(String, String, bool)],
+    connected_bt_names: &[String],
+) -> bool {
+    if output_devices.is_empty() || connected_bt_names.is_empty() {
+        return false;
+    }
+    let default_name = output_devices
+        .iter()
+        .find(|(_, _, is_def)| *is_def)
+        .map(|(_, name, _)| name.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    for bt_name in connected_bt_names {
+        let bt_low = bt_name.trim().to_ascii_lowercase();
+        if bt_low.is_empty() { continue; }
+        // Already routing to this BT device
+        if !default_name.is_empty() && (default_name.contains(&bt_low) || bt_low.contains(&default_name)) {
+            continue;
+        }
+        // Exists as an active non-default playback endpoint
+        if output_devices.iter().any(|(_, name, is_def)| {
+            if *is_def { return false; }
+            let nlow = name.to_ascii_lowercase();
+            !nlow.is_empty() && (nlow.contains(&bt_low) || bt_low.contains(&nlow))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight helper for Control Center UI: returns true if a connected
+/// Bluetooth device has an active playback endpoint that is NOT currently default.
+pub fn is_bt_connected_but_not_default() -> bool {
+    let devs = list_output_devices();
+    let (_, _, _, _, _, bt_devs, _) = crate::radios::snapshot();
+    let connected: Vec<String> = bt_devs
+        .into_iter()
+        .filter(|d| d.connected)
+        .map(|d| d.name)
+        .collect();
+    bt_connected_but_not_default_from_lists(&devs, &connected)
 }
 
 // ---------------------------------------------------------------------------
@@ -43,12 +184,16 @@ unsafe extern "system" fn qi_raw(obj: *mut c_void, iid: *const Guid) -> *mut c_v
 // ---------------------------------------------------------------------------
 
 struct AudioBackendInner {
-    ep: *mut c_void,            // IAudioEndpointVolume (owned)
-    volume_pct: u32,            // last known real volume
-    muted: bool,                // last known real mute
-    dragging: AtomicBool,       // true while user drags slider (suppress OnNotify feedback)
-    valid: AtomicBool,          // true when ep pointer is trusted
+    ep: *mut c_void,       // IAudioEndpointVolume (owned, refcount >= 1)
+    ep_id: Option<String>, // cached IMMDevice::GetId for stale detection
+    volume_pct: u32,       // last known real volume
+    muted: bool,           // last known real mute
+    dragging: AtomicBool,
+    valid: AtomicBool,
 }
+
+unsafe impl Send for AudioBackendInner {}
+unsafe impl Sync for AudioBackendInner {}
 
 impl AudioBackendInner {
     unsafe fn release_ep(&mut self) {
@@ -56,22 +201,8 @@ impl AudioBackendInner {
             release(self.ep);
             self.ep = null_mut();
         }
+        self.ep_id = None;
         self.valid.store(false, Ordering::Relaxed);
-    }
-
-    unsafe fn read_state(&self) -> Option<(u32, bool)> {
-        if self.ep.is_null() { return None; }
-        let vt = *(self.ep as *const *const usize);
-        let get_lvl: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
-            std::mem::transmute(*vt.add(9));
-        let get_mute: unsafe extern "system" fn(*mut c_void, *mut Bool) -> i32 =
-            std::mem::transmute(*vt.add(15));
-        let mut s = 0.5f32;
-        let mut m = 0i32;
-        let hr1 = get_lvl(self.ep, &mut s);
-        let hr2 = get_mute(self.ep, &mut m);
-        if hr1 != 0 || hr2 != 0 { return None; }
-        Some(((s.clamp(0.0, 1.0) * 100.0).round() as u32, m != 0))
     }
 }
 
@@ -88,160 +219,275 @@ pub struct AudioBackend {
 static AUDIO: OnceLock<AudioBackend> = OnceLock::new();
 
 pub fn audio_backend() -> &'static AudioBackend {
-    AUDIO.get_or_init(|| AudioBackend::new())
+    AUDIO.get_or_init(AudioBackend::new)
 }
 
 impl AudioBackend {
     pub fn new() -> Self {
         let inner = Arc::new(Mutex::new(AudioBackendInner {
             ep: null_mut(),
+            ep_id: None,
             volume_pct: 50,
             muted: false,
             dragging: AtomicBool::new(false),
             valid: AtomicBool::new(false),
         }));
-        let this = AudioBackend { inner: inner.clone() };
-        // Start device-change notification thread (single controller, no polling).
-        let ep_ref = inner.clone();
-        thread::spawn(move || unsafe {
-            notify_thread(ep_ref);
-        });
-        // Initial acquire.
+        let this = AudioBackend { inner };
         this.rebind_endpoint();
         this
     }
 
-    /// (Re)acquire the default multimedia endpoint's IAudioEndpointVolume.
-    /// Called at startup and on endpoint/device invalidation.
+    /// (Re)acquire the default eRender endpoint's IAudioEndpointVolume.
+    /// Called at startup, on WM_DEVICECHANGE, on set_default_output(), and on
+    /// stale endpoint detection.
     ///
-    /// Safety: the raw WinMM/COM calls (CoCreateInstance/GetDefaultAudioEndpoint/
-    /// Activate/RegisterControlChangeNotify) abort with 0xc0000005 @ 0x4 (null
-    /// vtable deref inside the audio COM apartment) on some systems. Guard the
-    /// whole acquisition so a missing or broken audio subsystem disables audio
-    /// cleanly instead of taking the shell down.
+    /// Note: we intentionally do NOT register IAudioEndpointVolumeCallback here;
+    /// the earlier raw Rust struct passed to qi_raw/RegisterControlChangeNotify
+    /// lacked a COM vtable and caused 0xc0000005 @ 0x4. Direct verified COM
+    /// calls on IAudioEndpointVolume (slots 7/9/14/15) are safe and reliable.
     pub fn rebind_endpoint(&self) {
-        // WinMM/COM endpoint enumeration aborts with 0xc0000005 @ 0x4 (null
-        // vtable deref inside the audio COM apartment) on some systems. Keep
-        // audio disabled until the COM path is verified safe, so the shell
-        // does not abort at startup.
-        let mut g = self.inner.lock().unwrap();
-        unsafe { g.release_ep(); }
-        g.valid.store(false, Ordering::Relaxed);
-    }
-
-    pub fn read(&self) -> (u32, bool) {
-        let g = self.inner.lock().unwrap();
-        if g.valid.load(Ordering::Relaxed) {
-            if let Some((pct, muted)) = unsafe { g.read_state() } {
-                return (pct, muted);
+        unsafe {
+            let en = create_mm_enumerator();
+            if en.is_null() {
+                let mut g = self.inner.lock().unwrap();
+                g.release_ep();
+                return;
             }
-        }
-        (g.volume_pct, g.muted)
-    }
-
-    pub fn set_pct(&self, pct: u32) -> bool {
-        let val = (pct.min(100) as f32) / 100.0;
-        let ep = self.acquire_ep();
-        if ep.is_null() { return false; }
-        unsafe {
-            let vt = *(ep as *const *const usize);
-            let set_lvl: unsafe extern "system" fn(*mut c_void, f32, *const c_void) -> i32 =
-                std::mem::transmute(*vt.add(7));
-            let hr = set_lvl(ep, val, null());
-            release(ep);
-            if hr == 0 { true } else { self.invalidate_and_retry(); false }
-        }
-    }
-
-    pub fn set_mute(&self, mute: bool) -> bool {
-        let ep = self.acquire_ep();
-        if ep.is_null() { return false; }
-        unsafe {
-            let vt = *(ep as *const *const usize);
-            let set_m: unsafe extern "system" fn(*mut c_void, Bool, *const c_void) -> i32 =
-                std::mem::transmute(*vt.add(14));
-            let hr = set_m(ep, if mute { 1 } else { 0 }, null());
-            release(ep);
-            if hr == 0 { true } else { self.invalidate_and_retry(); false }
-        }
-    }
-
-    /// Read real state, then set mute. Unmutes automatically when volume > 0.
-    pub fn set_mute_verified(&self, mute: bool) -> (u32, bool) {
-        let ep = self.acquire_ep();
-        if ep.is_null() {
-            let g = self.inner.lock().unwrap();
-            return (g.volume_pct, g.muted);
-        }
-        unsafe {
-            let vt = *(ep as *const *const usize);
-            let set_m: unsafe extern "system" fn(*mut c_void, Bool, *const c_void) -> i32 =
-                std::mem::transmute(*vt.add(14));
-            let get_lvl: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
-                std::mem::transmute(*vt.add(9));
-            let get_mute: unsafe extern "system" fn(*mut c_void, *mut Bool) -> i32 =
-                std::mem::transmute(*vt.add(15));
-            let hr = set_m(ep, if mute { 1 } else { 0 }, null());
-            let mut s = 0.5f32;
-            let mut m = 0i32;
-            let _ = get_lvl(ep, &mut s);
-            let _ = get_mute(ep, &mut m);
-            release(ep);
-            if hr != 0 {
-                self.invalidate_and_retry();
-                let g = self.inner.lock().unwrap();
-                return (g.volume_pct, g.muted);
+            let mut dev = get_default_render_device(en, ER_E_MULTIMEDIA);
+            if dev.is_null() {
+                dev = get_default_render_device(en, ER_E_CONSOLE);
             }
-            let pct = (s.clamp(0.0, 1.0) * 100.0).round() as u32;
-            let muted2 = m != 0;
+            let (ep, ep_id) = if !dev.is_null() {
+                let id = get_device_id(dev);
+                let ep_out = activate_endpoint_volume(dev);
+                release(dev);
+                (ep_out, id)
+            } else {
+                (null_mut(), None)
+            };
+            release(en);
+
             let mut g = self.inner.lock().unwrap();
-            g.volume_pct = pct;
-            g.muted = muted2;
-            (pct, muted2)
-        }
-    }
-
-    /// Set volume pct; if going from 0 to >0 while muted, unmute first.
-    pub fn set_pct_verified(&self, pct: u32) -> (u32, bool) {
-        let ep = self.acquire_ep();
-        if ep.is_null() {
-            let g = self.inner.lock().unwrap();
-            return (g.volume_pct, g.muted);
-        }
-        unsafe {
-            let vt = *(ep as *const *const usize);
-            let set_lvl: unsafe extern "system" fn(*mut c_void, f32, *const c_void) -> i32 =
-                std::mem::transmute(*vt.add(7));
-            let get_lvl: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
-                std::mem::transmute(*vt.add(9));
-            let get_mute: unsafe extern "system" fn(*mut c_void, *mut Bool) -> i32 =
-                std::mem::transmute(*vt.add(15));
-            let hr = set_lvl(ep, (pct.min(100) as f32) / 100.0, null());
-            let mut s = 0.5f32;
-            let mut m = 0i32;
-            let _ = get_lvl(ep, &mut s);
-            let _ = get_mute(ep, &mut m);
-            release(ep);
-            if hr != 0 {
-                self.invalidate_and_retry();
-                let g = self.inner.lock().unwrap();
-                return (g.volume_pct, g.muted);
+            g.release_ep();
+            if ep.is_null() {
+                return;
             }
-            let pct2 = (s.clamp(0.0, 1.0) * 100.0).round() as u32;
-            let muted2 = m != 0;
-            let mut g = self.inner.lock().unwrap();
-            g.volume_pct = pct2;
-            g.muted = muted2;
-            (pct2, muted2)
+            g.ep = ep;
+            g.ep_id = ep_id;
+            if let Some((pct, muted)) = read_ep_state(ep) {
+                g.volume_pct = pct;
+                g.muted = muted;
+                g.valid.store(true, Ordering::Relaxed);
+            } else {
+                g.release_ep();
+            }
         }
     }
 
+    /// Ensure cached endpoint matches the current default eRender endpoint.
+    /// Rebinds automatically when headphones/BT connect or disconnect.
+    fn ensure_current_endpoint(&self) {
+        let cur_id = unsafe { current_default_render_id() };
+        let needs_rebind = {
+            let g = self.inner.lock().unwrap();
+            !g.valid.load(Ordering::Relaxed)
+                || g.ep.is_null()
+                || match (&g.ep_id, &cur_id) {
+                    (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+                    (None, Some(_)) => true,
+                    (Some(_), None) => true,
+                    (None, None) => false,
+                }
+        };
+        if needs_rebind {
+            self.rebind_endpoint();
+        }
+    }
+
+    /// Returns an AddRef'd IAudioEndpointVolume pointer that the caller MUST release().
     fn acquire_ep(&self) -> *mut c_void {
         let g = self.inner.lock().unwrap();
         if !g.valid.load(Ordering::Relaxed) || g.ep.is_null() {
             return null_mut();
         }
+        unsafe { add_ref(g.ep); }
         g.ep
+    }
+
+    pub fn read(&self) -> (u32, bool) {
+        let ep = self.acquire_ep();
+        if !ep.is_null() {
+            let res = unsafe {
+                let r = read_ep_state(ep);
+                release(ep);
+                r
+            };
+            if let Some((pct, muted)) = res {
+                let mut g = self.inner.lock().unwrap();
+                g.volume_pct = pct;
+                g.muted = muted;
+                return (pct, muted);
+            }
+            // Endpoint went stale (e.g., device unplugged) — rebind once and retry.
+            self.rebind_endpoint();
+            let ep2 = self.acquire_ep();
+            if !ep2.is_null() {
+                let res2 = unsafe {
+                    let r = read_ep_state(ep2);
+                    release(ep2);
+                    r
+                };
+                if let Some((pct, muted)) = res2 {
+                    let mut g = self.inner.lock().unwrap();
+                    g.volume_pct = pct;
+                    g.muted = muted;
+                    return (pct, muted);
+                }
+            }
+        }
+        let g = self.inner.lock().unwrap();
+        (g.volume_pct, g.muted)
+    }
+
+    pub fn set_pct(&self, pct: u32) -> bool {
+        self.ensure_current_endpoint();
+        let val = (pct.min(100) as f32) / 100.0;
+        let ep = self.acquire_ep();
+        if ep.is_null() { return false; }
+        unsafe {
+            let set_lvl: unsafe extern "system" fn(*mut c_void, f32, *const c_void) -> i32 =
+                std::mem::transmute(vt(ep, AEPV_SET_MASTER_VOL_SCALAR));
+            let hr = set_lvl(ep, val, null());
+            release(ep);
+            if hr == 0 {
+                true
+            } else {
+                self.invalidate_and_retry();
+                false
+            }
+        }
+    }
+
+    pub fn set_mute(&self, mute: bool) -> bool {
+        let (_, m) = self.set_mute_verified(mute);
+        m == mute
+    }
+
+    /// Apply mute across every distinct active eRender default endpoint across
+    /// all 3 roles (eConsole=0, eMultimedia=1, eCommunications=2), deduplicated
+    /// by IMMDevice::GetId, then read back the verified GetMute() / scalar level.
+    pub fn set_mute_verified(&self, mute: bool) -> (u32, bool) {
+        self.ensure_current_endpoint();
+        unsafe {
+            let en = create_mm_enumerator();
+            let b_mute: i32 = if mute { 1 } else { 0 };
+            let mut role_ids: [Option<String>; 3] = [None, None, None];
+            let mut role_eps: Vec<(String, *mut c_void)> = Vec::new();
+            let mut primary_ep: *mut c_void = null_mut();
+
+            if !en.is_null() {
+                // Collect active eRender default endpoints for all 3 roles.
+                let mut raw_pairs: Vec<(u32, Option<String>, *mut c_void)> = Vec::with_capacity(3);
+                for (i, &role) in ALL_ROLES.iter().enumerate() {
+                    let dev = get_default_render_device(en, role);
+                    if !dev.is_null() {
+                        let id = get_device_id(dev);
+                        let ep = activate_endpoint_volume(dev);
+                        release(dev);
+                        role_ids[i] = id.clone();
+                        raw_pairs.push((role, id, ep));
+                    }
+                }
+                release(en);
+
+                let unique_ids = dedup_endpoint_ids(&role_ids);
+                for uid in &unique_ids {
+                    if let Some((_, _, ep)) = raw_pairs.iter_mut().find(|(_, id, ep)| {
+                        !ep.is_null() && id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(uid))
+                    }) {
+                        let taken = *ep;
+                        *ep = null_mut();
+                        role_eps.push((uid.clone(), taken));
+                    }
+                }
+                // Release any duplicate endpoint pointers we didn't keep.
+                for (_, _, ep) in raw_pairs {
+                    if !ep.is_null() { release(ep); }
+                }
+            }
+
+            let mut any_ok = false;
+            for (id, ep) in &role_eps {
+                let set_m: unsafe extern "system" fn(*mut c_void, i32, *const c_void) -> i32 =
+                    std::mem::transmute(vt(*ep, AEPV_SET_MUTE));
+                let hr = set_m(*ep, b_mute, null());
+                if hr == 0 {
+                    any_ok = true;
+                }
+                if primary_ep.is_null() && role_ids[ER_E_MULTIMEDIA as usize].as_deref().is_some_and(|s| s.eq_ignore_ascii_case(id)) {
+                    primary_ep = *ep;
+                }
+            }
+            if primary_ep.is_null() {
+                if let Some((_, ep)) = role_eps.first() {
+                    primary_ep = *ep;
+                }
+            }
+
+            let verified = if !primary_ep.is_null() {
+                read_ep_state(primary_ep)
+            } else {
+                None
+            };
+
+            for (_, ep) in role_eps {
+                release(ep);
+            }
+
+            if let Some((pct, muted2)) = verified {
+                let mut g = self.inner.lock().unwrap();
+                g.volume_pct = pct;
+                g.muted = muted2;
+                return (pct, muted2);
+            }
+
+            if !any_ok {
+                self.invalidate_and_retry();
+            }
+            let g = self.inner.lock().unwrap();
+            (g.volume_pct, g.muted)
+        }
+    }
+
+    /// Set master volume scalar on the active default eRender endpoint and read
+    /// back verified (pct, muted) state. Automatically rebinds if stale.
+    pub fn set_pct_verified(&self, pct: u32) -> (u32, bool) {
+        self.ensure_current_endpoint();
+        let ep = self.acquire_ep();
+        if ep.is_null() {
+            let g = self.inner.lock().unwrap();
+            return (g.volume_pct, g.muted);
+        }
+        unsafe {
+            let set_lvl: unsafe extern "system" fn(*mut c_void, f32, *const c_void) -> i32 =
+                std::mem::transmute(vt(ep, AEPV_SET_MASTER_VOL_SCALAR));
+            let hr = set_lvl(ep, (pct.min(100) as f32) / 100.0, null());
+            let verified = read_ep_state(ep);
+            release(ep);
+            if hr != 0 {
+                self.invalidate_and_retry();
+                let g = self.inner.lock().unwrap();
+                return (g.volume_pct, g.muted);
+            }
+            if let Some((pct2, muted2)) = verified {
+                let mut g = self.inner.lock().unwrap();
+                g.volume_pct = pct2;
+                g.muted = muted2;
+                return (pct2, muted2);
+            }
+            let g = self.inner.lock().unwrap();
+            (g.volume_pct, g.muted)
+        }
     }
 
     fn invalidate_and_retry(&self) {
@@ -252,7 +498,6 @@ impl AudioBackend {
         self.rebind_endpoint();
     }
 
-    /// Begin a user drag: suppress OnNotify feedback until commit/end.
     pub fn begin_drag(&self) {
         self.inner.lock().unwrap().dragging.store(true, Ordering::Relaxed);
     }
@@ -266,179 +511,113 @@ impl AudioBackend {
     }
 
     pub fn set_mic_mute(&self, _mute: bool) -> bool {
-        // eCommunications endpoint mute — TODO Fragment 7 picker.
         false
     }
 }
 
 // ---------------------------------------------------------------------------
-// IAudioEndpointVolumeCallback — OnNotify driven by real endpoint changes
-// ---------------------------------------------------------------------------
-
-struct VolumeNotify {
-    backend: Arc<Mutex<AudioBackendInner>>,
-}
-
-// AudioBackendInner / VolumeNotify are only touched under their Mutex, so the
-// raw ep pointer is safe to treat as Send/Sync across the notification thread.
-unsafe impl Send for AudioBackendInner {}
-unsafe impl Sync for AudioBackendInner {}
-unsafe impl Send for VolumeNotify {}
-unsafe impl Sync for VolumeNotify {}
-
-// IAudioEndpointVolumeCallback vtable (IUnknown=0..2): 3 OnNotify
-unsafe extern "system" fn on_notify(_this: *mut c_void, pvnotify: *mut c_void) -> i32 {
-    // pvnotify points to AUDIO_VOLUME_NOTIFICATION_DATA { guidEventContext, bMuted, flVolume }
-    if pvnotify.is_null() { return 0; }
-    // Event context GUID at offset 0; we ignore it (context not set by us).
-    let muted_offset = 16; // after GUID (16 bytes)
-    let vol_offset = muted_offset + 4; // BOOL muted
-    unsafe {
-        let b_muted = *(pvnotify.add(muted_offset) as *const i32) != 0;
-        let fl_vol = *(pvnotify.add(vol_offset) as *const f32);
-        let pct = (fl_vol.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let mut g = match AUDIO.get() {
-            Some(a) => a.inner.lock().unwrap(),
-            None => return 0,
-        };
-        if g.dragging.load(Ordering::Relaxed) {
-            // Still update cached values so read() is consistent, but do not
-            // re-post to UI during drag — UI commits on release/step.
-            g.volume_pct = pct;
-            g.muted = b_muted;
-            return 0;
-        }
-        let changed = pct != g.volume_pct || b_muted != g.muted;
-        g.volume_pct = pct;
-        g.muted = b_muted;
-        drop(g);
-        if changed {
-            // Post to main thread to update bar/OSD (handled by WM_APP_FG_CHANGED-style
-            // refresh or a dedicated message). We only mutate state here; main.rs
-            // re-reads via read() on its own timer/UI passes.
-        }
-    }
-    0
-}
-
-unsafe fn notify_thread(_inner: Arc<Mutex<AudioBackendInner>>) {
-    // Single COM notification thread: apartment-init once, register callback,
-    // then sleep — no polling. Device changes arrive via callback below.
-    let _ = CoInitializeEx(null_mut(), 0); // MTA
-    // Registration happens inline in rebind_endpoint; this thread keeps the MTA alive.
-    loop { thread::sleep(Duration::from_secs(3600)); }
-}
-
-// ---------------------------------------------------------------------------
-// IPolicyConfig default endpoint switching (Windows 11 24H2)
+// Active playback (eRender) enumeration & IPolicyConfig default switching
 // ---------------------------------------------------------------------------
 
 pub fn list_output_devices() -> Vec<(String, String, bool)> {
-    // (id, friendly_name, is_default)
+    // Returns (id, friendly_name, is_default) for active eRender endpoints.
     unsafe {
         let mut out = Vec::new();
-        let mut en: *mut c_void = null_mut();
-        if CoCreateInstance(&CLSID_MMDEV_ENUM, null_mut(), CLSCTX_ALL, &IID_IMMDEV_ENUM, &mut en) != 0 || en.is_null() {
+        let en = create_mm_enumerator();
+        if en.is_null() {
             return out;
         }
-        let en_vt = *(en as *const *const usize);
-        let get_def: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*en_vt.add(4));
         let enum_eps: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*en_vt.add(3));
-        let rel_en: unsafe extern "system" fn(*mut c_void) -> u32 =
-            std::mem::transmute(*en_vt.add(2));
+            std::mem::transmute(vt(en, 3));
         let mut cols: *mut c_void = null_mut();
-        if enum_eps(en, EDATA_FLOW_E_MULTIMEDIA, DEVICE_STATE_ACTIVE, &mut cols) != 0 || cols.is_null() {
-            rel_en(en);
+        if enum_eps(en, EDATA_FLOW_E_RENDER, DEVICE_STATE_ACTIVE, &mut cols) != 0 || cols.is_null() {
+            release(en);
             return out;
         }
-        let cols_vt = *(cols as *const *const usize);
+
+        let default_id = {
+            let mut dev = get_default_render_device(en, ER_E_MULTIMEDIA);
+            if dev.is_null() {
+                dev = get_default_render_device(en, ER_E_CONSOLE);
+            }
+            let id = if !dev.is_null() {
+                let s = get_device_id(dev).unwrap_or_default();
+                release(dev);
+                s
+            } else {
+                String::new()
+            };
+            id
+        };
+
         let get_cnt: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
-            std::mem::transmute(*cols_vt.add(5));
+            std::mem::transmute(vt(cols, IMMDEV_COLL_GET_COUNT));
         let get_item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*cols_vt.add(6));
+            std::mem::transmute(vt(cols, IMMDEV_COLL_ITEM));
         let mut cnt = 0u32;
-        let _ = get_cnt(cols, &mut cnt);
-        let mut default_id: String = String::new();
-        // capture default id
-        {
-            let mut dev: *mut c_void = null_mut();
-            if get_def(en, EDATA_FLOW_E_MULTIMEDIA as i32, ER_E_MULTIMEDIA as i32, &mut dev) == 0 && !dev.is_null() {
-                let dev_vt = *(dev as *const *const usize);
-                let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
-                    std::mem::transmute(*dev_vt.add(IMMDEV_GET_ID));
-                let mut buf: *mut u16 = null_mut();
-                if get_id(dev, &mut buf) == 0 && !buf.is_null() {
-                    default_id = wide_to_string(buf);
-                    let _ = CoTaskMemFree(buf as *mut c_void);
-                }
-                let rel_d: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    std::mem::transmute(*dev_vt.add(2));
-                rel_d(dev);
+        if get_cnt(cols, &mut cnt) == 0 {
+            for i in 0..cnt {
+                let mut dev: *mut c_void = null_mut();
+                if get_item(cols, i, &mut dev) != 0 || dev.is_null() { continue; }
+                let id = get_device_id(dev).unwrap_or_default();
+                let open_ps: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(vt(dev, IMMDEV_OPEN_PROP_STORE));
+                let mut ps: *mut c_void = null_mut();
+                let name = if open_ps(dev, 0 /* STGM_READ */, &mut ps) == 0 && !ps.is_null() {
+                    let get_val: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
+                        std::mem::transmute(vt(ps, IPROP_STORE_GET_VALUE));
+                    let key = PropertyKey { fmtid: PKEY_DEVICE_FRIENDLYNAME_FMTID, pid: PKEY_DEVICE_FRIENDLYNAME_PID };
+                    let mut pv = PropVariant::default();
+                    let computed = if get_val(ps, &key, &mut pv) == 0 {
+                        let s = propvariant_to_string(&pv);
+                        let _ = PropVariantClear(&mut pv);
+                        if s.is_empty() { id.clone() } else { s }
+                    } else {
+                        id.clone()
+                    };
+                    release(ps);
+                    computed
+                } else {
+                    id.clone()
+                };
+                release(dev);
+                let is_def = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
+                out.push((id, name, is_def));
             }
         }
-        for i in 0..cnt {
-            let mut dev: *mut c_void = null_mut();
-            if get_item(cols, i, &mut dev) != 0 || dev.is_null() { continue; }
-            let dev_vt = *(dev as *const *const usize);
-            let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
-                std::mem::transmute(*dev_vt.add(IMMDEV_GET_ID));
-            let open_ps: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*dev_vt.add(IMMDEV_OPEN_PROP_STORE));
-            let rel_d: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*dev_vt.add(2));
-            let mut id_buf: *mut u16 = null_mut();
-            let id = if get_id(dev, &mut id_buf) == 0 && !id_buf.is_null() {
-                let s = wide_to_string(id_buf);
-                let _ = CoTaskMemFree(id_buf as *mut c_void);
-                s
-            } else { String::new() };
-            // Friendly name via IPropertyStore
-            let mut ps: *mut c_void = null_mut();
-            let name = if open_ps(dev, 0, &mut ps) == 0 && !ps.is_null() {
-                let ps_vt = *(ps as *const *const usize);
-                let get_val: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
-                    std::mem::transmute(*ps_vt.add(IPROP_STORE_GET_VALUE));
-                let key = PropertyKey { fmtid: PKEY_DEVICE_FRIENDLYNAME_FMTID, pid: PKEY_DEVICE_FRIENDLYNAME_PID };
-                let mut pv = PropVariant::default();
-                let computed = if get_val(ps, &key, &mut pv) == 0 {
-                    let s = propvariant_to_string(&pv);
-                    PropVariantClear(&mut pv);
-                    s
-                } else { id.clone() };
-                let rel_ps: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    std::mem::transmute(*ps_vt.add(2));
-                rel_ps(ps);
-                computed
-            } else { id.clone() };
-            rel_d(dev);
-            out.push((id.clone(), name, id == default_id));
-        }
-        let rel_cols: unsafe extern "system" fn(*mut c_void) -> u32 =
-            std::mem::transmute(*cols_vt.add(2));
-        rel_cols(cols);
-        rel_en(en);
+        release(cols);
+        release(en);
         out
     }
 }
 
+/// Switch the default playback endpoint across ALL THREE roles
+/// (eConsole=0, eMultimedia=1, eCommunications=2) via IPolicyConfig slot 13,
+/// then immediately rebind the cached audio endpoint.
 pub fn set_default_output(id: &str) -> bool {
-    unsafe {
+    if id.is_empty() { return false; }
+    let ok = unsafe {
+        ensure_com_init();
         let mut pc: *mut c_void = null_mut();
         if CoCreateInstance(&CLSID_POLICY_CONFIG, null_mut(), CLSCTX_ALL, &IID_IPOLICY_CONFIG, &mut pc) != 0 || pc.is_null() {
             return false;
         }
-        let pc_vt = *(pc as *const *const usize);
-        // IPolicyConfig vtable (IUnknown=0..2): 3 SetDefaultEndpoint (on some builds)
         let set_def: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
-            std::mem::transmute(*pc_vt.add(3));
+            std::mem::transmute(vt(pc, IPOLICY_CONFIG_SET_DEFAULT_ENDPOINT));
         let wid = wide(id);
-        let hr = set_def(pc, wid.as_ptr(), ER_E_MULTIMEDIA);
-        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*pc_vt.add(2));
-        rel(pc);
-        hr == 0
+        let mut any_ok = false;
+        for role in ALL_ROLES {
+            if set_def(pc, wid.as_ptr(), role) == 0 {
+                any_ok = true;
+            }
+        }
+        release(pc);
+        any_ok
+    };
+    if ok {
+        audio_backend().rebind_endpoint();
     }
+    ok
 }
 
 unsafe fn wide_to_string(buf: *const u16) -> String {
@@ -453,14 +632,75 @@ struct PropertyKey { fmtid: Guid, pid: u32 }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct PropVariant { vt: u16, _pad1: u16, _pad2: u16, _pad3: u16, _data: [u8; 16] }
+struct PropVariant {
+    vt: u16,
+    _pad1: u16,
+    _pad2: u16,
+    _pad3: u16,
+    data: [u8; 16],
+}
 
 unsafe extern "system" {
     fn CoTaskMemFree(pv: *mut c_void);
     fn PropVariantClear(pvar: *mut PropVariant) -> i32;
 }
 
-unsafe fn propvariant_to_string(_pv: &PropVariant) -> String {
-    // Simplified: only VT_LPWSTR handled; returns empty otherwise.
-    String::new()
+unsafe fn propvariant_to_string(pv: &PropVariant) -> String {
+    if pv.vt != VT_LPWSTR {
+        return String::new();
+    }
+    let ptr = usize::from_ne_bytes([
+        pv.data[0], pv.data[1], pv.data[2], pv.data[3],
+        pv.data[4], pv.data[5], pv.data[6], pv.data[7],
+    ]) as *const u16;
+    wide_to_string(ptr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_endpoint_ids_across_roles() {
+        // All 3 roles point to the same device -> 1 entry
+        let same = [
+            Some("{0.0.0.00000000}.{AAA}".to_string()),
+            Some("{0.0.0.00000000}.{aaa}".to_string()),
+            Some("{0.0.0.00000000}.{AAA}".to_string()),
+        ];
+        assert_eq!(dedup_endpoint_ids(&same).len(), 1);
+
+        // Speakers on eConsole, Headphones on eMultimedia, BT HFP on eCommunications -> 3 entries
+        let distinct = [
+            Some("speakers".to_string()),
+            Some("headphones".to_string()),
+            Some("bt-hfp".to_string()),
+        ];
+        assert_eq!(
+            dedup_endpoint_ids(&distinct),
+            vec!["speakers".to_string(), "headphones".to_string(), "bt-hfp".to_string()]
+        );
+
+        // Empty / None entries ignored
+        let mixed = [None, Some("".to_string()), Some("ep1".to_string()), Some("ep1".to_string())];
+        assert_eq!(dedup_endpoint_ids(&mixed), vec!["ep1".to_string()]);
+    }
+
+    #[test]
+    fn bt_connected_but_not_default_detection() {
+        let devs = vec![
+            ("id1".to_string(), "Speakers (Realtek(R) Audio)".to_string(), true),
+            ("id2".to_string(), "Headphones (WH-1000XM4)".to_string(), false),
+        ];
+        // BT connected but speakers are default -> true
+        assert!(bt_connected_but_not_default_from_lists(&devs, &["WH-1000XM4".to_string()]));
+        // No BT connected -> false
+        assert!(!bt_connected_but_not_default_from_lists(&devs, &[]));
+        // BT device is default -> false
+        let devs_bt_def = vec![
+            ("id1".to_string(), "Speakers (Realtek(R) Audio)".to_string(), false),
+            ("id2".to_string(), "Headphones (WH-1000XM4)".to_string(), true),
+        ];
+        assert!(!bt_connected_but_not_default_from_lists(&devs_bt_def, &["WH-1000XM4".to_string()]));
+    }
 }
