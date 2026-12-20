@@ -193,11 +193,11 @@ unsafe fn await_async_bool(op: *mut c_void) -> bool {
     }
     let get_st: extern "system" fn(*mut c_void, *mut u32) -> Hresult = std::mem::transmute(vt(ainfo, 7));
     let mut done = false;
-    for _ in 0..60 {
+    for _ in 0..150 {
         let mut st = 0u32;
         if get_st(ainfo, &mut st) != 0 || st == 2 || st == 3 { break; }
         if st == 1 { done = true; break; }
-        thread::sleep(Duration::from_millis(4));
+        thread::sleep(Duration::from_millis(6));
     }
     release(ainfo);
     if !done { return false; }
@@ -324,28 +324,31 @@ fn friendly_app_name(aumid: &str) -> String {
     }
 }
 
+unsafe fn acquire_session_manager(cb: &CombFn) -> *mut c_void {
+    let cname = wide("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager");
+    let mut hstr: *mut c_void = null_mut();
+    (cb.win_cre)(cname.as_ptr(), (cname.len() - 1) as u32, &mut hstr);
+    let mut statics: *mut c_void = null_mut();
+    let hr = (cb.ro_act)(hstr, &IID_SMTC_MGR_STATICS, &mut statics);
+    (cb.win_del)(hstr);
+    if hr != 0 || statics.is_null() { return null_mut(); }
+
+    let req_async: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(statics, 6));
+    let mut op: *mut c_void = null_mut();
+    let _ = req_async(statics, &mut op);
+    release(statics);
+    let mgr = await_async_obj(op);
+    release(op);
+    mgr
+}
+
 pub fn spawn_smtc_thread() {
     thread::spawn(|| unsafe {
         let _ = CoInitializeEx(null_mut(), 0); // MTA for thread
         let Some(cb) = load_combase() else { return; };
         let _ = (cb.ro_init)(1); // RO_INIT_MULTITHREADED
 
-        let cname = wide("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager");
-        let mut hstr: *mut c_void = null_mut();
-        (cb.win_cre)(cname.as_ptr(), (cname.len() - 1) as u32, &mut hstr);
-        let mut statics: *mut c_void = null_mut();
-        let hr = (cb.ro_act)(hstr, &IID_SMTC_MGR_STATICS, &mut statics);
-        (cb.win_del)(hstr);
-        if hr != 0 || statics.is_null() { return; }
-
-        let req_async: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(statics, 6));
-        let mut op: *mut c_void = null_mut();
-        let _ = req_async(statics, &mut op);
-        release(statics);
-        let mgr = await_async_obj(op);
-        release(op);
-        if mgr.is_null() { return; }
-
+        let mut mgr: *mut c_void = null_mut();
         let mut last_key = String::new();
         let mut last_playing = false;
         let mut last_active = false;
@@ -353,23 +356,51 @@ pub fn spawn_smtc_thread() {
         let mut cached_cover: Vec<u8> = Vec::new();
         let mut ticks_since_cover = 0u32;
         let mut backoff_ms: u64 = 0;
+        let mut empty_err_streak: u32 = 0;
 
         loop {
-            // Panic recovery: catch_unwind + bounded exponential backoff so a
-            // bad COM call never kills the SMTC thread permanently.
+            if mgr.is_null() {
+                mgr = acquire_session_manager(&cb);
+                if mgr.is_null() {
+                    backoff_ms = if backoff_ms == 0 { 1000 } else { (backoff_ms * 2).min(8000) };
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    continue;
+                }
+                backoff_ms = 0;
+                empty_err_streak = 0;
+            }
+
+            // Panic recovery + automatic SessionManager re-acquisition so SMTC
+            // never exits permanently or freezes on a stale COM pointer.
+            let mut ok_flag = false;
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                smtc_iteration(
+                ok_flag = smtc_iteration(
                     mgr, &cb,
                     &mut last_key, &mut last_playing, &mut last_active,
                     &mut cover_ver, &mut cached_cover, &mut ticks_since_cover,
-                )
+                );
             })).is_err();
             if panicked {
-                backoff_ms = (backoff_ms + 500).min(8000);
+                release(mgr);
+                mgr = null_mut();
+                backoff_ms = if backoff_ms == 0 { 500 } else { (backoff_ms * 2).min(8000) };
                 thread::sleep(Duration::from_millis(backoff_ms));
                 continue;
             }
-            backoff_ms = 0;
+            if !ok_flag {
+                empty_err_streak = empty_err_streak.saturating_add(1);
+                if empty_err_streak >= 8 {
+                    release(mgr);
+                    mgr = null_mut();
+                    empty_err_streak = 0;
+                    backoff_ms = 1000;
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    continue;
+                }
+            } else {
+                empty_err_streak = 0;
+                backoff_ms = 0;
+            }
 
             thread::sleep(Duration::from_millis(if last_playing { 650 } else { 1100 }));
         }
@@ -377,12 +408,13 @@ pub fn spawn_smtc_thread() {
 }
 
 /// Per-iteration SMTC work, wrapped by `catch_unwind` in the loop above.
+/// Returns `true` when SessionManager responded normally, `false` on COM failure.
 #[allow(unused_variables)]
 unsafe fn smtc_iteration(
     mgr: *mut c_void, cb: &CombFn,
     last_key: &mut String, last_playing: &mut bool, last_active: &mut bool,
     cover_ver: &mut u64, cached_cover: &mut Vec<u8>, ticks_since_cover: &mut u32,
-) {
+) -> bool {
     let mut cmds = Vec::new();
     if let Ok(mut q) = cmd_lock().lock() {
         if !q.is_empty() {
@@ -492,6 +524,7 @@ unsafe fn smtc_iteration(
             }
         }
         release(sess);
+        true
     } else {
         for cmd in cmds {
             extern "system" { fn keybd_event(vk: u8, sc: u8, fl: u32, ex: usize); }
@@ -512,6 +545,13 @@ unsafe fn smtc_iteration(
                 let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
             }
         }
+        // Check whether GetSessions itself works; if mgr went stale, return false
+        // so the loop re-acquires SessionManager cleanly.
+        let get_all: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mgr, 7));
+        let mut vec: *mut c_void = null_mut();
+        let ok = get_all(mgr, &mut vec) == 0 && !vec.is_null();
+        if !vec.is_null() { release(vec); }
+        ok
     }
 }
 

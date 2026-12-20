@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::gpu::*;
 use crate::smtc::{MediaArtCache, MediaSnapshot};
-use crate::sys::{filtered_search, AppEntry, BtItem, NetItem, TrayItem};
+use crate::sys::{available_letters, filter_and_sort_search, AppCategory, AppEntry, BtItem, NetItem, TrayItem};
 use crate::tray_menu::MenuItemType;
 use crate::win32::*;
 
@@ -57,6 +57,9 @@ pub struct PopupRenderState<'a> {
     pub search_apps: &'a [AppEntry],
     pub search_sel: usize,
     pub search_scroll: usize,
+    pub search_cat: AppCategory,
+    pub search_sort_az: bool,
+    pub search_letter: Option<char>,
     pub run_query: &'a str,
     pub run_error: &'a str,
     pub run_mru: &'a [String],
@@ -102,6 +105,8 @@ pub struct PopupRenderState<'a> {
     pub power_mode: u8,
     pub mic_muted: bool,
     pub cc_tab: u8, // 0=Quick toggles, 1=Audio output picker
+    pub bt_connected_cnt: usize,
+    pub bt_mismatch: bool,
     pub output_devices: &'a [(String, String, bool)], // (id, friendly_name, is_default)
     pub icons: &'a mut IconCache,
 }
@@ -119,7 +124,7 @@ pub fn popup_dimensions_ext(
     match kind {
         PopupKind::None => (1, 1),
         PopupKind::Home => (368, 446),
-        PopupKind::Search => (600, 420),
+        PopupKind::Search => (620, 452),
         PopupKind::Wallpapers => (mon_w, 156),
         PopupKind::Calendar => (284, 276),
         PopupKind::Media => (340, 178),
@@ -137,7 +142,7 @@ pub fn popup_dimensions_ext(
             let extra = if nb_rows > 0 { 26 + nb_rows * 34 } else { 0 };
             (336, (72 + p_rows * 36 + extra + 42).min(468))
         }
-        PopupKind::ControlCenter => (342, 580),
+        PopupKind::ControlCenter => (390, 580),
         PopupKind::Power => (340, 224),
         PopupKind::Tray => (288, 60 + tray_len.clamp(1, 10) as i32 * 38),
         PopupKind::Run => (420, 200),
@@ -214,14 +219,36 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
         }
         PopupKind::Search => {
-            fill_round(14.0, 14.0, (pw - 28) as f32, 38.0, 11.0, 0xFF1A_1B2B);
-            stroke_round(14.0, 14.0, (pw - 28) as f32, 38.0, 11.0, accent, 1.2);
-            draw_icon(13.5, Align::Center, accent, 22.0, 14.0, 24.0, 38.0, "\u{E721}");
+            fill_round(14.0, 12.0, (pw - 28) as f32, 38.0, 11.0, 0xFF1A_1B2B);
+            stroke_round(14.0, 12.0, (pw - 28) as f32, 38.0, 11.0, accent, 1.2);
+            draw_icon(13.5, Align::Center, accent, 22.0, 12.0, 24.0, 38.0, "\u{E721}");
             let disp = if st.search_query.is_empty() { "Search apps, =math, >cmd, !kill, ?web...".to_string() } else { format!("{}|", st.search_query) };
             let dcol = if st.search_query.is_empty() { 0xFF7D_8199 } else { fg };
-            draw_text(12.5, false, Align::Left, dcol, 50.0, 14.0, (pw - 146) as f32, 38.0, &disp);
+            draw_text(12.5, false, Align::Left, dcol, 50.0, 12.0, (pw - 148) as f32, 38.0, &disp);
 
-            let results = filtered_search(st.search_apps, st.search_query);
+            // Category filter pills + A-Z sort toggle (y = 56..80)
+            let mut cx_p = 14.0f32;
+            for (ci, cat) in AppCategory::ALL.iter().enumerate() {
+                let cw_p = match cat {
+                    AppCategory::All => 42.0,
+                    AppCategory::Pinned => 60.0,
+                    AppCategory::Apps => 52.0,
+                    AppCategory::System => 62.0,
+                    AppCategory::Tools => 54.0,
+                };
+                let act = st.search_cat == *cat;
+                let hov = st.hover == (500 + ci as i32);
+                fill_round(cx_p, 56.0, cw_p, 24.0, 7.0, if act { accent } else if hov { 0x2AFF_FFFF } else { 0x16FF_FFFF });
+                draw_text(10.5, act, Align::Center, if act { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, cx_p, 56.0, cw_p, 24.0, cat.label());
+                cx_p += cw_p + 5.0;
+            }
+            let sort_x = (pw - 98) as f32;
+            let sort_hov = st.hover == 510;
+            let sort_lbl = if st.search_sort_az { "Sort: A-Z" } else { "Sort: Cat" };
+            fill_round(sort_x, 56.0, 74.0, 24.0, 7.0, if st.search_sort_az { accent_soft } else if sort_hov { 0x2AFF_FFFF } else { 0x16FF_FFFF });
+            draw_text(10.0, true, Align::Center, if st.search_sort_az { accent } else { fg }, sort_x, 56.0, 74.0, 24.0, sort_lbl);
+
+            let results = filter_and_sort_search(st.search_apps, st.search_query, st.search_cat, st.search_sort_az, st.search_letter);
             let cnt_txt = if results.is_empty() {
                 "0 matches".to_string()
             } else if st.search_query.trim().is_empty() {
@@ -229,21 +256,25 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             } else {
                 format!("{}/{}", st.search_sel.min(results.len() - 1) + 1, results.len())
             };
-            draw_text(10.5, false, Align::Right, 0xFF8C_92AA, (pw - 104) as f32, 14.0, 80.0, 38.0, &cnt_txt);
+            draw_text(10.5, false, Align::Right, 0xFF8C_92AA, (pw - 104) as f32, 12.0, 80.0, 38.0, &cnt_txt);
 
+            let list_w = (pw - 42) as f32;
             if results.is_empty() {
-                draw_text(12.0, false, Align::Left, 0xFFA6_ADC8, 22.0, 74.0, (pw - 44) as f32, 30.0, "No matching apps — try ?web search or >cmd");
+                draw_text(12.0, false, Align::Left, 0xFFA6_ADC8, 22.0, 96.0, list_w - 16.0, 30.0, "No matching apps — try ?web search or >cmd");
             } else {
                 let max_scroll = results.len().saturating_sub(9);
                 let sc = st.search_scroll.min(max_scroll);
                 let act_sel = st.search_sel.min(results.len() - 1);
                 for (vis_i, item) in results.iter().skip(sc).take(9).enumerate() {
                     let abs_i = sc + vis_i;
-                    let ry = 64.0 + (vis_i as f32) * 37.0;
+                    let ry = 88.0 + (vis_i as f32) * 37.0;
                     let sel = abs_i == act_sel;
+                    let hov = st.hover == abs_i as i32;
                     if sel {
-                        fill_round(14.0, ry, (pw - 28) as f32, 33.0, 9.0, accent_soft);
+                        fill_round(14.0, ry, list_w, 33.0, 9.0, accent_soft);
                         fill_round(16.0, ry + 6.0, 3.0, 21.0, 1.5, accent);
+                    } else if hov {
+                        fill_round(14.0, ry, list_w, 33.0, 9.0, 0x16FF_FFFF);
                     }
                     if item.kind == 0 {
                         if let Some(bmp) = st.icons.get_path_icon(&item.target) {
@@ -255,18 +286,36 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         let ico = match item.kind { 1 => "\u{E8EF}", 2 => "\u{E756}", 3 => "\u{E711}", _ => "\u{E774}" };
                         draw_icon(12.5, Align::Center, tert, 20.0, ry, 22.0, 33.0, ico);
                     }
-                    draw_text(12.0, sel, Align::Left, if sel { accent } else { fg }, 48.0, ry, (pw - 126) as f32, 33.0, &item.name);
+                    draw_text(12.0, sel, Align::Left, if sel { accent } else { fg }, 48.0, ry, list_w - 110.0, 33.0, &item.name);
                     if sel {
-                        draw_text(10.5, false, Align::Right, 0xFFA6_ADC8, (pw - 86) as f32, ry, 62.0, 33.0, "Enter ↵");
+                        draw_text(10.0, false, Align::Right, 0xFFA6_ADC8, list_w - 60.0, ry, 62.0, 33.0, "Enter ↵");
+                    } else if st.search_cat == AppCategory::All && item.kind == 0 {
+                        draw_text(9.5, false, Align::Right, 0xFF7D_8199, list_w - 60.0, ry, 62.0, 33.0, item.category.label());
                     }
                 }
-                if results.len() > 9 {
-                    let track_h = 330.0f32;
-                    let thumb_h = ((9.0 / (results.len() as f32)) * track_h).clamp(24.0, track_h);
-                    let frac = (sc as f32) / ((results.len() - 9) as f32);
-                    let thumb_y = 64.0 + frac * (track_h - thumb_h);
-                    fill_round((pw - 8) as f32, 64.0, 3.0, track_h, 1.5, 0x18FF_FFFF);
-                    fill_round((pw - 8) as f32, thumb_y, 3.0, thumb_h, 1.5, accent);
+            }
+
+            // Slim clickable A-Z jump rail on right edge (showing only present letters)
+            let cat_pool = filter_and_sort_search(st.search_apps, st.search_query, st.search_cat, true, None);
+            let letters = available_letters(&cat_pool);
+            let rail_x = (pw - 22) as f32;
+            let rail_top = 88.0f32;
+            let rail_h = 333.0f32;
+            if !letters.is_empty() {
+                let step = (rail_h / letters.len() as f32).clamp(11.0, 22.0);
+                for (li, ch) in letters.iter().enumerate() {
+                    let ly = rail_top + (li as f32) * step;
+                    if ly + step > rail_top + rail_h + 2.0 { break; }
+                    let act = st.search_letter == Some(*ch);
+                    let hov = st.hover == (600 + li as i32);
+                    if act {
+                        fill_round(rail_x, ly, 16.0, step.max(12.0), 4.0, accent);
+                    } else if hov {
+                        fill_round(rail_x, ly, 16.0, step.max(12.0), 4.0, 0x26FF_FFFF);
+                    }
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    draw_text(9.0, act, Align::Center, if act { accent_on } else { 0xFFA6_ADC8 }, rail_x, ly, 16.0, step.max(12.0), s);
                 }
             }
         }
@@ -563,7 +612,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
 
             // Quick-toggle grid (2 rows x 4 cols) — hidden in the output picker tab
             if st.cc_tab == 0 {
-            let qt_w = ((pw - 48) as f32) / 4.0;
+            let qt_w = ((pw - 44) as f32) / 4.0;
             // Caffeine tile label with countdown readout when a timer is running.
             let caffeine_lbl = if st.caffeine_state != 0 {
                 let remaining = if st.caffeine_state == 4 {
@@ -573,20 +622,21 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     if left > 0.0 { Some((left / 60000.0).ceil() as u32) } else { None }
                 };
                 match remaining {
-                    Some(m) if m > 0 => format!("Caffeine {m}m"),
+                    Some(m) if m > 0 => format!("Caff {m}m"),
                     Some(_) => "Caffeine".to_string(),
-                    None => "Caffeine ∞".to_string(),
+                    None => "Caff ∞".to_string(),
                 }
             } else { "Caffeine".to_string() };
+            let bt_lit = st.bt_radio_on || st.bt_connected_cnt > 0;
             let qt_toggles = [
                 ("\u{E701}", "Wi-Fi", st.wifi_radio_on, 101),
-                ("\u{E702}", "Bluetooth", st.bt_radio_on, 102),
+                ("\u{E702}", "Bluetooth", bt_lit, 102),
                 ("\u{E797}", "Airplane", st.airplane_mode, 103),
-                ("\u{E774}", caffeine_lbl.as_str(), st.caffeine_state != 0, 104),
-                ("\u{E74F}", "Do Not Disturb", st.dnd_enabled, 105),
-                ("\u{E708}", "Eye Care", st.eye_warm, 106),
-                ("\u{E7E7}", "Power Mode", true, 107),
-                ("\u{E790}", "Theme", true, 108),
+                ("\u{E823}", caffeine_lbl.as_str(), st.caffeine_state != 0, 104),
+                ("\u{E708}", "DND", st.dnd_enabled, 105),
+                ("\u{E706}", "Eye Care", st.eye_warm, 106),
+                ("\u{E945}", if st.high_perf { "Perf" } else { "Balanced" }, st.high_perf, 107),
+                ("\u{E790}", "Theme", false, 108),
             ];
             for (ti, (ico, lbl, active, hov_base)) in qt_toggles.iter().enumerate() {
                 let tx = 16.0 + ((ti % 4) as f32) * (qt_w + 4.0);
@@ -594,34 +644,43 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 let hov = st.hover == *hov_base as i32;
                 let on = *active;
                 fill_round(tx, ty, qt_w, qt_h, 10.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(12.5, Align::Left, if on { accent_on } else if hov { accent } else { fg }, tx + 8.0, ty, 20.0, 20.0, ico);
-                draw_text(10.5, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, tx + 32.0, ty, qt_w - 40.0, 20.0, lbl);
+                draw_icon(12.5, Align::Center, if on { accent_on } else if hov { accent } else { fg }, tx + 6.0, ty, 18.0, qt_h, ico);
+                draw_text(10.0, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFD0_D5E6 }, tx + 26.0, ty, qt_w - 30.0, qt_h, lbl);
             }
             }
 
             // Volume slider (cc_tab 0) / Output Device Picker (cc_tab 1)
-            let sw = (pw - 56) as f32;
+            let sw = (pw - 32) as f32;
             let pwf = pw as f32;
             if st.cc_tab == 1 {
-                // <- Back header + inline output device list.
+                // <- Back header + inline output device list + BT mismatch banner.
                 let back_hov = st.hover == 149;
-                fill_round(16.0, 12.0, 76.0, 22.0, 8.0, if back_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(11.5, Align::Center, if back_hov { accent_on } else { fg }, 20.0, 12.0, 14.0, 14.0, "\u{E72B}");
-                draw_text(10.5, true, Align::Left, if back_hov { accent_on } else { fg }, 38.0, 12.0, 60.0, 22.0, "Back");
-                draw_text(13.5, true, Align::Left, accent, 112.0, 12.0, 220.0, 22.0, "Output Device");
+                fill_round(16.0, 12.0, 76.0, 24.0, 8.0, if back_hov { accent } else { 0x18FF_FFFF });
+                draw_icon(11.5, Align::Center, if back_hov { accent_on } else { fg }, 20.0, 12.0, 14.0, 24.0, "\u{E72B}");
+                draw_text(10.5, true, Align::Left, if back_hov { accent_on } else { fg }, 38.0, 12.0, 50.0, 24.0, "Back");
+                draw_text(13.5, true, Align::Left, accent, 104.0, 12.0, 190.0, 24.0, "Output Device");
+                let ref_hov = st.hover == 148;
+                fill_round(pwf - 76.0, 12.0, 60.0, 24.0, 8.0, if ref_hov { accent_soft } else { 0x18FF_FFFF });
+                draw_text(10.0, false, Align::Center, if ref_hov { accent } else { fg }, pwf - 76.0, 12.0, 60.0, 24.0, "Refresh");
+                let mut list_top = 52.0f32;
+                if st.bt_mismatch {
+                    fill_round(16.0, 46.0, (pw - 32) as f32, 26.0, 8.0, 0x33F9_E2AF);
+                    draw_text(10.0, true, Align::Left, 0xFFF9_E2AF, 24.0, 46.0, (pw - 48) as f32, 26.0, "Bluetooth connected — click below to switch audio");
+                    list_top = 80.0;
+                }
                 let devs = st.output_devices;
                 if devs.is_empty() {
-                    draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 56.0, (pw - 32) as f32, 22.0, "No output devices found");
+                    draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, list_top + 4.0, (pw - 32) as f32, 22.0, "No output devices found");
                 } else {
                     for (di, (_id, name, is_default)) in devs.iter().enumerate() {
-                        let ry = 52.0 + (di as f32) * 46.0;
+                        let ry = list_top + (di as f32) * 42.0;
                         if ry + 34.0 > (ph as f32 - 10.0) { break; }
                         let hov = st.hover == 150 + di as i32;
                         let on = *is_default;
                         fill_round(16.0, ry, (pw - 32) as f32, 34.0, 8.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                        draw_icon(12.5, Align::Center, if on { accent_on } else if hov { fg } else { sec }, 22.0, ry, 24.0, 34.0, "\u{E71A}");
-                        draw_text(10.5, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, 52.0, ry + 2.0, (pw - 100) as f32, 20.0, name);
-                        if on { fill_circle(pwf - 24.0, ry + 17.0, 6.0, accent_on); }
+                        draw_icon(12.5, Align::Center, if on { accent_on } else if hov { fg } else { sec }, 22.0, ry, 24.0, 34.0, "\u{E7F5}");
+                        draw_text(10.5, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFD0_D5E6 }, 52.0, ry, (pw - 96) as f32, 34.0, name);
+                        if on { fill_circle(pwf - 28.0, ry + 17.0, 5.0, accent_on); }
                     }
                 }
             } else {
@@ -657,30 +716,28 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
 
             let qol_y = qt_start_y + 2.0 * (qt_h + 8.0) + 120.0;
-            // QoL chips row — hidden in the output picker tab
+            // QoL chips row (1x4, no duplicates with the 2x4 toggle grid) — hidden on picker tab
             if st.cc_tab == 0 {
-                let qol_w = ((pw - 48) as f32) / 3.0;
+                let qol_w = ((pw - 44) as f32) / 4.0;
                 let qol_items = [
-                    ("\u{E74F}", "Mic Mute", st.mic_muted, 201),
-                    ("\u{E7E7}", "Power Mode", true, 202),
-                    ("\u{E7F4}", "Display", true, 203),
+                    (if st.mic_muted { "\u{E74F}" } else { "\u{E720}" }, "Mic Mute", st.mic_muted, 201),
+                    ("\u{E7F4}", "Display", false, 203),
                     ("\u{E71A}", "Screenshot", false, 204),
                     ("\u{E762}", "Run", false, 205),
-                    ("\u{E790}", "Theme", false, 206),
                 ];
                 for (qi, (ico, lbl, active, hov_base)) in qol_items.iter().enumerate() {
-                    let tx = 16.0 + ((qi % 3) as f32) * (qol_w + 4.0);
-                    let ty = qol_y + ((qi / 3) as f32) * 34.0;
+                    let tx = 16.0 + (qi as f32) * (qol_w + 4.0);
+                    let ty = qol_y;
                     let hov = st.hover == *hov_base as i32;
                     let on = *active;
-                    fill_round(tx, ty, qol_w, 28.0, 8.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                    draw_icon(11.0, Align::Left, if on { accent_on } else if hov { accent } else { fg }, tx + 8.0, ty, 16.0, 16.0, ico);
-                    draw_text(10.0, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, tx + 28.0, ty, qol_w - 40.0, 16.0, lbl);
+                    fill_round(tx, ty, qol_w, 30.0, 8.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                    draw_icon(11.0, Align::Center, if on { accent_on } else if hov { accent } else { fg }, tx + 6.0, ty, 16.0, 30.0, ico);
+                    draw_text(10.0, on || hov, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFD0_D5E6 }, tx + 25.0, ty, qol_w - 29.0, 30.0, lbl);
                 }
             }
 
             // SMTC Media Card (cc_tab 0)
-            let smtc_y = qol_y + 2.0 * 34.0 + 16.0;
+            let smtc_y = qol_y + 44.0;
             if st.cc_tab == 0 {
                 fill_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x18FF_FFFF);
                 stroke_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x26FF_FFFF, 0.8);
@@ -729,9 +786,9 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     let sx = 16.0 + (si as f32) * (sw3 + 4.0);
                     let hov = st.hover == *hov_base as i32;
                     fill_round(sx, stats_y, sw3, 32.0, 8.0, if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                    draw_icon(12.0, Align::Left, fg, sx + 8.0, stats_y + 8.0, 16.0, 16.0, ico);
-                    draw_text(10.5, true, Align::Left, fg, sx + 28.0, stats_y + 6.0, sw3 - 40.0, 18.0, lbl);
-                    draw_text(10.5, false, Align::Right, accent_on, sx + 4.0, stats_y + 6.0, sw3 - 12.0, 18.0, &format!("{}%", val));
+                    draw_icon(12.0, Align::Center, sec, sx + 6.0, stats_y, 18.0, 32.0, ico);
+                    draw_text(10.5, true, Align::Left, fg, sx + 26.0, stats_y, sw3 - 64.0, 32.0, lbl);
+                    draw_text(10.5, true, Align::Right, accent, sx + 4.0, stats_y, sw3 - 12.0, 32.0, &format!("{}%", val));
                 }
 
                 // Bottom row: quick actions — tab 0 only.

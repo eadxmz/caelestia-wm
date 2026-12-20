@@ -42,10 +42,10 @@ use hooks::{
     ALT_SPACE_PRESSED,
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
-use audio::{audio_backend, list_output_devices, set_default_output};
-use radios::{bt_forget, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_begin, forget_confirm, is_forget_pending, snapshot, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, ForgetKind};
+use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output};
+use radios::{bt_forget, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_begin, forget_confirm, is_forget_pending, reset_pending_flags, snapshot, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, ForgetKind};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
-use sys::{activate_tray_item, apply_wallpaper, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filtered_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
+use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
 use tray_menu::{arm_menu_popup_hook, disarm_menu_popup_hook, read_menu_items, set_tray_menu_open, MenuItemInfo, MenuItemType};
 use win32::*;
 use wm::{Dir, DockAppInfo, SplitAxis, WmAction, WmEngine, WM_SELF_MOVING, WS_COUNT};
@@ -316,6 +316,7 @@ struct AppCtx {
     mic_muted: bool,
     cc_tab: u8, // 0=Quick toggles, 1=Audio output picker
     output_devices: Vec<(String, String, bool)>, // (id, friendly_name, is_default) for cc_tab 1
+    bt_mismatch: bool,
     airplane_pending: bool,
 
     // Popup state machine: Hidden -> Opening(t) -> Open -> Closing(t) -> Hidden
@@ -333,6 +334,9 @@ struct AppCtx {
     search_apps: Vec<AppEntry>,
     search_sel: usize,
     search_scroll: usize,
+    search_cat: AppCategory,
+    search_sort_az: bool,
+    search_letter: Option<char>,
     run_query: String,
     run_mru: Vec<String>,
     run_error: String,
@@ -489,15 +493,14 @@ fn update_metrics(c: &mut AppCtx) {
     c.high_perf = is_high_perf_plan();
 }
 
+fn refresh_bt_mismatch(c: &mut AppCtx) {
+    let connected: Vec<String> = c.bt_devs.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
+    c.bt_mismatch = bt_connected_but_not_default_from_lists(&c.output_devices, &connected);
+}
+
 fn update_net_bt(c: &mut AppCtx) {
-    let (wr_on, bt_on, ssid, sig, nets, bts, _nearby) = snapshot();
-    c.wifi_radio_on = wr_on;
-    c.bt_radio_on = bt_on;
-    c.wifi_connected = nets.iter().any(|n| n.connected);
-    c.wifi_ssid = ssid;
-    c.wifi_sig = sig;
-    c.wifi_nets = nets;
-    c.bt_devs = bts;
+    let _ = c;
+    spawn_snapshot_refresh(false);
 }
 
 fn dock_reserve_left(_c: &AppCtx) -> i32 {
@@ -865,6 +868,9 @@ fn render_popup() {
             search_apps: &c.search_apps,
             search_sel: c.search_sel,
             search_scroll: c.search_scroll,
+            search_cat: c.search_cat,
+            search_sort_az: c.search_sort_az,
+            search_letter: c.search_letter,
             run_query: &c.run_query,
             run_error: &c.run_error,
             run_mru: &c.run_mru,
@@ -910,6 +916,8 @@ fn render_popup() {
             power_mode: c.power_mode,
             mic_muted: c.mic_muted,
             cc_tab: c.cc_tab,
+            bt_connected_cnt: c.bt_devs.iter().filter(|d| d.connected).count(),
+            bt_mismatch: c.bt_mismatch,
             output_devices: &c.output_devices,
             icons: &mut c.icons,
         },
@@ -943,9 +951,8 @@ fn finish_close_popup(c: &mut AppCtx) {
     if !pop.is_null() {
         unsafe {
             let _ = KillTimer(pop, TIMER_OUTSIDE_CLICK);
-            // Clear backbuffer and stop animations before hiding to prevent
-            // shell-menu close double-flash (stale backbuffer retention).
-            c.pop_surf.release_backing();
+            // Keep the D2D/DComp popup surface warm across toggles to avoid the
+            // ~1s cold swapchain reallocation stall on Intel HD 4400.
             let _ = ShowWindow(pop, SW_HIDE);
         }
     }
@@ -1086,12 +1093,12 @@ fn open_popup(kind: PopupKind, anchor_override: Option<bar_ui::RectF>) {
             }
         }
         PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::ControlCenter => {
-            c.net_status.clear();
-            update_net_bt(c);
-            // Enumerate output devices only when the picker tab is open (cc_tab == 1),
-            // never on every render pass.
+            // Serve cached state immediately (0 ms open) and refresh asynchronously
+            // on a worker thread so CC never stalls on wlanapi/BT/COM calls.
+            spawn_snapshot_refresh(kind == PopupKind::Bluetooth);
             if c.cc_tab == 1 {
                 c.output_devices = list_output_devices();
+                refresh_bt_mismatch(c);
             }
         }
         PopupKind::Tray => refresh_tray_items(&mut c.tray_items),
@@ -2166,11 +2173,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_POWERBROADCAST => {
             if w_param == PBT_APMRESUMEAUTOMATIC as usize {
-                // Wake from sleep: rate-limited SMTC rescan and audio re-read.
+                // Wake from sleep: clear stale radio pending flags, refresh SMTC & audio.
+                reset_pending_flags();
                 c.media = get_media_snapshot();
                 let (vp, vm) = audio_backend().read();
                 c.vol_pct = vp;
                 c.vol_muted = vm;
+                spawn_snapshot_refresh(false);
                 render_bar();
                 if matches!(c.popup, PopupKind::Media | PopupKind::ControlCenter) {
                     render_popup();
@@ -2495,11 +2504,42 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
             -1
         }
         PopupKind::Search => {
-            let cnt = filtered_search(&c.search_apps, &c.search_query).len();
+            // Category pills (hover ids 500..504) & Sort toggle (510) at y = 56..80
+            if fy >= 56.0 && fy <= 80.0 {
+                let mut cx_p = 14.0f32;
+                for (ci, cat) in AppCategory::ALL.iter().enumerate() {
+                    let cw_p = match cat {
+                        AppCategory::All => 42.0,
+                        AppCategory::Pinned => 60.0,
+                        AppCategory::Apps => 52.0,
+                        AppCategory::System => 62.0,
+                        AppCategory::Tools => 54.0,
+                    };
+                    if fx >= cx_p && fx <= cx_p + cw_p { return 500 + ci as i32; }
+                    cx_p += cw_p + 5.0;
+                }
+                let sort_x = (pw - 98) as f32;
+                if fx >= sort_x && fx <= sort_x + 74.0 { return 510; }
+                return -1;
+            }
+            // A-Z jump rail on right edge (hover ids 600+)
+            if fx >= (pw - 24) as f32 && fy >= 88.0 && fy <= 421.0 {
+                let cat_pool = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, true, None);
+                let letters = available_letters(&cat_pool);
+                if !letters.is_empty() {
+                    let step = (333.0f32 / letters.len() as f32).clamp(11.0, 22.0);
+                    let li = ((fy - 88.0) / step).floor() as i32;
+                    if li >= 0 && (li as usize) < letters.len() {
+                        return 600 + li;
+                    }
+                }
+                return -1;
+            }
+            let cnt = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, c.search_sort_az, c.search_letter).len();
             let sc = c.search_scroll.min(cnt.saturating_sub(9));
             for ri in 0..cnt.saturating_sub(sc).min(9) {
-                let ry = 64.0 + (ri as f32) * 37.0;
-                if fx >= 14.0 && fx <= (pw - 14) as f32 && fy >= ry && fy <= ry + 33.0 { return (sc + ri) as i32; }
+                let ry = 88.0 + (ri as f32) * 37.0;
+                if fx >= 14.0 && fx <= (pw - 28) as f32 && fy >= ry && fy <= ry + 33.0 { return (sc + ri) as i32; }
             }
             -1
         }
@@ -2575,12 +2615,14 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
         }
         PopupKind::ControlCenter => {
             let epw = ((pw - 48) as f32) / 4.0;
-            let qtw = ((pw - 48) as f32) / 4.0;
+            let qtw = ((pw - 44) as f32) / 4.0;
             if c.cc_tab == 1 {
-                // Output Device Picker: <- Back header + device rows.
-                if fy >= 12.0 && fy <= 34.0 && fx >= 16.0 && fx <= 92.0 { return 149; }
+                // Output Device Picker: <- Back (149), Refresh (148), device rows (150+).
+                if fy >= 12.0 && fy <= 36.0 && fx >= 16.0 && fx <= 92.0 { return 149; }
+                if fy >= 12.0 && fy <= 36.0 && fx >= (pw - 76) as f32 && fx <= (pw - 16) as f32 { return 148; }
+                let list_top = if c.bt_mismatch { 80.0 } else { 52.0 };
                 for di in 0..c.output_devices.len() {
-                    let ry = 52.0 + (di as f32) * 46.0;
+                    let ry = list_top + (di as f32) * 42.0;
                     if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= ry && fy <= ry + 34.0 { return 150 + di as i32; }
                 }
             } else {
@@ -2595,19 +2637,17 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
                     if fx >= tx && fx <= tx + qtw && fy >= ty && fy <= ty + 36.0 { return 101 + ti; }
                 }
                 // Volume mute icon (hover id 109).
-                if fx >= 16.0 && fx <= 38.0 && fy >= 202.0 && fy <= 222.0 { return 109; }
-                // Output Device Picker chevron.
-                if fx >= (pw - 36) as f32 && fx <= (pw - 16) as f32 && fy >= 202.0 && fy <= 222.0 { return 100; }
-            }
-            // QoL chips row (hover ids 201-206), matching the drawn rects.
-            if c.cc_tab == 0 {
-                let qol_w = ((pw - 48) as f32) / 3.0;
+                if fx >= 16.0 && fx <= 38.0 && fy >= 200.0 && fy <= 224.0 { return 109; }
+                // Output Device Picker chevron (hover id 100).
+                if fx >= (pw - 40) as f32 && fx <= (pw - 12) as f32 && fy >= 198.0 && fy <= 226.0 { return 100; }
+                // QoL chips row (1x4, no duplicates): 201=Mic Mute, 203=Display, 204=Screenshot, 205=Run
+                let qol_w = ((pw - 44) as f32) / 4.0;
                 let qol_y = 304.0;
-                for qi in 0..6 {
-                    let tx = 16.0 + ((qi % 3) as f32) * (qol_w + 4.0);
-                    let ty = qol_y + ((qi / 3) as f32) * 34.0;
-                    if fx >= tx && fx <= tx + qol_w && fy >= ty && fy <= ty + 28.0 {
-                        return 201 + qi as i32;
+                let qol_ids = [201, 203, 204, 205];
+                if fy >= qol_y && fy <= qol_y + 30.0 {
+                    for (qi, &id) in qol_ids.iter().enumerate() {
+                        let tx = 16.0 + (qi as f32) * (qol_w + 4.0);
+                        if fx >= tx && fx <= tx + qol_w { return id; }
                     }
                 }
             }
@@ -2721,11 +2761,33 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     else if h >= 10 && h <= 13 { close_popup(); execute_home_action(h); }
                 }
                 PopupKind::Search => {
-                    let res = filtered_search(&c.search_apps, &c.search_query);
-                    if h >= 0 && (h as usize) < res.len() {
-                        let s = res[h as usize].clone();
-                        close_popup();
-                        if s.target == "RUN_DIALOG" { open_run_dialog(); } else { execute_search_item(&s); }
+                    if (500..505).contains(&h) {
+                        c.search_cat = AppCategory::ALL[(h - 500) as usize];
+                        c.search_letter = None;
+                        c.search_sel = 0;
+                        c.search_scroll = 0;
+                        render_popup();
+                    } else if h == 510 {
+                        c.search_sort_az = !c.search_sort_az;
+                        c.search_sel = 0;
+                        c.search_scroll = 0;
+                        render_popup();
+                    } else if h >= 600 {
+                        let cat_pool = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, true, None);
+                        let letters = available_letters(&cat_pool);
+                        if let Some(&ch) = letters.get((h - 600) as usize) {
+                            c.search_letter = if c.search_letter == Some(ch) { None } else { Some(ch) };
+                            c.search_sel = 0;
+                            c.search_scroll = 0;
+                            render_popup();
+                        }
+                    } else {
+                        let res = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, c.search_sort_az, c.search_letter);
+                        if h >= 0 && (h as usize) < res.len() {
+                            let s = res[h as usize].clone();
+                            close_popup();
+                            if s.target == "RUN_DIALOG" { open_run_dialog(); } else { execute_search_item(&s); }
+                        }
                     }
                 }
                 PopupKind::Wallpapers => {
@@ -3008,6 +3070,18 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             audio_backend().rebind_endpoint();
                             c.cc_tab = 1;
                             c.output_devices = list_output_devices();
+                            refresh_bt_mismatch(c);
+                            let (vp, vm) = audio_backend().read();
+                            c.vol_pct = vp;
+                            c.vol_muted = vm;
+                            render_bar();
+                            render_popup();
+                        }
+                        // Picker Refresh button.
+                        148 => {
+                            audio_backend().rebind_endpoint();
+                            c.output_devices = list_output_devices();
+                            refresh_bt_mismatch(c);
                             let (vp, vm) = audio_backend().read();
                             c.vol_pct = vp;
                             c.vol_muted = vm;
@@ -3022,6 +3096,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             if let Some((dev_id, _, _)) = c.output_devices.get(idx) {
                                 if set_default_output(dev_id) {
                                     c.output_devices = list_output_devices();
+                                    refresh_bt_mismatch(c);
                                     let (vp, vm) = audio_backend().read();
                                     c.vol_pct = vp;
                                     c.vol_muted = vm;
@@ -3151,7 +3226,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     refresh_hires_timer(c);
                 }
             } else if c.popup == PopupKind::Search {
-                let res = filtered_search(&c.search_apps, &c.search_query);
+                let res = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, c.search_sort_az, c.search_letter);
                 if !res.is_empty() {
                     if delta > 0 { c.search_sel = c.search_sel.saturating_sub(1); } else { c.search_sel = (c.search_sel + 1).min(res.len() - 1); }
                     if c.search_sel < c.search_scroll { c.search_scroll = c.search_sel; } else if c.search_sel >= c.search_scroll + 9 { c.search_scroll = c.search_sel - 8; }
@@ -3242,7 +3317,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                 return 0;
             }
             if c.popup == PopupKind::Search {
-                let res = filtered_search(&c.search_apps, &c.search_query);
+                let res = filter_and_sort_search(&c.search_apps, &c.search_query, c.search_cat, c.search_sort_az, c.search_letter);
                 let sync = |c: &mut AppCtx, len: usize| {
                     if len == 0 { c.search_sel = 0; c.search_scroll = 0; return; }
                     c.search_sel = c.search_sel.min(len - 1);
@@ -3251,10 +3326,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                 match vk {
                     0x28 if !res.is_empty() => { c.search_sel = (c.search_sel + 1) % res.len(); sync(c, res.len()); render_popup(); }
                     0x26 if !res.is_empty() => { c.search_sel = if c.search_sel == 0 { res.len() - 1 } else { c.search_sel - 1 }; sync(c, res.len()); render_popup(); }
-                    0x09 if !res.is_empty() => {
-                        let rev = GetAsyncKeyState(0x10) < 0;
-                        c.search_sel = if rev { if c.search_sel == 0 { res.len() - 1 } else { c.search_sel - 1 } } else { (c.search_sel + 1) % res.len() };
-                        sync(c, res.len());
+                    0x09 => {
+                        // Tab cycles Search category filter without dismissing or dropping focus.
+                        c.search_cat = c.search_cat.next();
+                        c.search_letter = None;
+                        c.search_sel = 0;
+                        c.search_scroll = 0;
                         render_popup();
                     }
                     0x22 if !res.is_empty() => { c.search_sel = (c.search_sel + 9).min(res.len() - 1); sync(c, res.len()); render_popup(); }
@@ -3265,6 +3342,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         if s.target == "RUN_DIALOG" { open_run_dialog(); } else { execute_search_item(&s); }
                     }
                     0x08 if !c.search_query.is_empty() => { if GetAsyncKeyState(0x11) < 0 { c.search_query.clear(); } else { c.search_query.pop(); } c.search_sel = 0; c.search_scroll = 0; render_popup(); }
+                    0x2E => { c.search_query.clear(); c.search_letter = None; c.search_sel = 0; c.search_scroll = 0; render_popup(); }
                     _ => {}
                 }
             }
@@ -3338,7 +3416,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
             0
         }
         WM_KILLFOCUS => {
-            if (matches!(c.popup, PopupKind::Search | PopupKind::Wallpapers) || (c.popup == PopupKind::Wifi && c.wifi_auth_ssid.is_some())) && (qpc_now_ms() - c.popup_focus_open_ms > 220.0) {
+            // Do NOT dismiss Search on transient WM_KILLFOCUS caused by background
+            // tabs reloading/updating titles; Search closes only on Esc, Enter,
+            // Alt+Space toggle, or a real mouse click strictly outside popup_rect.
+            if (c.popup == PopupKind::Wallpapers || (c.popup == PopupKind::Wifi && c.wifi_auth_ssid.is_some())) && (qpc_now_ms() - c.popup_focus_open_ms > 220.0) {
                 close_popup();
             }
             0
@@ -3724,6 +3805,7 @@ fn main() {
             mic_muted: false,
             cc_tab: 0,
             output_devices: Vec::new(),
+            bt_mismatch: false,
             airplane_pending: false,
             net_status: String::new(), last_net_gen: 0, last_drag_end_hwnd: 0, last_drag_end_ms: 0.0, tray_items: Vec::new(),
             tray_menu_items: Vec::new(), tray_menu_target: None,
@@ -3731,7 +3813,7 @@ fn main() {
             popup_anchor: bar_ui::RectF { x: 8.0, y: 0.0, w: 34.0, h: 34.0 },
             popup_state: PopupState::Hidden, popup_gen: 0, popup_w: 300, popup_h: 300,
             popup_hover: -1, popup_focus_open_ms: 0.0, slider_drag: 0,
-            search_query: String::new(), search_apps: Vec::new(), search_sel: 0, search_scroll: 0,
+            search_query: String::new(), search_apps: Vec::new(), search_sel: 0, search_scroll: 0, search_cat: AppCategory::All, search_sort_az: false, search_letter: None,
             run_query: String::new(), run_mru: Vec::new(), run_error: String::new(), run_cursor: 0,
             wallpapers: Vec::new(), wp_thumbs: HashMap::new(), wp_sel: 0,
             wp_scroll_cur: 0.0, wp_scroll_target: 0.0, wp_scroll_start: 0.0, wp_scroll_ms: 0.0, wp_loading: false,
@@ -3795,7 +3877,7 @@ fn main() {
 
         let _ = SetTimer(h_main, TIMER_FAST_CLOCK, 1000, null_mut());
         let _ = SetTimer(h_main, TIMER_METRICS, 3000, null_mut());
-        let _ = SetTimer(h_main, TIMER_NET_SLOW, 10000, null_mut());
+        let _ = SetTimer(h_main, TIMER_NET_SLOW, 30000, null_mut());
         let _ = SetTimer(h_main, TIMER_HIDE_TRAY, 1500, null_mut());
         let _ = SetTimer(h_main, TIMER_STARTUP_DEFER, 1800, null_mut());
 

@@ -1186,11 +1186,140 @@ pub fn refresh_tray_items(items: &mut Vec<TrayItem>) {
 // ============================================================
 // App Indexer & Math Search
 // ============================================================
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum AppCategory {
+    All,
+    Pinned,
+    Apps,
+    System,
+    Tools,
+}
+
+impl AppCategory {
+    pub const ALL: [AppCategory; 5] = [
+        AppCategory::All,
+        AppCategory::Pinned,
+        AppCategory::Apps,
+        AppCategory::System,
+        AppCategory::Tools,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AppCategory::All => "All",
+            AppCategory::Pinned => "Pinned",
+            AppCategory::Apps => "Apps",
+            AppCategory::System => "System",
+            AppCategory::Tools => "Tools",
+        }
+    }
+
+    pub fn next(self) -> AppCategory {
+        match self {
+            AppCategory::All => AppCategory::Pinned,
+            AppCategory::Pinned => AppCategory::Apps,
+            AppCategory::Apps => AppCategory::System,
+            AppCategory::System => AppCategory::Tools,
+            AppCategory::Tools => AppCategory::All,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppEntry {
     pub name: String,
     pub target: String,
     pub kind: u8, // 0=app, 1=math, 2=cmd, 3=kill, 4=web
+    pub category: AppCategory,
+}
+
+/// Pure classifier mapping a launcher entry to Apps / System / Tools / Pinned.
+pub fn classify_app_category(name: &str, target: &str, is_pinned: bool) -> AppCategory {
+    if is_pinned {
+        return AppCategory::Pinned;
+    }
+    let nl = name.to_ascii_lowercase();
+    let tl = target.to_ascii_lowercase();
+    if tl == "run_dialog"
+        || tl.starts_with("ms-settings:")
+        || tl.ends_with("winver.exe")
+        || tl.ends_with("control.exe")
+        || tl.ends_with("regedit.exe")
+        || tl.ends_with("taskmgr.exe")
+        || tl.ends_with(".msc")
+        || nl.contains("settings")
+        || nl.contains("control panel")
+        || nl.contains("administrative tools")
+        || nl.contains("device manager")
+        || nl.contains("registry editor")
+        || nl.contains("task manager")
+        || nl.contains("disk cleanup")
+        || nl.contains("system information")
+        || nl.contains("about windows")
+        || nl.contains("services")
+        || nl.contains("event viewer")
+        || nl.contains("resource monitor")
+        || nl.contains("windows defender")
+        || nl.contains("windows security")
+    {
+        return AppCategory::System;
+    }
+    if tl.ends_with("cmd.exe")
+        || tl.ends_with("powershell.exe")
+        || tl.ends_with("pwsh.exe")
+        || tl.contains("\\scoop\\shims\\")
+        || nl.contains("command prompt")
+        || nl.contains("powershell")
+        || nl.contains("terminal")
+        || nl.contains("7-zip")
+        || nl.contains("git bash")
+        || nl.contains("character map")
+        || nl.contains("snipping tool")
+        || nl.contains("calculator")
+        || nl.contains("notepad")
+        || nl.contains("paint")
+    {
+        return AppCategory::Tools;
+    }
+    AppCategory::Apps
+}
+
+/// Pure deduplicator: collapses entries with identical normalized display name
+/// OR canonical target path/AUMID, preferring earlier (primary exe/shortcut) entries.
+pub fn dedup_app_entries(entries: Vec<AppEntry>) -> Vec<AppEntry> {
+    let mut seen_names = std::collections::HashSet::<String>::new();
+    let mut seen_targets = std::collections::HashSet::<String>::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let name_key: String = e.name.trim().to_ascii_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+        let name_key = name_key.split_whitespace().collect::<Vec<_>>().join(" ");
+        let target_key = e.target.trim().to_ascii_lowercase();
+        if name_key.is_empty() || target_key.is_empty() { continue; }
+        if seen_targets.contains(&target_key) || seen_names.contains(&name_key) {
+            continue;
+        }
+        seen_names.insert(name_key);
+        seen_targets.insert(target_key);
+        out.push(e);
+    }
+    out
+}
+
+/// Pure helper: return the sorted bucket letter (`'#'` or `'A'..='Z'`) for an app name.
+pub fn entry_bucket_letter(name: &str) -> char {
+    match name.trim().chars().next() {
+        Some(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase(),
+        _ => '#',
+    }
+}
+
+/// Pure helper: sorted list of distinct bucket letters present in `apps`.
+pub fn available_letters(apps: &[AppEntry]) -> Vec<char> {
+    let mut seen = std::collections::BTreeSet::<char>::new();
+    for a in apps {
+        seen.insert(entry_bucket_letter(&a.name));
+    }
+    seen.into_iter().collect()
 }
 
 fn apps_cache_path() -> PathBuf {
@@ -1273,23 +1402,18 @@ pub fn spawn_apps_cache_refresh() {
 
 pub fn index_apps() -> Vec<AppEntry> {
     let mut items = Vec::new();
-    let mut seen = HashMap::<String, bool>::new();
-    let mut add = |name: &str, target: &str| {
+    let mut add = |name: &str, target: &str, pinned: bool| {
         let clean = name.trim();
         let target_clean = target.trim();
-        // Dedup by canonical target path (normalized lowercase) so the same
-        // executable appears once even if discovered via .lnk, shim, or AppID.
-        let key = target_clean.to_ascii_lowercase();
-        if !clean.is_empty() && !target_clean.is_empty() && !seen.contains_key(&key) {
-            seen.insert(key, true);
-            items.push(AppEntry { name: clean.to_string(), target: target_clean.to_string(), kind: 0 });
+        if !clean.is_empty() && !target_clean.is_empty() {
+            let category = classify_app_category(clean, target_clean, pinned);
+            items.push(AppEntry { name: clean.to_string(), target: target_clean.to_string(), kind: 0, category });
         }
     };
 
-    add("Alacritty", r"C:\Program Files\Alacritty\alacritty.exe");
-    add("Files", &resolve_files_app());
-    add("Zen Browser", r"C:\Program Files\Zen Browser\zen.exe");
-    let core_len = 3usize;
+    add("Alacritty", r"C:\Program Files\Alacritty\alacritty.exe", true);
+    add("Files", &resolve_files_app(), true);
+    add("Zen Browser", r"C:\Program Files\Zen Browser\zen.exe", true);
 
     let mut found = Vec::new();
     found.push(("Run".to_string(), "RUN_DIALOG".to_string()));
@@ -1370,7 +1494,7 @@ pub fn index_apps() -> Vec<AppEntry> {
             }
         }
     }
-    for (n, t) in found { add(&n, &t); }
+    for (n, t) in found { add(&n, &t, false); }
 
     if let Ok(raw) = fs::read_to_string(apps_cache_path()) {
         for line in raw.lines() {
@@ -1378,13 +1502,15 @@ pub fn index_apps() -> Vec<AppEntry> {
             if let Some((nm, aid)) = clean_line.split_once('\t') {
                 let nl = nm.to_ascii_lowercase();
                 if !nl.contains("uninstall") && !nl.contains("readme") && !nl.ends_with(" help") {
-                    add(nm.trim(), &format!("shell:AppsFolder\\{}", aid.trim()));
+                    add(nm.trim(), &format!("shell:AppsFolder\\{}", aid.trim()), false);
                 }
             }
         }
     }
-    if items.len() > core_len {
-        items[core_len..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    let mut items = dedup_app_entries(items);
+    let pin_cnt = items.iter().take_while(|e| e.category == AppCategory::Pinned).count();
+    if items.len() > pin_cnt {
+        items[pin_cnt..].sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     items
 }
@@ -1452,6 +1578,16 @@ pub fn eval_math(expr: &str) -> Option<f64> {
 }
 
 pub fn filtered_search(apps: &[AppEntry], query: &str) -> Vec<AppEntry> {
+    filter_and_sort_search(apps, query, AppCategory::All, false, None)
+}
+
+pub fn filter_and_sort_search(
+    apps: &[AppEntry],
+    query: &str,
+    category: AppCategory,
+    sort_az: bool,
+    letter: Option<char>,
+) -> Vec<AppEntry> {
     let q = query.trim();
     if let Some(expr) = q.strip_prefix('=') {
         let e = expr.trim();
@@ -1459,25 +1595,33 @@ pub fn filtered_search(apps: &[AppEntry], query: &str) -> Vec<AppEntry> {
         else if let Some(v) = eval_math(e) {
             if (v - v.round()).abs() < 1e-9 { format!("= {}", v.round() as i64) } else { format!("= {:.4}", v) }
         } else { "Invalid expression".to_string() };
-        return vec![AppEntry { name: res, target: e.to_string(), kind: 1 }];
+        return vec![AppEntry { name: res, target: e.to_string(), kind: 1, category: AppCategory::Tools }];
     }
     if let Some(cmd) = q.strip_prefix('>') {
         let cstr = cmd.trim();
-        return vec![AppEntry { name: format!("Run in Terminal: {}", if cstr.is_empty() { "..." } else { cstr }), target: cstr.to_string(), kind: 2 }];
+        return vec![AppEntry { name: format!("Run in Terminal: {}", if cstr.is_empty() { "..." } else { cstr }), target: cstr.to_string(), kind: 2, category: AppCategory::Tools }];
     }
     if let Some(k) = q.strip_prefix('!') {
         let kstr = k.trim();
-        return vec![AppEntry { name: format!("Kill Process: {}", if kstr.is_empty() { "<name>.exe" } else { kstr }), target: kstr.to_string(), kind: 3 }];
+        return vec![AppEntry { name: format!("Kill Process: {}", if kstr.is_empty() { "<name>.exe" } else { kstr }), target: kstr.to_string(), kind: 3, category: AppCategory::System }];
     }
     if let Some(w) = q.strip_prefix('?') {
         let wstr = w.trim();
-        return vec![AppEntry { name: format!("Search Web: {}", if wstr.is_empty() { "..." } else { wstr }), target: wstr.to_string(), kind: 4 }];
+        return vec![AppEntry { name: format!("Search Web: {}", if wstr.is_empty() { "..." } else { wstr }), target: wstr.to_string(), kind: 4, category: AppCategory::Apps }];
     }
 
     let ql = q.to_ascii_lowercase();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
     for app in apps {
+        if category != AppCategory::All && app.category != category {
+            continue;
+        }
+        if let Some(ch) = letter {
+            if entry_bucket_letter(&app.name) != ch {
+                continue;
+            }
+        }
         if ql.is_empty() {
             prefix.push(app.clone());
         } else {
@@ -1485,6 +1629,10 @@ pub fn filtered_search(apps: &[AppEntry], query: &str) -> Vec<AppEntry> {
             if nl.starts_with(&ql) { prefix.push(app.clone()); }
             else if nl.contains(&ql) { contains.push(app.clone()); }
         }
+    }
+    if sort_az {
+        prefix.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        contains.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     prefix.extend(contains);
     prefix
@@ -1905,5 +2053,37 @@ mod tests {
         assert!(xml.contains("&gt;"));
         assert!(xml.contains("&quot;"));
         assert!(xml.contains("&apos;"));
+    }
+
+    #[test]
+    fn launcher_dedup_category_and_sort_tests() {
+        let raw = vec![
+            AppEntry { name: "Alacritty".into(), target: r"C:\Program Files\Alacritty\alacritty.exe".into(), kind: 0, category: AppCategory::Pinned },
+            AppEntry { name: "Alacritty".into(), target: r"shell:AppsFolder\Alacritty".into(), kind: 0, category: AppCategory::Apps },
+            AppEntry { name: "7-Zip File Manager".into(), target: r"C:\Program Files\7-Zip\7zFM.exe".into(), kind: 0, category: classify_app_category("7-Zip File Manager", r"C:\Program Files\7-Zip\7zFM.exe", false) },
+            AppEntry { name: "7-Zip File Manager".into(), target: r"C:\ProgramData\7-Zip.lnk".into(), kind: 0, category: AppCategory::Apps },
+            AppEntry { name: "About Windows (winver)".into(), target: r"C:\Windows\System32\winver.exe".into(), kind: 0, category: classify_app_category("About Windows (winver)", r"C:\Windows\System32\winver.exe", false) },
+            AppEntry { name: "Zen Browser".into(), target: r"C:\Program Files\Zen Browser\zen.exe".into(), kind: 0, category: classify_app_category("Zen Browser", r"C:\Program Files\Zen Browser\zen.exe", false) },
+        ];
+        let deduped = dedup_app_entries(raw);
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(classify_app_category("About Windows (winver)", r"C:\Windows\System32\winver.exe", false), AppCategory::System);
+        assert_eq!(classify_app_category("7-Zip File Manager", r"C:\Program Files\7-Zip\7zFM.exe", false), AppCategory::Tools);
+        assert_eq!(classify_app_category("Zen Browser", r"C:\Program Files\Zen Browser\zen.exe", false), AppCategory::Apps);
+
+        let sys_only = filter_and_sort_search(&deduped, "", AppCategory::System, false, None);
+        assert_eq!(sys_only.len(), 1);
+        assert_eq!(sys_only[0].name, "About Windows (winver)");
+
+        let letter_z = filter_and_sort_search(&deduped, "", AppCategory::All, true, Some('Z'));
+        assert_eq!(letter_z.len(), 1);
+        assert_eq!(letter_z[0].name, "Zen Browser");
+
+        // Math prefix bypasses category/letter filter
+        let math = filter_and_sort_search(&deduped, "=2+3", AppCategory::System, true, Some('Z'));
+        assert_eq!(math[0].name, "= 5");
+
+        let letters = available_letters(&deduped);
+        assert_eq!(letters, vec!['#', 'A', 'Z']);
     }
 }

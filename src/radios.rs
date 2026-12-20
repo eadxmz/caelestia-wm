@@ -306,8 +306,61 @@ pub fn bt_toggle_device(addr: u64, connect: bool) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Radio state snapshot (for UI)
+// Radio state snapshot (for UI) — async, rate-limited, self-healing
 // ---------------------------------------------------------------------------
+
+static NET_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static NET_OP_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Clear transient pending flags (e.g. on sleep/wake resume) so radios never wedge.
+pub fn reset_pending_flags() {
+    NET_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+    RADIO_FORGET_PENDING.store(false, Ordering::Release);
+    if let Ok(mut g) = RADIO_FORGET_KIND.lock() { *g = None; }
+}
+
+/// Non-blocking refresh that posts WM_APP_NET_READY to the main window.
+/// Uses an in-flight guard + drop guard so errors/panics never wedge refreshes
+/// or hammer DeviceAssociationService.
+pub fn spawn_snapshot_refresh(include_bt_nearby: bool) {
+    if NET_REFRESH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let gen = NET_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                NET_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Guard;
+        let (wr_opt, br_opt) = crate::sys::query_radio_states();
+        let (wc, ssid, sig, nets) = wifi_refresh();
+        let (bts, nearby) = bt_query_devices(include_bt_nearby);
+        let snap = crate::sys::NetBtSnapshot {
+            op_gen: gen,
+            wifi_radio_on: wr_opt.unwrap_or(wc || !nets.is_empty()),
+            wifi_connected: wc,
+            wifi_ssid: ssid,
+            wifi_sig: sig,
+            wifi_nets: nets,
+            bt_radio_on: br_opt.unwrap_or(bts.iter().any(|d| d.connected)),
+            bt_devs: bts,
+            bt_nearby: if include_bt_nearby { Some(nearby) } else { None },
+            status: None,
+        };
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            let bx = Box::into_raw(Box::new(snap));
+            unsafe {
+                if PostMessageW(mh, WM_APP_NET_READY, 0, bx as isize) == 0 {
+                    drop(Box::from_raw(bx));
+                }
+            }
+        }
+    });
+}
 
 pub fn snapshot() -> (bool, bool, String, u32, Vec<NetItem>, Vec<BtItem>, Vec<BtItem>) {
     let (wr_opt, br_opt) = crate::sys::query_radio_states();
