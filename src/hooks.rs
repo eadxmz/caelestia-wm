@@ -586,6 +586,12 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: Wparam, l_param: Lpar
     CallNextHookEx(MOUSE_HOOK.load(Ordering::Relaxed) as Hhook, n_code, w_param, l_param)
 }
 
+/// Always reset FFM_ARMED so hover-to-focus can never permanently wedge if
+/// TIMER_FFM fires during a mouse press or drag.
+pub fn disarm_ffm() {
+    FFM_ARMED.store(false, Ordering::Relaxed);
+}
+
 pub fn perform_ffm_hover() {
     FFM_ARMED.store(false, Ordering::Relaxed);
     unsafe {
@@ -604,7 +610,11 @@ pub fn perform_ffm_hover() {
         let h_pt = WindowFromPoint(pt);
         if h_pt.is_null() { return; }
         let root = GetAncestor(h_pt, GA_ROOT);
-        if root.is_null() || root == fg || is_caelestia_own_hwnd(root) || IsWindowVisible(root) == 0 || IsIconic(root) != 0 {
+        if root.is_null() || root == fg || is_caelestia_own_hwnd(root) || IsWindowVisible(root) == 0 || IsIconic(root) != 0 || is_window_cloaked(root) {
+            return;
+        }
+        let mut r = Rect::default();
+        if GetWindowRect(root, &mut r) == 0 || r.left >= virtual_screen_right() + 200 {
             return;
         }
         let ex = GetWindowLongW(root, GWL_EXSTYLE) as u32;

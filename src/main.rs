@@ -31,7 +31,7 @@ use bar_ui::{render_bar_gpu, BarRenderState, HitPill, PillKind};
 use dock_ui::{drawer_target_height, hit_test_dock, rail_target_height, render_dock_gpu, render_osd_gpu, render_switcher_gpu, DOCK_MARGIN_LEFT, DRAWER_W, RAIL_W};
 use gpu::{draw_wallpaper_transition, init_gpu, shutdown_gpu, GpuBmp, GpuSurface, IconCache};
 use hooks::{
-    get_ffm_delay_ms, perform_ffm_hover, spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
+    disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
     ACT_BRIGHT_DOWN, ACT_BRIGHT_UP, ACT_CLOSE, ACT_CYCLE_NEXT, ACT_CYCLE_PREV, ACT_FLIP_H,
     ACT_FLIP_V, ACT_FOCUS_DOWN, ACT_FOCUS_LEFT, ACT_FOCUS_RIGHT, ACT_FOCUS_UP, ACT_FOCUS_WS_BASE,
     ACT_MEDIA_NEXT, ACT_MEDIA_PLAY, ACT_MEDIA_PREV, ACT_MINIMIZE, ACT_MOVE_DOWN, ACT_MOVE_LEFT,
@@ -520,12 +520,27 @@ fn apply_work_area(cfg: &BarConfig) {
     let mon = mi.rc_monitor;
     let h_res = cfg.thickness + cfg.outer_margin * 2;
     let v_res = 48 + cfg.outer_margin * 2;
-    let desired = match cfg.position {
-        BarPos::Top => Rect { left: mon.left, top: mon.top + h_res, right: mon.right, bottom: mon.bottom },
-        BarPos::Bottom => Rect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.bottom - h_res },
-        BarPos::Left => Rect { left: mon.left + v_res, top: mon.top, right: mon.right, bottom: mon.bottom },
-        BarPos::Right => Rect { left: mon.left, top: mon.top, right: mon.right - v_res, bottom: mon.bottom },
-    };
+    let dock_enabled = config::get_config_snapshot().general.dock_enabled;
+    let dock_res = if dock_enabled { DOCK_MARGIN_LEFT + RAIL_W + 6 } else { 0 };
+
+    // Reserve BOTH the bar edge AND the mirrored dock edge so maximized /
+    // restored apps (including the main Snipping Tool editor window) never
+    // sit behind the top bar or the left/right side dock.
+    let mut desired = mon;
+    match cfg.position {
+        BarPos::Top => desired.top = mon.top + h_res,
+        BarPos::Bottom => desired.bottom = mon.bottom - h_res,
+        BarPos::Left => desired.left = mon.left + v_res,
+        BarPos::Right => desired.right = mon.right - v_res,
+    }
+    if dock_res > 0 {
+        match cfg.dock_edge {
+            BarPos::Left => desired.left = desired.left.max(mon.left + dock_res),
+            BarPos::Right => desired.right = desired.right.min(mon.right - dock_res),
+            BarPos::Top => desired.top = desired.top.max(mon.top + dock_res),
+            BarPos::Bottom => desired.bottom = desired.bottom.min(mon.bottom - dock_res),
+        }
+    }
     if mi.rc_work == desired { return; }
     let (edge, rc) = match cfg.position {
         BarPos::Top => (ABE_TOP, Rect { left: mon.left, top: mon.top, right: mon.right, bottom: mon.top + h_res }),
@@ -549,10 +564,11 @@ fn apply_work_area(cfg: &BarConfig) {
             BarPos::Right => abd.rc.left = abd.rc.right - v_res,
         }
         let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+        // Apply combined bar + dock work area cleanly via SPI_SETWORKAREA.
+        let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut desired as *mut Rect as *mut c_void, 0);
         hide_native_taskbar_quick();
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() { let _ = SetTimer(mh, TIMER_HIDE_TRAY, 180, null_mut()); }
-        // Bar/dock move invalidated the focus-border geometry: re-evaluate it.
         let c = ctx_mut();
         c.wm.update_border_target(cfg, false);
     }
@@ -961,6 +977,7 @@ fn finish_close_popup(c: &mut AppCtx) {
         }
     }
     refresh_hires_timer(c);
+    disarm_ffm();
     render_bar();
 }
 
@@ -1357,6 +1374,7 @@ fn execute_home_action(id: i32) {
 
 fn finish_user_drag(c: &mut AppCtx, ended: isize) {
     c.user_drag_hwnd = 0;
+    disarm_ffm();
     let now = qpc_now_ms();
     if ended == 0 || (ended == c.last_drag_end_hwnd && (now - c.last_drag_end_ms) < 120.0) {
         refresh_hires_timer(c);
@@ -1419,8 +1437,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
             c.wm.pal = c.pal;
             c.pal_animating = false;
         }
-        // Avoid competing with active tiling animations on HD 4400.
-        if !c.wm.animating {
+        // Only defer palette-animation ticks during active tiling animations
+        // (explicit WS-switch render_bar() is never deferred).
+        if !wm::should_defer_bar_repaint(true, c.wm.animating) {
             render_bar();
             render_dock();
             if c.popup != PopupKind::None { render_popup(); }
@@ -2198,6 +2217,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => {
+            disarm_ffm();
             let sw = SWITCHER_HWND.load(Ordering::Relaxed) as Hwnd;
             if !sw.is_null() {
                 let _ = KillTimer(sw, TIMER_SW_ALT_GUARD);
@@ -2315,6 +2335,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 }
                 TIMER_FFM => {
                     let _ = KillTimer(hwnd, TIMER_FFM);
+                    // ALWAYS disarm FFM_ARMED so hover-to-focus can never wedge permanently
+                    // if TIMER_FFM fires during a mouse press or drag.
+                    disarm_ffm();
                     if c.user_drag_hwnd == 0 && GetAsyncKeyState(0x01) >= 0 {
                         perform_ffm_hover();
                     }

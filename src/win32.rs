@@ -123,6 +123,8 @@ pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010;
 pub const MSGFLT_ALLOW: u32 = 1;
 pub const SPI_SETWINARRANGEMENT: u32 = 0x0083;
 pub const SPI_GETWINARRANGEMENT: u32 = 0x0082;
+pub const SPI_SETWORKAREA: u32 = 0x002F;
+pub const SPI_GETWORKAREA: u32 = 0x0030;
 pub const WM_ENTERSIZEMOVE: u32 = 0x0231;
 pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const RDW_INVALIDATE: u32 = 0x0001;
@@ -769,10 +771,10 @@ pub fn dwm_flush() {
     unsafe { let _ = DwmFlush(); }
 }
 
-pub fn set_window_cloaked(hwnd: Hwnd, cloak: bool) {
+pub fn set_window_cloaked(hwnd: Hwnd, cloak: bool) -> bool {
     let val: u32 = if cloak { 1 } else { 0 };
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val as *const u32 as *const c_void, 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val as *const u32 as *const c_void, 4) == 0
     }
 }
 
@@ -1123,7 +1125,18 @@ pub fn find_existing_exe_hwnd(exe_suffix_lower: &str) -> Option<Hwnd> {
     ctx.found
 }
 
-/// Pure click-bounds gate: true iff (mx, my) lies strictly inside [0, w) x [0, h).
+/// Returns true only for ephemeral capture overlays (ScreenClippingHost,
+/// Recording toolbar, snip region selector), NOT the main Snipping Tool
+/// viewer/editor window (which should be clamped inside work_area).
+#[inline]
+pub fn is_ephemeral_capture_overlay(exe_low: &str, cls_low: &str, t_low: &str) -> bool {
+    exe_low == "screenclippinghost.exe"
+        || cls_low.starts_with("microsoft.screen")
+        || t_low.contains("recording toolbar")
+        || t_low.contains("snipping tool overlay")
+        || t_low.contains("screen clipping")
+        || t_low.contains("screenclip")
+}
 #[inline]
 pub fn point_in_window_rect(mx: i32, my: i32, w: i32, h: i32) -> bool {
     w > 0 && h > 0 && mx >= 0 && my >= 0 && mx < w && my < h
@@ -1414,18 +1427,10 @@ pub fn classify_window(hwnd: Hwnd) -> WindowClassification {
         return out;
     }
 
-    // Capture / Snipping Tool / Screen Sketch family.
-    if exe_low == "snippingtool.exe"
-        || exe_low == "screenclippinghost.exe"
-        || exe_low == "screensketch.exe"
-        || exe_low.contains("screensketch")
-        || cls_low.starts_with("microsoft.screen")
-        || t_low == "recording toolbar"
-        || t_low.contains("recording toolbar")
-        || t_low.contains("snipping tool overlay")
-        || t_low.contains("screen clipping")
-        || t_low.contains("screenclip")
-    {
+    // Ephemeral capture overlays only (Recording toolbar, ScreenClippingHost,
+    // snip region selector). Main Snipping Tool editor/viewer window stays
+    // Managed so it clamps cleanly inside work_area below top bar & beside dock.
+    if is_ephemeral_capture_overlay(&exe_low, &cls_low, &t_low) {
         out.kind = WinClassKind::Excluded;
         return out;
     }
@@ -1812,5 +1817,16 @@ mod tests {
         // Normal top-level unowned app window -> must NOT be forced to float!
         assert!(!is_dialog_or_picker_window("MozillaWindowClass", 0x00CF_0000, false, "Zen Browser"));
         assert!(!is_dialog_or_picker_window("CabinetWClass", 0x00CF_0000, false, "Open Documents"));
+    }
+
+    #[test]
+    fn snipping_tool_classification_tests() {
+        // Main Snipping Tool viewer/editor -> Managed (clamped inside work_area)
+        assert!(!is_ephemeral_capture_overlay("snippingtool.exe", "applicationframewindow", "snipping tool"));
+        assert!(!is_ephemeral_capture_overlay("snippingtool.exe", "microsoft.ui.content.desktopchildsitebridge", "snipping tool"));
+        // Ephemeral overlays -> Excluded
+        assert!(is_ephemeral_capture_overlay("screenclippinghost.exe", "window", "screen clipping"));
+        assert!(is_ephemeral_capture_overlay("snippingtool.exe", "window", "recording toolbar"));
+        assert!(is_ephemeral_capture_overlay("snippingtool.exe", "window", "snipping tool overlay"));
     }
 }

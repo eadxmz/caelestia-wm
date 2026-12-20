@@ -698,8 +698,9 @@ impl WmEngine {
                 let w = wr.right - wr.left;
                 let h = wr.bottom - wr.top;
                 if w < 120 || h < 80 { return None; }
-                // Skip native fullscreen game/video windows cleanly
-                if is_true_fullscreen_hwnd(hwnd) && exe_low != "alacritty.exe" {
+                // Keep already-tracked windows managed (never drop open fullscreen
+                // windows like YouTube - Zen Browser from dock/workspace tracking).
+                if self.find_ws_for(hi).is_none() && is_true_fullscreen_hwnd(hwnd) && exe_low != "alacritty.exe" {
                     return None;
                 }
             }
@@ -909,7 +910,7 @@ impl WmEngine {
                 if live_map.contains_key(h) { return true; }
                 let valid_win = unsafe { IsWindow(*h as Hwnd) != 0 };
                 let is_min = valid_win && minimized_live.contains(h);
-                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || self.morph_cloaked.contains(h)) {
+                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || self.morph_cloaked.contains(h) || is_true_fullscreen_hwnd(*h as Hwnd)) {
                     return true;
                 }
                 dead_float.push(*h);
@@ -1081,11 +1082,14 @@ impl WmEngine {
             None
         };
 
-        // Batch incoming target-workspace windows FIRST (show + move together in one
-        // BeginDeferWindowPos), then batch outgoing windows offscreen AFTER so split
-        // workspaces never flash left-window-before-right-window.
+        // Batch incoming target-workspace windows FIRST (show + move together),
+        // then park outgoing windows together WITHOUT SWP_ASYNCWINDOWPOS inside
+        // DeferWindowPos (Win32 silently drops cross-thread async DeferWindowPos
+        // batches!). Fall back cleanly to individual SetWindowPos calls if any
+        // DeferWindowPos / EndDeferWindowPos fails.
         let mut to_park: Vec<(Hwnd, i32, i32)> = Vec::new();
         let mut to_show: Vec<Hwnd> = Vec::new();
+        let mut tracked_set: HashSet<isize> = HashSet::new();
 
         for wi in 0..WS_COUNT {
             let ws_inactive = wi != self.active_ws;
@@ -1096,6 +1100,7 @@ impl WmEngine {
             ws_hwnds.extend_from_slice(&self.workspaces[wi].floating);
             ws_hwnds.extend_from_slice(&self.workspaces[wi].tab_parked);
             for hi in ws_hwnds {
+                tracked_set.insert(hi);
                 let h = hi as Hwnd;
                 if unsafe { IsWindow(h) == 0 } {
                     self.hidden_by_ws.remove(&hi);
@@ -1108,7 +1113,7 @@ impl WmEngine {
                 }
                 let is_tab_parked = self.workspaces[wi].tab_parked.contains(&hi);
                 let park_on_active = !ws_inactive && ((monocle_focus.is_some() && monocle_focus != Some(hi)) || is_tab_parked);
-                if ws_inactive || park_on_active {
+                if should_cloak_for_ws(wi, self.active_ws, park_on_active) {
                     let park_x = vright + 2200 + (wi as i32) * 1800;
                     if ws_inactive { self.hidden_by_ws.insert(hi); } else { self.hidden_by_ws.remove(&hi); }
                     if park_on_active { self.monocle_parked.insert(hi); } else { self.monocle_parked.remove(&hi); }
@@ -1129,24 +1134,72 @@ impl WmEngine {
                 }
             }
         }
+        // Also park any untracked top-level window (e.g. a fullscreen YouTube
+        // Zen window) that already carries a CaelestiaWs property != active_ws,
+        // so it can never linger visible across empty workspaces or behind agy.
         unsafe {
+            struct ExtraCtx<'a> {
+                active_ws: usize,
+                vright: i32,
+                tracked: &'a HashSet<isize>,
+                to_park: &'a mut Vec<(Hwnd, i32, i32)>,
+                to_show: &'a mut Vec<Hwnd>,
+            }
+            unsafe extern "system" fn cb(h: Hwnd, lp: Lparam) -> Bool {
+                let ctx = &mut *(lp as *mut ExtraCtx<'_>);
+                let hi = h as isize;
+                if ctx.tracked.contains(&hi) || is_caelestia_own_hwnd(h) || IsWindow(h) == 0 {
+                    return 1;
+                }
+                if let Some(wi) = get_ws_prop(h) {
+                    if wi != ctx.active_ws {
+                        let mut wr = Rect::default();
+                        if GetWindowRect(h, &mut wr) != 0 && wr.left < ctx.vright + 500 {
+                            ctx.to_park.push((h, ctx.vright + 2200 + (wi as i32) * 1800, wr.top.clamp(40, 220)));
+                        }
+                    } else if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
+                        ctx.to_show.push(h);
+                    }
+                }
+                1
+            }
+            let mut extra = ExtraCtx {
+                active_ws: self.active_ws,
+                vright,
+                tracked: &tracked_set,
+                to_park: &mut to_park,
+                to_show: &mut to_show,
+            };
+            let _ = EnumWindows(cb, &mut extra as *mut ExtraCtx<'_> as Lparam);
+
             // 1) Reveal all incoming active-workspace windows together first.
             for h in to_show {
+                let _ = set_window_cloaked(h, false);
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             }
-            // 2) Park all outgoing windows together in ONE atomic BeginDeferWindowPos batch.
+            // 2) Park all outgoing windows together; fall back to individual
+            //    SetWindowPos if BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos fails.
             if !to_park.is_empty() {
+                let mut batch_ok = false;
                 let hdwp = BeginDeferWindowPos(to_park.len() as i32);
                 if !hdwp.is_null() {
                     let mut cur = hdwp;
-                    for (h, px, py) in to_park {
-                        let next = DeferWindowPos(cur, h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                        if !next.is_null() { cur = next; }
+                    let mut ok = true;
+                    for &(h, px, py) in &to_park {
+                        let next = DeferWindowPos(cur, h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        if next.is_null() {
+                            ok = false;
+                            break;
+                        }
+                        cur = next;
                     }
-                    let _ = EndDeferWindowPos(cur);
-                } else {
-                    for (h, px, py) in to_park {
-                        let _ = SetWindowPos(h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    if ok && EndDeferWindowPos(cur) != 0 {
+                        batch_ok = true;
+                    }
+                }
+                if !batch_ok {
+                    for &(h, px, py) in &to_park {
+                        let _ = SetWindowPos(h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                 }
             }
@@ -2671,6 +2724,12 @@ impl WmEngine {
                 if self.active_ws == wi { return; }
                 let old_ws = self.active_ws;
                 let dir: i32 = if wi > old_ws { 1 } else { -1 };
+                // Stop any in-flight animation/morph from the outgoing workspace so
+                // an animating outgoing window never stays visible on the new WS.
+                self.cancel_all_morphs();
+                self.anim_list.clear();
+                self.last_anim_rects.clear();
+                self.animating = false;
                 self.active_ws = wi;
                 self.last_managed_title.clear();
                 self.pending_swipe_dx = if cfg.enable_animations { dir * 56 } else { 0 };
@@ -3257,6 +3316,18 @@ impl WmEngine {
                 }
             }
         }
+        // Strictly prioritize active_ws.focused when GetForegroundWindow() is
+        // still on the outgoing workspace during a switch transition.
+        if let Some(fh) = self.workspaces[self.active_ws].focused {
+            let fg_is_other_ws = !fg.is_null()
+                && !is_caelestia_own_hwnd(fg)
+                && self.find_ws_for(fg as isize).is_some_and(|wi| wi != self.active_ws);
+            if fg_is_other_ws {
+                if let Some((full, proc_n)) = self.ws_visible_title_for(fh) {
+                    return (full, format!("{} • {}", proc_n, mode));
+                }
+            }
+        }
         // Popup/launcher/excluded overlay holds focus: preserve active_ws's real
         // focused visible managed window title instead of flipping to "Desktop".
         if let Some(fh) = self.workspaces[self.active_ws].focused {
@@ -3381,6 +3452,19 @@ unsafe fn sync_place_morph_target(h: Hwnd, insert_after: Hwnd, r: Rect, allow_no
 
 fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
     (a as f32 + (b - a) as f32 * t).round() as i32
+}
+
+/// Pure helper: should a window on `window_ws` be cloaked/parked when `active_ws` is shown?
+#[inline]
+pub fn should_cloak_for_ws(window_ws: usize, active_ws: usize, is_monocle_hidden: bool) -> bool {
+    window_ws != active_ws || is_monocle_hidden
+}
+
+/// Pure helper: only defer palette-animation ticks during tiling animations;
+/// explicit workspace-switch bar repaints MUST never be deferred.
+#[inline]
+pub fn should_defer_bar_repaint(is_palette_tick: bool, wm_animating: bool) -> bool {
+    is_palette_tick && wm_animating
 }
 
 /// Pure predicate: returns true iff a focus border may be shown.
@@ -3513,5 +3597,28 @@ mod tests {
         assert_eq!(ws_switch_title_text(true, Some("Zen Browser")), "Zen Browser");
         assert_eq!(ws_switch_title_text(true, Some("   ")), "Desktop");
         assert_eq!(ws_switch_title_text(true, None), "Desktop");
+    }
+
+    #[test]
+    fn ws_cloak_and_bar_repaint_tests() {
+        // Two separate windows sharing the same PID (e.g. two zen.exe windows on WS 1 & WS 5)
+        let zen_ws1 = 0usize;
+        let zen_ws5 = 4usize;
+        assert!(!should_cloak_for_ws(zen_ws1, 0, false));
+        assert!(should_cloak_for_ws(zen_ws5, 0, false));
+        assert!(should_cloak_for_ws(zen_ws1, 4, false));
+        assert!(!should_cloak_for_ws(zen_ws5, 4, false));
+        // Empty WS 2 -> BOTH zen windows cloak
+        assert!(should_cloak_for_ws(zen_ws1, 1, false));
+        assert!(should_cloak_for_ws(zen_ws5, 1, false));
+        // Monocle-hidden window on active WS -> cloak
+        assert!(should_cloak_for_ws(0, 0, true));
+
+        // Explicit WS-switch bar repaint MUST NEVER be deferred even when animating
+        assert!(!should_defer_bar_repaint(false, true));
+        assert!(!should_defer_bar_repaint(false, false));
+        // Only palette-animation ticks defer during active tiling animation
+        assert!(should_defer_bar_repaint(true, true));
+        assert!(!should_defer_bar_repaint(true, false));
     }
 }
