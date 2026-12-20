@@ -751,6 +751,29 @@ pub fn ease_out_quint(t: f32) -> f32 {
     1.0 - u * u * u * u * u
 }
 
+/// Exact Material 3 Emphasized Decelerate curve `cubic-bezier(0.05, 0.7, 0.1, 1.0)`
+/// (the signature Caelestia / Quickshell animation curve: fast silky takeoff,
+/// long buttery glide to rest, zero bounce/overshoot).
+pub fn ease_m3_emphasized(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x <= 0.0 { return 0.0; }
+    if x >= 1.0 { return 1.0; }
+    let p1x = 0.05f32;
+    let p1y = 0.70f32;
+    let p2x = 0.10f32;
+    let p2y = 1.00f32;
+    let mut u = x;
+    for _ in 0..6 {
+        let inv = 1.0 - u;
+        let bx = 3.0 * inv * inv * u * p1x + 3.0 * inv * u * u * p2x + u * u * u - x;
+        let dbx = 3.0 * inv * inv * p1x + 6.0 * inv * u * (p2x - p1x) + 3.0 * u * u * (1.0 - p2x);
+        if dbx.abs() < 1e-6 { break; }
+        u = (u - bx / dbx).clamp(0.0, 1.0);
+    }
+    let inv = 1.0 - u;
+    (3.0 * inv * inv * u * p1y + 3.0 * inv * u * u * p2y + u * u * u).clamp(0.0, 1.0)
+}
+
 pub fn process_image_path_by_pid(pid: u32) -> String {
     if pid == 0 { return String::new(); }
     unsafe {
@@ -1881,5 +1904,18 @@ mod tests {
         assert!(is_ephemeral_capture_overlay("screenclippinghost.exe", "window", "screen clipping"));
         assert!(is_ephemeral_capture_overlay("snippingtool.exe", "window", "recording toolbar"));
         assert!(is_ephemeral_capture_overlay("snippingtool.exe", "window", "snipping tool overlay"));
+    }
+
+    #[test]
+    fn ease_m3_emphasized_tests() {
+        assert_eq!(ease_m3_emphasized(0.0), 0.0);
+        assert_eq!(ease_m3_emphasized(1.0), 1.0);
+        assert!(ease_m3_emphasized(0.2) > 0.55);
+        let mut prev = 0.0f32;
+        for i in 1..=20 {
+            let v = ease_m3_emphasized(i as f32 / 20.0);
+            assert!(v >= prev && v <= 1.0, "non-monotonic or overshoot at {}: {} vs {}", i, v, prev);
+            prev = v;
+        }
     }
 }

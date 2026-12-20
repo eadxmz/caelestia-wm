@@ -58,9 +58,9 @@ pub fn delayed_gpu_progress(elapsed_ms: f64, delay_ms: f64, dur_ms: f64) -> Opti
 }
 
 pub const WS_ANIM_DELAY_MS: f64 = 40.0;
-pub const WS_ANIM_DUR_MS: f64 = 220.0;
+pub const WS_ANIM_DUR_MS: f64 = 250.0;
 pub const TILE_ANIM_DELAY_MS: f64 = 18.0;
-pub const TILE_ANIM_DUR_MS: f64 = 115.0;
+pub const TILE_ANIM_DUR_MS: f64 = 145.0;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum GpuThumbKind {
@@ -2287,15 +2287,27 @@ impl WmEngine {
                         self.animating = false;
                     }
                     Some(p) => {
-                        let e = ease_out_quint(p);
+                        // Signature Caelestia Material 3 emphasized decel (fast launch, silky glide, zero bounce).
+                        let e = ease_m3_emphasized(p);
+                        let op_e = ease_out_cubic((p * 1.15).clamp(0.0, 1.0));
                         let mi = primary_monitor_info();
                         let m = mi.rc_monitor;
                         for item in &mut self.gpu_thumbs {
-                            let l = lerp_i32(item.from.left, item.to.left, e) - m.left;
-                            let t = lerp_i32(item.from.top, item.to.top, e) - m.top;
-                            let r = lerp_i32(item.from.right, item.to.right, e) - m.left;
-                            let b = lerp_i32(item.from.bottom, item.to.bottom, e) - m.top;
-                            let op = ((item.start_opacity as f32) * (1.0 - e)).round().clamp(0.0, 255.0) as u8;
+                            let l0 = lerp_i32(item.from.left, item.to.left, e);
+                            let t0 = lerp_i32(item.from.top, item.to.top, e);
+                            let r0 = lerp_i32(item.from.right, item.to.right, e);
+                            let b0 = lerp_i32(item.from.bottom, item.to.bottom, e);
+                            // Subtle Hyprland-style depth shrink (1.0 -> 0.965) on outgoing WS thumbnails.
+                            let (l, t, r, b) = if self.gpu_anim_kind == GpuThumbKind::WsSwitch {
+                                let w = (r0 - l0) as f32;
+                                let h = (b0 - t0) as f32;
+                                let ix = (w * 0.0175 * e).round() as i32;
+                                let iy = (h * 0.0175 * e).round() as i32;
+                                (l0 + ix - m.left, t0 + iy - m.top, r0 - ix - m.left, b0 - iy - m.top)
+                            } else {
+                                (l0 - m.left, t0 - m.top, r0 - m.left, b0 - m.top)
+                            };
+                            let op = ((item.start_opacity as f32) * (1.0 - op_e)).round().clamp(0.0, 255.0) as u8;
                             let cur_r = Rect { left: l, top: t, right: r, bottom: b };
                             // Skip redundant DWM IPC calls when quantized rect & opacity haven't changed.
                             if cur_r != item.last_rect || op != item.last_op {
@@ -3038,7 +3050,7 @@ impl WmEngine {
                     for hi in out_hwnds.into_iter().take(6) {
                         let mut r = Rect::default();
                         if unsafe { IsWindow(hi as Hwnd) != 0 && IsWindowVisible(hi as Hwnd) != 0 && IsIconic(hi as Hwnd) == 0 && GetWindowRect(hi as Hwnd, &mut r) != 0 } && r.left < vright - 50 {
-                            let to = Rect { left: r.left - dir * 64, top: r.top, right: r.right - dir * 64, bottom: r.bottom };
+                            let to = Rect { left: r.left - dir * 84, top: r.top, right: r.right - dir * 84, bottom: r.bottom };
                             outgoing_specs.push((hi, r, to));
                         }
                     }
@@ -4011,7 +4023,7 @@ mod tests {
         assert_eq!(delayed_gpu_progress(0.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
         assert_eq!(delayed_gpu_progress(39.9, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
         // Progress advances smoothly after delay and clamps at 1.0
-        assert!(delayed_gpu_progress(150.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS).unwrap() > 0.45);
+        assert!((delayed_gpu_progress(WS_ANIM_DELAY_MS + WS_ANIM_DUR_MS * 0.5, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS).unwrap() - 0.5).abs() < 0.01);
         assert_eq!(delayed_gpu_progress(WS_ANIM_DELAY_MS + WS_ANIM_DUR_MS, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), Some(1.0));
         // Tiling animation is strictly shorter than workspace switch animation
         assert!(TILE_ANIM_DELAY_MS < WS_ANIM_DELAY_MS);

@@ -1486,8 +1486,8 @@ fn step_vsync_frame(c: &mut AppCtx) {
 
     if (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004 {
         let prev = c.ws_anim_pos;
-        let p = ((now - c.ws_anim_ms) / 185.0).clamp(0.0, 1.0) as f32;
-        c.ws_anim_pos = c.ws_anim_start + ((c.wm.active_ws as f32) - c.ws_anim_start) * ease_out_expo(p);
+        let p = ((now - c.ws_anim_ms) / 240.0).clamp(0.0, 1.0) as f32;
+        c.ws_anim_pos = c.ws_anim_start + ((c.wm.active_ws as f32) - c.ws_anim_start) * ease_m3_emphasized(p);
         if p >= 1.0 { c.ws_anim_pos = c.wm.active_ws as f32; }
         if (c.ws_anim_pos - prev).abs() > 0.008 || p >= 1.0 {
             render_bar();
@@ -1498,11 +1498,11 @@ fn step_vsync_frame(c: &mut AppCtx) {
         PopupState::Opening(start_ms) => {
             let cx = c.popup_w.max(100) as f32 * 0.5;
             let cy = c.popup_h.max(100) as f32 * 0.5;
-            let base_dy = if c.cfg.position == BarPos::Bottom { 12.0 } else { -12.0 };
-            let t = ((now - start_ms) / 170.0).clamp(0.0, 1.0) as f32;
-            let eo = ease_out_expo(t);
-            let eb = ease_out_back(t);
-            c.pop_surf.set_transform(0.04 + 0.96 * eo, 0.93 + 0.07 * eb, cx, cy, 0.0, base_dy * (1.0 - eo));
+            let base_dy = if c.cfg.position == BarPos::Bottom { 16.0 } else { -16.0 };
+            let t = ((now - start_ms) / 250.0).clamp(0.0, 1.0) as f32;
+            let eo = ease_m3_emphasized(t);
+            let op = ease_out_cubic((t * 2.0).clamp(0.0, 1.0));
+            c.pop_surf.set_transform(0.05 + 0.95 * op, 0.95 + 0.05 * eo, cx, cy, 0.0, base_dy * (1.0 - eo));
             if t >= 1.0 {
                 c.popup_state = PopupState::Open;
                 c.pop_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
@@ -1512,9 +1512,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
             let cx = c.popup_w.max(100) as f32 * 0.5;
             let cy = c.popup_h.max(100) as f32 * 0.5;
             let base_dy = if c.cfg.position == BarPos::Bottom { 12.0 } else { -12.0 };
-            let t = ((now - start_ms) / 115.0).clamp(0.0, 1.0) as f32;
-            let e = ease_out_expo(t);
-            c.pop_surf.set_transform(1.0 - e, 1.0 - 0.05 * e, cx, cy, 0.0, base_dy * 0.7 * e);
+            let t = ((now - start_ms) / 165.0).clamp(0.0, 1.0) as f32;
+            let e = ease_m3_emphasized(t);
+            c.pop_surf.set_transform(1.0 - e, 1.0 - 0.04 * e, cx, cy, 0.0, base_dy * 0.8 * e);
             if t >= 1.0 {
                 c.pop_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
                 finish_close_popup(c);
@@ -1530,8 +1530,8 @@ fn step_vsync_frame(c: &mut AppCtx) {
     }
 
     if c.popup == PopupKind::Wallpapers && (c.wp_scroll_cur - c.wp_scroll_target).abs() > 0.002 {
-        let t = ((now - c.wp_scroll_ms) / 210.0).clamp(0.0, 1.0) as f32;
-        c.wp_scroll_cur = c.wp_scroll_start + (c.wp_scroll_target - c.wp_scroll_start) * ease_out_expo(t);
+        let t = ((now - c.wp_scroll_ms) / 260.0).clamp(0.0, 1.0) as f32;
+        c.wp_scroll_cur = c.wp_scroll_start + (c.wp_scroll_target - c.wp_scroll_start) * ease_m3_emphasized(t);
         if t >= 1.0 { c.wp_scroll_cur = c.wp_scroll_target; }
         render_popup();
     }
@@ -1540,10 +1540,10 @@ fn step_vsync_frame(c: &mut AppCtx) {
         DockState::Opening => {
             let ch = c.dock_cur_h.max(100) as f32;
             let sgn = dock_slide_sign(c);
-            let t = ((now - c.dock_anim_ms) / 180.0).clamp(0.0, 1.0) as f32;
-            let eo = ease_out_expo(t);
-            let eb = ease_out_back(t);
-            c.dock_surf.set_transform(0.08 + 0.92 * eo, 0.92 + 0.08 * eb, 0.0, ch * 0.5, sgn * 24.0 * (1.0 - eo), 0.0);
+            let t = ((now - c.dock_anim_ms) / 240.0).clamp(0.0, 1.0) as f32;
+            let eo = ease_m3_emphasized(t);
+            let op = ease_out_cubic((t * 1.9).clamp(0.0, 1.0));
+            c.dock_surf.set_transform(0.08 + 0.92 * op, 0.95 + 0.05 * eo, 0.0, ch * 0.5, sgn * 22.0 * (1.0 - eo), 0.0);
             if t >= 1.0 {
                 c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
                 c.dock_state = DockState::Open;
@@ -1553,9 +1553,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
         DockState::Closing => {
             let ch = c.dock_cur_h.max(100) as f32;
             let sgn = dock_slide_sign(c);
-            let t = ((now - c.dock_anim_ms) / 150.0).clamp(0.0, 1.0) as f32;
-            let eo = ease_out_expo(t);
-            c.dock_surf.set_transform(1.0 - eo, 1.0 - 0.06 * eo, 0.0, ch * 0.5, sgn * 20.0 * eo, 0.0);
+            let t = ((now - c.dock_anim_ms) / 175.0).clamp(0.0, 1.0) as f32;
+            let eo = ease_m3_emphasized(t);
+            c.dock_surf.set_transform(1.0 - eo, 1.0 - 0.05 * eo, 0.0, ch * 0.5, sgn * 18.0 * eo, 0.0);
             if t >= 1.0 {
                 c.dock_cur_w = RAIL_W;
                 c.dock_target_h = rail_target_height(c.dock_apps.len());
@@ -1583,19 +1583,19 @@ fn step_vsync_frame(c: &mut AppCtx) {
         let h = 152;
         let cx = w as f32 * 0.5;
         let cy = h as f32 * 0.5;
-        let t_open = ((now - c.sw_anim_ms) / 150.0).clamp(0.0, 1.0) as f32;
+        let t_open = ((now - c.sw_anim_ms) / 210.0).clamp(0.0, 1.0) as f32;
         if t_open < 1.0 {
-            let eo = ease_out_expo(t_open);
-            let eb = ease_out_back(t_open);
-            c.sw_surf.set_transform(0.05 + 0.95 * eo, 0.93 + 0.07 * eb, cx, cy, 0.0, 10.0 * (1.0 - eo));
+            let eo = ease_m3_emphasized(t_open);
+            let op = ease_out_cubic((t_open * 2.0).clamp(0.0, 1.0));
+            c.sw_surf.set_transform(0.05 + 0.95 * op, 0.95 + 0.05 * eo, cx, cy, 0.0, 12.0 * (1.0 - eo));
         } else {
             c.sw_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
         }
         let target_sel = c.sw_sel as f32;
-        let t_sel = ((now - c.sw_sel_ms) / 135.0).clamp(0.0, 1.0) as f32;
+        let t_sel = ((now - c.sw_sel_ms) / 165.0).clamp(0.0, 1.0) as f32;
         let sel_moving = (c.sw_sel_cur - target_sel).abs() > 0.002;
         if sel_moving {
-            c.sw_sel_cur = c.sw_sel_start + (target_sel - c.sw_sel_start) * ease_out_expo(t_sel);
+            c.sw_sel_cur = c.sw_sel_start + (target_sel - c.sw_sel_start) * ease_m3_emphasized(t_sel);
             if t_sel >= 1.0 { c.sw_sel_cur = target_sel; }
             render_switcher_gpu(&c.sw_surf, w, h, c.pal, c.wm.active_ws, c.sw_sel, c.sw_sel_cur, &c.sw_items, &mut c.icons);
         }
@@ -1606,28 +1606,28 @@ fn step_vsync_frame(c: &mut AppCtx) {
 
     if c.osd_animating {
         let target_pct = c.osd_pct as f32;
-        let t_fill = ((now - c.osd_fill_ms) / 130.0).clamp(0.0, 1.0) as f32;
+        let t_fill = ((now - c.osd_fill_ms) / 165.0).clamp(0.0, 1.0) as f32;
         let fill_moving = (c.osd_pct_cur - target_pct).abs() > 0.1;
         if fill_moving {
-            c.osd_pct_cur = c.osd_pct_start + (target_pct - c.osd_pct_start) * ease_out_expo(t_fill);
+            c.osd_pct_cur = c.osd_pct_start + (target_pct - c.osd_pct_start) * ease_m3_emphasized(t_fill);
             if t_fill >= 1.0 { c.osd_pct_cur = target_pct; }
             render_osd_gpu(&c.osd_surf, 250, 40, c.pal, c.osd_is_vol, c.osd_pct, c.osd_pct_cur, c.osd_muted);
         }
         match c.osd_phase {
             1 => {
-                let t = ((now - c.osd_anim_ms) / 145.0).clamp(0.0, 1.0) as f32;
-                let eo = ease_out_expo(t);
-                let eb = ease_out_back(t);
-                c.osd_surf.set_transform(0.10 + 0.90 * eo, 0.93 + 0.07 * eb, 125.0, 20.0, 0.0, 10.0 * (1.0 - eo));
+                let t = ((now - c.osd_anim_ms) / 210.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_m3_emphasized(t);
+                let op = ease_out_cubic((t * 2.0).clamp(0.0, 1.0));
+                c.osd_surf.set_transform(0.08 + 0.92 * op, 0.95 + 0.05 * eo, 125.0, 20.0, 0.0, 12.0 * (1.0 - eo));
                 if t >= 1.0 {
                     c.osd_surf.set_transform(1.0, 1.0, 125.0, 20.0, 0.0, 0.0);
                     c.osd_phase = 0;
                 }
             }
             2 => {
-                let t = ((now - c.osd_anim_ms) / 150.0).clamp(0.0, 1.0) as f32;
-                let eo = ease_out_expo(t);
-                c.osd_surf.set_transform(1.0 - eo, 1.0 - 0.05 * eo, 125.0, 20.0, 0.0, 10.0 * eo);
+                let t = ((now - c.osd_anim_ms) / 165.0).clamp(0.0, 1.0) as f32;
+                let eo = ease_m3_emphasized(t);
+                c.osd_surf.set_transform(1.0 - eo, 1.0 - 0.04 * eo, 125.0, 20.0, 0.0, 10.0 * eo);
                 if t >= 1.0 {
                     c.osd_phase = 0;
                     c.osd_animating = false;
