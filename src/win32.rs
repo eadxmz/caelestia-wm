@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
@@ -43,6 +43,9 @@ pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
+
+pub const SWP_NOOWNERZORDER: u32 = 0x0200;
 
 pub const GWL_STYLE: i32 = -16;
 pub const GWL_EXSTYLE: i32 = -20;
@@ -63,6 +66,7 @@ pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_FRAMECHANGED: u32 = 0x0020;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+pub const SWP_NOCOPYBITS: u32 = 0x0100;
 
 pub const HWND_TOP: Hwnd = 0 as Hwnd;
 pub const HWND_BOTTOM: Hwnd = 1 as Hwnd;
@@ -89,7 +93,15 @@ pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_SYSCOMMAND: u32 = 0x0112;
 pub const SC_CLOSE: Wparam = 0xF060;
+pub const SC_KEYMENU: Wparam = 0xF100;
 pub const WM_TIMER: u32 = 0x0113;
+pub const WM_HOTKEY: u32 = 0x0312;
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+pub const WM_POWERBROADCAST: u32 = 0x0218;
+pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
 pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
 pub const FILE_SHARE_READ: u32 = 0x0001;
@@ -109,11 +121,31 @@ pub const RDW_FRAME: u32 = 0x0400;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const TME_LEAVE: u32 = 0x0002;
+
+// Menu constants
+pub const MN_GETHMENU: u32 = 0x01E1;
+pub const TPM_LEFTALIGN: u32 = 0x0000;
+pub const TPM_LEFTBUTTON: u32 = 0x0000;
+pub const TPM_RIGHTBUTTON: u32 = 0x0002;
+pub const TPM_RETURNCMD: u32 = 0x0100;
+pub const MIIM_STRING: u32 = 0x00000001;
+pub const MIIM_BITMAP: u32 = 0x00000004;
+pub const MIIM_FTYPE: u32 = 0x00000100;
+pub const MIIM_DATA: u32 = 0x00000020;
+pub const MIIM_ID: u32 = 0x00000002;
+pub const MIIM_SUBMENU: u32 = 0x00000004;
+pub const MIIM_CHECKMARKS: u32 = 0x00000008;
+pub const MIIM_STATE: u32 = 0x00000001;
+pub const MIIM_TYPE: u32 = 0x00000001;
+pub const MF_SEPARATOR: u32 = 0x00000800;
+pub const MF_DISABLED: u32 = 0x00000003;
 
 // App custom messages
 pub const WM_APP_TOGGLE_HOME: u32 = 0x8020;
@@ -141,8 +173,10 @@ pub const WM_APP_WP_TRANS_READY: u32 = 0x8035;
 pub const WM_APP_VSYNC_TICK: u32 = 0x8036;
 pub const WM_APP_LAUNCH_RUN: u32 = 0x8037;
 pub const WM_APP_DRAG_STATE: u32 = 0x8038;
+pub const WM_APP_RESIZE_COALESCED: u32 = 0x8039;
 pub const WM_APP_NET_READY: u32 = 0x8039;
 pub const WM_APP_TITLE_CHANGED: u32 = 0x803A;
+pub const WM_APP_TRAY_MENU_READY: u32 = 0x803B;
 
 // WinEvents
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -150,10 +184,12 @@ pub const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
 pub const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 pub const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 pub const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+pub const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
 pub const EVENT_OBJECT_CREATE: u32 = 0x8000;
 pub const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 pub const EVENT_OBJECT_SHOW: u32 = 0x8002;
 pub const EVENT_OBJECT_HIDE: u32 = 0x8003;
+pub const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 pub const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 pub const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
 pub const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
@@ -168,6 +204,7 @@ pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 pub const DWMWA_BORDER_COLOR: u32 = 34;
 pub const DWMWCP_ROUND: u32 = 2;
 pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 4;
 
 // AppBar constants
 pub const ABM_NEW: u32 = 0;
@@ -299,6 +336,22 @@ pub struct CopyDataStruct {
 }
 
 #[repr(C)]
+#[derive(Clone, Default)]
+pub struct MENUITEMINFOW {
+    pub cb_size: u32,
+    pub f_mask: u32,
+    pub f_type: u32,
+    pub f_state: u32,
+    pub w_id: u32,
+    pub h_sub_menu: *mut c_void,
+    pub h_bmp_checked: *mut c_void,
+    pub h_bmp_unchecked: *mut c_void,
+    pub dw_item_data: usize,
+    pub cch: u32,
+    pub h_bmp_item: *mut c_void,
+}
+
+#[repr(C)]
 pub struct SystemTime {
     pub w_year: u16,
     pub w_month: u16,
@@ -311,7 +364,7 @@ pub struct SystemTime {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Guid {
     pub d1: u32,
     pub d2: u16,
@@ -422,6 +475,8 @@ extern "system" {
     pub fn DestroyIcon(hicon: Hicon) -> Bool;
     pub fn CopyIcon(hicon: Hicon) -> Hicon;
     pub fn GetAsyncKeyState(vk: i32) -> i16;
+    pub fn RegisterHotKey(hwnd: Hwnd, id: i32, fs_modifiers: u32, vk: u32) -> Bool;
+    pub fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> Bool;
     pub fn LockWorkStation() -> Bool;
     pub fn ExitWindowsEx(flags: u32, reason: u32) -> Bool;
     pub fn SetWindowRgn(hwnd: Hwnd, hrgn: Handle, redraw: Bool) -> i32;
@@ -433,6 +488,12 @@ extern "system" {
     pub fn CloseClipboard() -> Bool;
     pub fn GetClipboardData(fmt: u32) -> Handle;
     fn SendInput(c: u32, p: *const c_void, cb: i32) -> u32;
+    pub fn ReleaseCapture() -> Bool;
+    pub fn GetCapture() -> Hwnd;
+    pub fn TrackPopupMenu(h_menu: *mut c_void, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Hwnd, rect: *const Rect) -> Bool;
+    pub fn GetMenuItemCount(h_menu: *mut c_void) -> i32;
+    pub fn GetMenuItemInfoW(h_menu: *mut c_void, item: u32, by_position: Bool, mii: *mut MENUITEMINFOW) -> Bool;
+    pub fn GetSubMenu(h_menu: *mut c_void, pos: i32) -> *mut c_void;
 }
 
 #[repr(C)]
@@ -759,6 +820,26 @@ pub unsafe fn is_snip_overlay_hwnd(hwnd: Hwnd) -> bool {
     tl.contains("snipping tool overlay") || tl.contains("screen clipping")
 }
 
+pub fn recording_toolbar_rect() -> Option<Rect> {
+    unsafe {
+        let mut found: Option<Rect> = None;
+        unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
+            let out = &mut *(lp as *mut Option<Rect>);
+            if out.is_some() { return 0; }
+            let t = window_title(hwnd).to_ascii_lowercase();
+            if t.contains("recording toolbar") || t.contains("screen clip") {
+                let mut r = Rect::default();
+                if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) > 0 && (r.bottom - r.top) > 0 {
+                    *out = Some(r);
+                }
+            }
+            1
+        }
+        let _ = EnumWindows(cb, &mut found as *mut Option<Rect> as Lparam);
+        found
+    }
+}
+
 pub fn is_true_fullscreen_hwnd(hwnd: Hwnd) -> bool {
     if hwnd.is_null() { return false; }
     unsafe {
@@ -1044,6 +1125,7 @@ pub fn read_palette() -> Palette {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum BarPos {
     Top,
     Bottom,
@@ -1076,6 +1158,7 @@ impl BarPos {
 #[derive(Clone)]
 pub struct BarConfig {
     pub position: BarPos,
+    pub dock_edge: BarPos,
     pub thickness: i32,
     pub outer_margin: i32,
     pub pill_radius: i32,
@@ -1092,6 +1175,7 @@ impl Default for BarConfig {
     fn default() -> Self {
         Self {
             position: BarPos::Top,
+            dock_edge: BarPos::Left,
             thickness: 34,
             outer_margin: 5,
             pill_radius: 14,
@@ -1143,4 +1227,412 @@ pub fn save_config(c: &BarConfig) {
     full.bar = c.clone();
     full.animations.enabled = c.enable_animations;
     crate::config::save_live_config(&full);
+}
+
+// ========================================================================
+// Canonical window classification (capture exclusion, focus border, dock,
+// switcher, top-bar pill). One helper reused by every subsystem.
+// ========================================================================
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WinClassKind {
+    Managed,     // normal app window: tiling, border, dock, bar-pill eligible
+    Excluded,    // capture/tool/system overlay: never manage or list
+    DesktopShell, // Progman/WorkerW desktop windows: "Desktop" pill
+}
+
+impl Default for WinClassKind {
+    fn default() -> Self { Self::Managed }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WindowClassification {
+    pub kind: WinClassKind,
+    pub cls: String,
+    pub exe: String,
+    pub title: String,
+}
+
+pub fn classify_window(hwnd: Hwnd) -> WindowClassification {
+    let mut out = WindowClassification::default();
+    if hwnd.is_null() {
+        out.kind = WinClassKind::Excluded;
+        return out;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            out.kind = WinClassKind::Excluded;
+            return out;
+        }
+        out.cls = window_class(hwnd);
+        out.title = window_title(hwnd);
+        out.exe = process_image_path(hwnd);
+    }
+    let cls_low = out.cls.to_ascii_lowercase();
+    let exe_low = Path::new(&out.exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let t_low = out.title.to_ascii_lowercase();
+
+    // Caelestia's own overlay HWNDs are never managed.
+    if is_caelestia_own_hwnd(hwnd) {
+        out.kind = WinClassKind::Excluded;
+        return out;
+    }
+
+    // Capture / Snipping Tool / Screen Sketch family.
+    if exe_low == "snippingtool.exe"
+        || exe_low == "screenclippinghost.exe"
+        || exe_low == "screensketch.exe"
+        || exe_low.contains("screensketch")
+        || cls_low.starts_with("microsoft.screen")
+        || t_low == "recording toolbar"
+        || t_low.contains("recording toolbar")
+        || t_low.contains("snipping tool overlay")
+        || t_low.contains("screen clipping")
+        || t_low.contains("screenclip")
+    {
+        out.kind = WinClassKind::Excluded;
+        return out;
+    }
+
+    // System shells & desktop infrastructure.
+    if matches!(
+        cls_low.as_str(),
+        "progman" | "workerw" | "shell_traywnd" | "shell_secondarytraywnd" | "#32768"
+            | "tooltips_class32" | "notifyiconoverflowwindow"
+            | "toplevelwindowforoverflowxamland" | "tasklistthumbnailwnd"
+            | "multitaskingviewframe" | "foregroundstaging"
+            | "applicationmanager_desktopshellwindow"
+            | "xaml_windowedpopupclass" | "chrome_renderwidgethosthwnd"
+            | "windows.ui.composition.desktopwindowcontentbridge"
+    ) || cls_low.starts_with("ime")
+        || cls_low.contains("cand")
+        || cls_low.starts_with("dde")
+        || cls_low.starts_with("msctf")
+        || cls_low.starts_with("caelestia")
+    {
+        out.kind = WinClassKind::Excluded;
+        return out;
+    }
+
+    if cls_low == "progman" || cls_low == "workerw" {
+        out.kind = WinClassKind::DesktopShell;
+    }
+    out
+}
+
+/// Mirror rule for the dock opposite the bar. `dock_edge != bar_edge` is
+/// enforced by construction: T/B/R -> L, L -> R.
+#[inline]
+pub fn mirror_dock_edge_for_bar(bar_edge: BarPos) -> BarPos {
+    match bar_edge {
+        BarPos::Left => BarPos::Right,
+        BarPos::Right | BarPos::Top | BarPos::Bottom => BarPos::Left,
+    }
+}
+
+/// Call after loading/switching bar position to guarantee `dock_edge != bar_edge`.
+#[inline]
+pub fn enforce_dock_edge(bar: &mut BarConfig) {
+    if bar.dock_edge == bar.position {
+        bar.dock_edge = mirror_dock_edge_for_bar(bar.position);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ShellLayout {
+    pub bar_edge: BarPos,
+    pub dock_edge: BarPos,
+    pub bar_rect: Rect,
+    pub dock_rect: Rect,
+    pub work_area: Rect,
+    pub inset_left: i32,
+    pub inset_top: i32,
+    pub inset_right: i32,
+    pub inset_bottom: i32,
+    pub slide_dx: i32, // -x when the dock is on the Left, +x when on the Right
+}
+
+/// Pure shell-layout resolver. Given the bar edge and monitor/dpi geometry,
+/// compute bar/dock rects, work-area insets, the dock slide vector, and the
+/// dock-toolbar mirror edge. No side effects: no window mutation, no appbar
+/// calls. `dpi_scale` scales physical dock/bar sizes; pass 1.0 when the
+/// monitor rect is already in physical pixels.
+pub fn resolve_shell_layout(
+    bar_edge: BarPos,
+    monitor_rect: Rect,
+    dpi_scale: f32,
+    bar_thickness: i32,
+    bar_margin: i32,
+    dock_width: i32,
+    dock_height: i32,
+) -> ShellLayout {
+    let dpi = dpi_scale.max(1.0);
+    let m = monitor_rect;
+    let mw = (m.right - m.left).max(1);
+    let mh = (m.bottom - m.top).max(1);
+    let h_res = ((bar_thickness as f32) * dpi) as i32 + bar_margin * 2;
+    let v_res = (48.0_f32 * dpi) as i32 + bar_margin * 2;
+    let dock_w = (((dock_width as f32) * dpi) as i32).max(1);
+    let dock_h = (((dock_height as f32) * dpi) as i32).max(1);
+
+    let dock_edge = mirror_dock_edge_for_bar(bar_edge);
+    let slide_dx = match dock_edge {
+        BarPos::Left => -1i32,
+        BarPos::Right => 1i32,
+        BarPos::Top | BarPos::Bottom => 0,
+    };
+
+    // Bar rect
+    let (bar_x, bar_y, bar_w, bar_h) = match bar_edge {
+        BarPos::Top => (m.left + bar_margin, m.top + bar_margin, (mw - bar_margin * 4).max(400), h_res),
+        BarPos::Bottom => (m.left + bar_margin, m.bottom - bar_margin - h_res, (mw - bar_margin * 4).max(400), h_res),
+        BarPos::Left => (m.left + bar_margin, m.top + bar_margin, v_res, (mh - bar_margin * 2).max(400)),
+        BarPos::Right => (m.right - bar_margin - v_res, m.top + bar_margin, v_res, (mh - bar_margin * 2).max(400)),
+    };
+    let bar_rect = Rect { left: bar_x, top: bar_y, right: bar_x + bar_w, bottom: bar_y + bar_h };
+
+    // Dock rect (anchored on its edge, sliding inward from that edge)
+    let (dock_x, dock_y, dock_w2, dock_h2) = match dock_edge {
+        BarPos::Left => (m.left + bar_margin, m.top + bar_margin, dock_w, dock_h.min(mh.max(1)).clamp(200, mh)),
+        BarPos::Right => (m.right - bar_margin - dock_w, m.top + bar_margin, dock_w, dock_h.min(mh.max(1)).clamp(200, mh)),
+        BarPos::Top => (m.left + bar_margin, m.top + bar_margin, dock_w.clamp(200, mw.max(1)), dock_h),
+        BarPos::Bottom => (m.left + bar_margin, m.bottom - bar_margin - dock_h, dock_w.clamp(200, mw.max(1)), dock_h),
+    };
+    let dock_rect = Rect { left: dock_x, top: dock_y, right: dock_x + dock_w2, bottom: dock_y + dock_h2 };
+
+    // Work area = monitor minus bar edge inset and dock edge inset
+    let mut wa = Rect { left: m.left, top: m.top, right: m.right, bottom: m.bottom };
+    let (mut il, mut it, mut ir, mut ib) = (0i32, 0i32, 0i32, 0i32);
+    match bar_edge {
+        BarPos::Top => { it = h_res; wa.top = m.top + h_res; }
+        BarPos::Bottom => { ib = h_res; wa.bottom = m.bottom - h_res; }
+        BarPos::Left => { il = v_res; wa.left = m.left + v_res; }
+        BarPos::Right => { ir = v_res; wa.right = m.right - v_res; }
+    }
+    match dock_edge {
+        BarPos::Left => { il = il.max(dock_w); wa.left = wa.left.max(m.left + dock_w); }
+        BarPos::Right => { ir = ir.max(dock_w); wa.right = wa.right.min(m.right - dock_w); }
+        BarPos::Top => { it = it.max(dock_h); wa.top = wa.top.max(m.top + dock_h); }
+        BarPos::Bottom => { ib = ib.max(dock_h); wa.bottom = wa.bottom.min(m.bottom - dock_h); }
+    }
+
+    ShellLayout { bar_edge, dock_edge, bar_rect, dock_rect, work_area: wa, inset_left: il, inset_top: it, inset_right: ir, inset_bottom: ib, slide_dx }
+}
+
+// ========================================================================
+// Core Audio / MMDevice COM bindings (raw vtable, mirrors sys.rs style)
+// ========================================================================
+
+pub const CLSCTX_ALL: u32 = 23;
+
+pub const DEVICE_STATE_ACTIVE: u32 = 0x00000001;
+pub const DEVICE_STATE_DISABLED: u32 = 0x00000002;
+pub const DEVICE_STATE_NOTPRESENT: u32 = 0x00000004;
+pub const DEVICE_STATE_UNPLUGGED: u32 = 0x00000008;
+
+pub const EDATA_FLOW_E_CONSOLE: u32 = 0;
+pub const EDATA_FLOW_E_MULTIMEDIA: u32 = 1;
+pub const EDATA_FLOW_E_COMMUNICATIONS: u32 = 2;
+pub const EDATA_FLOW_E_ALL: u32 = 3;
+
+pub const ER_E_CONSOLE: u32 = 0;
+pub const ER_E_MULTIMEDIA: u32 = 1;
+pub const ER_E_COMMUNICATIONS: u32 = 2;
+
+// Failure HRESULTs that trigger endpoint re-acquisition.
+pub const AUDCLNT_E_DEVICE_INVALIDATED: Hresult = 0x88890008u32 as i32;
+pub const RPC_E_DISCONNECTED: Hresult = 0x80010108u32 as i32;
+
+// CLSID_MMDeviceEnumerator = {BCDE0395-E52F-467C-8E3D-C4579291692E}
+pub const CLSID_MMDEV_ENUM: Guid = make_guid(0xBCDE0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]);
+// IID_IMMDeviceEnumerator = {A95664D2-9614-4F35-A746-DE8DB63617E6}
+pub const IID_IMMDEV_ENUM: Guid = make_guid(0xA95664D2, 0x9614, 0x4F35, [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]);
+// IID_IAudioEndpointVolume = {5CDF2C82-841E-4546-9722-0CF74078229A}
+pub const IID_IAUDIO_END_VOL: Guid = make_guid(0x5CDF2C82, 0x841E, 0x4546, [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A]);
+// IID_IMMNotificationClient = {7991EEC9-7E89-4D89-84C8-1C619606008F}
+pub const IID_IMM_NOTIF_CLIENT: Guid = make_guid(0x7991EEC9, 0x7E89, 0x4D89, [0x84, 0xC8, 0x1C, 0x61, 0x96, 0x06, 0x00, 0x8F]);
+// IID_IPolicyConfig = {870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}
+pub const IID_IPOLICY_CONFIG: Guid = make_guid(0x870AF99C, 0x171D, 0x4F9E, [0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9]);
+// CLSID_PolicyConfigClient (CLSID_POLICY_CONFIG) - CoCreateInstance this with
+// IID_IPOLICY_CONFIG to get IPolicyConfig for SetDefaultEndpoint.
+pub const CLSID_POLICY_CONFIG: Guid = make_guid(0x294D55C0, 0xFB45, 0x40D8, [0x81, 0x77, 0x29, 0xC9, 0x5A, 0x69, 0xE1, 0xB4]);
+// IID_IAudioEndpointVolumeCallback
+pub const IID_AEPV_CALLBACK: Guid = make_guid(0x657804FA, 0xD6AD, 0x4492, [0xAE, 0x14, 0x22, 0x47, 0xD9, 0xE7, 0x7D, 0x48]);
+
+// IMMDeviceEnumerator vtable offsets (IUnknown = 0..2)
+// 3: EnumAudioEndpoints, 4: GetDefaultAudioEndpoint, 5: GetDevice,
+// 6: RegisterEndpointNotificationCallback, 7: UnregisterEndpointNotificationCallback
+pub const IMMDEV_ENUM_REGISTER_CALLBACK: usize = 6;
+pub const IMMDEV_ENUM_UNREGISTER_CALLBACK: usize = 7;
+
+// IMMDevice vtable offsets (IUnknown = 0..2)
+// 3: Activate, 4: OpenPropertyStore, 5: GetId, 6: GetState
+pub const IMMDEV_OPEN_PROP_STORE: usize = 4;
+pub const IMMDEV_GET_ID: usize = 5;
+pub const IMMDEV_GET_STATE: usize = 6;
+
+// IAudioEndpointVolume vtable offsets (IUnknown = 0..2)
+// 3: RegisterControlChangeNotify, 4: UnregisterControlChangeNotify
+pub const AEPV_REGISTER_CALLBACK: usize = 3;
+pub const AEPV_UNREGISTER_CALLBACK: usize = 4;
+
+// IPropertyStore vtable offsets (IUnknown = 0..2)
+// 3: GetCount, 4: GetAt, 5: GetValue
+pub const IPROP_STORE_GET_VALUE: usize = 5;
+
+// PKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, pid 14
+pub const PKEY_DEVICE_FRIENDLYNAME_FMTID: Guid =
+    make_guid(0xA45C254E, 0xDF1C, 0x4EFD, [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0]);
+pub const PKEY_DEVICE_FRIENDLYNAME_PID: u32 = 14;
+
+// ========================================================================
+// WLAN (wlanapi.dll) constants and structures
+// ========================================================================
+
+pub const WLAN_INTERFACE_STATE_NOT_READY: u32 = 0;
+pub const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
+pub const WLAN_INTERFACE_STATE_ADHOC_NETWORK_FORMED: u32 = 2;
+pub const WLAN_INTERFACE_STATE_DISCONNECTING: u32 = 3;
+pub const WLAN_INTERFACE_STATE_DISCONNECTED: u32 = 4;
+pub const WLAN_INTERFACE_STATE_ASSOCIATING: u32 = 5;
+pub const WLAN_INTERFACE_STATE_DISCOVERING: u32 = 6;
+pub const WLAN_INTERFACE_STATE_AUTHENTICATING: u32 = 7;
+
+pub const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
+pub const WLAN_CONNECTION_MODE_TEMPORARY: u32 = 1;
+pub const WLAN_CONNECTION_MODE_SECURED: u32 = 2;
+pub const WLAN_CONNECTION_MODE_AUTO: u32 = 3;
+pub const WLAN_CONNECTION_MODE_DISCOVER_PREVIEW: u32 = 4;
+pub const WLAN_CONNECTION_MODE_INVALID: u32 = 5;
+
+pub const WLAN_REASON_CODE_SUCCESS: u32 = 0;
+
+pub const WLAN_AVAILABLE_NETWORK_CONNECTED: u32 = 1;
+pub const WLAN_AVAILABLE_NETWORK_HAS_PROFILE: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WlanInterfaceInfo {
+    pub guid: Guid,
+    pub description: [u16; 256],
+    pub state: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WlanAvailableNetwork {
+    pub profile_name: [u16; 256],
+    pub dot11_ssid: crate::sys::Dot11Ssid,
+    pub dot11_bss_type: u32,
+    pub number_of_bssids: u32,
+    pub network_connectable: i32,
+    pub wlan_not_reason_code: u32,
+    pub number_of_phy_types: u32,
+    pub dot11_phy_types: [u32; 8],
+    pub more_phy_types: i32,
+    pub wlan_signal_quality: u32,
+    pub security_enabled: i32,
+    pub dot11_default_auth_algorithm: u32,
+    pub dot11_default_cipher_algorithm: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[link(name = "wlanapi")]
+extern "system" {
+    fn WlanDeleteProfile(ch: Handle, guid: *const Guid, profile_name: *const u16, res: *mut c_void) -> u32;
+}
+
+// ========================================================================
+// Bluetooth (BluetoothAPIs.dll)
+// ========================================================================
+
+#[link(name = "BluetoothAPIs")]
+extern "system" {
+    pub fn BluetoothRemoveDevice(address: *const u64) -> u32;
+}
+
+// ========================================================================
+// Unit tests for pure shell-layout logic
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_dock_edge_for_bar_tests() {
+        // T/B/R -> L, L -> R
+        assert_eq!(mirror_dock_edge_for_bar(BarPos::Top), BarPos::Left);
+        assert_eq!(mirror_dock_edge_for_bar(BarPos::Bottom), BarPos::Left);
+        assert_eq!(mirror_dock_edge_for_bar(BarPos::Right), BarPos::Left);
+        assert_eq!(mirror_dock_edge_for_bar(BarPos::Left), BarPos::Right);
+    }
+
+    #[test]
+    fn enforce_dock_edge_tests() {
+        // When dock_edge != position, no change
+        let mut bar = BarConfig { position: BarPos::Top, dock_edge: BarPos::Left, ..Default::default() };
+        enforce_dock_edge(&mut bar);
+        assert_eq!(bar.dock_edge, BarPos::Left);
+
+        // When dock_edge == position, mirror
+        let mut bar = BarConfig { position: BarPos::Top, dock_edge: BarPos::Top, ..Default::default() };
+        enforce_dock_edge(&mut bar);
+        assert_eq!(bar.dock_edge, BarPos::Left);
+
+        let mut bar = BarConfig { position: BarPos::Left, dock_edge: BarPos::Left, ..Default::default() };
+        enforce_dock_edge(&mut bar);
+        assert_eq!(bar.dock_edge, BarPos::Right);
+    }
+
+    #[test]
+    fn resolve_shell_layout_tests() {
+        let monitor = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+        // Bar = Top -> Dock = Left
+        let layout = resolve_shell_layout(BarPos::Top, monitor, 1.0, 34, 5, 34, 400);
+        assert_eq!(layout.bar_edge, BarPos::Top);
+        assert_eq!(layout.dock_edge, BarPos::Left);
+        assert_eq!(layout.slide_dx, -1);
+
+        // Bar = Bottom -> Dock = Left
+        let layout = resolve_shell_layout(BarPos::Bottom, monitor, 1.0, 34, 5, 34, 400);
+        assert_eq!(layout.bar_edge, BarPos::Bottom);
+        assert_eq!(layout.dock_edge, BarPos::Left);
+        assert_eq!(layout.slide_dx, -1);
+
+        // Bar = Left -> Dock = Right
+        let layout = resolve_shell_layout(BarPos::Left, monitor, 1.0, 34, 5, 34, 400);
+        assert_eq!(layout.bar_edge, BarPos::Left);
+        assert_eq!(layout.dock_edge, BarPos::Right);
+        assert_eq!(layout.slide_dx, 1);
+
+        // Bar = Right -> Dock = Left
+        let layout = resolve_shell_layout(BarPos::Right, monitor, 1.0, 34, 5, 34, 400);
+        assert_eq!(layout.bar_edge, BarPos::Right);
+        assert_eq!(layout.dock_edge, BarPos::Left);
+        assert_eq!(layout.slide_dx, -1);
+
+        // Dock edge != bar edge always
+        for bar_edge in [BarPos::Top, BarPos::Bottom, BarPos::Left, BarPos::Right] {
+            let layout = resolve_shell_layout(bar_edge, monitor, 1.0, 34, 5, 34, 400);
+            assert_ne!(layout.dock_edge, layout.bar_edge, "dock_edge must differ from bar_edge for {:?}", bar_edge);
+        }
+
+        // Work-area excludes bar edge and dock edge
+        let layout = resolve_shell_layout(BarPos::Top, monitor, 1.0, 34, 5, 34, 400);
+        assert_eq!(layout.inset_top, 34 + 10); // h_res + margin*2... actually h_res = 34+10 = 44
+        assert!(layout.work_area.top > monitor.top);
+        assert!(layout.work_area.left > monitor.left); // dock on left
+
+        let layout = resolve_shell_layout(BarPos::Bottom, monitor, 1.0, 34, 5, 34, 400);
+        assert!(layout.work_area.bottom < monitor.bottom);
+
+        let layout = resolve_shell_layout(BarPos::Left, monitor, 1.0, 34, 5, 34, 400);
+        assert!(layout.work_area.left > monitor.left);
+    }
 }

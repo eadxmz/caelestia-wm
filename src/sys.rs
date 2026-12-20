@@ -395,61 +395,63 @@ pub fn toggle_power_plan() -> bool {
 // WLAN & Bluetooth
 // ============================================================
 #[repr(C)]
-struct WlanInterfaceInfo { guid: Guid, desc: [u16; 256], state: u32 }
+pub struct WlanInterfaceInfo { pub guid: Guid, pub desc: [u16; 256], pub state: u32 }
 #[repr(C)]
-struct WlanInterfaceInfoList { num_items: u32, index: u32, items: [WlanInterfaceInfo; 1] }
+pub struct WlanInterfaceInfoList { pub num_items: u32, pub index: u32, pub items: [WlanInterfaceInfo; 1] }
 #[repr(C)]
-struct Dot11Ssid { len: u32, ssid: [u8; 32] }
+#[derive(Clone, Copy)]
+pub struct Dot11Ssid { pub len: u32, pub ssid: [u8; 32] }
 #[repr(C)]
-struct WlanConnAssoc {
-    dot11_ssid: Dot11Ssid, bss_type: u32, bssid: [u8; 6], phy_type: u32, phy_idx: u32,
-    signal_quality: u32, rx_rate: u32, tx_rate: u32,
+pub struct WlanConnAssoc {
+    pub dot11_ssid: Dot11Ssid, pub bss_type: u32, pub bssid: [u8; 6], pub phy_type: u32, pub phy_idx: u32,
+    pub signal_quality: u32, pub rx_rate: u32, pub tx_rate: u32,
 }
 #[repr(C)]
-struct WlanConnAttr {
-    state: u32, conn_mode: u32, profile: [u16; 256], assoc: WlanConnAssoc, _pad: [u32; 4],
+pub struct WlanConnAttr {
+    pub state: u32, pub conn_mode: u32, pub profile: [u16; 256], pub assoc: WlanConnAssoc, pub _pad: [u32; 4],
 }
 #[repr(C)]
-struct WlanAvailNet {
-    profile: [u16; 256], dot11_ssid: Dot11Ssid, bss_type: u32, num_bssids: u32,
-    connectable: Bool, not_conn_reason: u32, phy_types_num: u32, phy_types: [u32; 8],
-    more_phy: Bool, signal_quality: u32, sec_enabled: Bool, def_auth: u32, def_cipher: u32, flags: u32, _r: u32,
+pub struct WlanAvailNet {
+    pub profile: [u16; 256], pub dot11_ssid: Dot11Ssid, pub bss_type: u32, pub num_bssids: u32,
+    pub connectable: Bool, pub not_conn_reason: u32, pub phy_types_num: u32, pub phy_types: [u32; 8],
+    pub more_phy: Bool, pub signal_quality: u32, pub sec_enabled: Bool, pub def_auth: u32, pub def_cipher: u32, pub flags: u32, pub _r: u32,
 }
 #[repr(C)]
-struct WlanAvailNetList { num_items: u32, index: u32, items: [WlanAvailNet; 1] }
+pub struct WlanAvailNetList { pub num_items: u32, pub index: u32, pub items: [WlanAvailNet; 1] }
 
 #[repr(C)]
-struct BluetoothDeviceSearchParams {
-    dw_size: u32, ret_auth: Bool, ret_rem: Bool, ret_unk: Bool, ret_conn: Bool, issue_inq: Bool, timeout_mult: u8, h_radio: Handle,
+pub struct BluetoothDeviceSearchParams {
+    pub dw_size: u32, pub ret_auth: Bool, pub ret_rem: Bool, pub ret_unk: Bool, pub ret_conn: Bool, pub issue_inq: Bool, pub timeout_mult: u8, pub h_radio: Handle,
 }
 #[repr(C)]
-struct BluetoothDeviceInfo {
-    dw_size: u32, addr: u64, dev_class: u32, connected: Bool, remembered: Bool, authenticated: Bool,
-    last_seen: [u16; 8], last_used: [u16; 8], name: [u16; 248],
+pub struct BluetoothDeviceInfo {
+    pub dw_size: u32, pub addr: u64, pub dev_class: u32, pub connected: Bool, pub remembered: Bool, pub authenticated: Bool,
+    pub last_seen: [u16; 8], pub last_used: [u16; 8], pub name: [u16; 248],
 }
 
 #[repr(C)]
-struct WlanConnectionParameters {
-    wlan_connection_mode: u32, // 0 = profile
-    str_profile: *const u16,
-    p_dot11_ssid: *const Dot11Ssid,
-    p_desired_bssid_list: *const c_void,
-    dot11_bss_type: u32, // 1 = infrastructure
-    dw_flags: u32,
+pub struct WlanConnectionParameters {
+    pub wlan_connection_mode: u32, // 0 = profile
+    pub str_profile: *const u16,
+    pub p_dot11_ssid: *const Dot11Ssid,
+    pub p_desired_bssid_list: *const c_void,
+    pub dot11_bss_type: u32, // 1 = infrastructure
+    pub dw_flags: u32,
 }
 
 #[link(name = "wlanapi")]
 extern "system" {
-    fn WlanOpenHandle(ver: u32, res: *mut c_void, neg: *mut u32, ch: *mut Handle) -> u32;
-    fn WlanCloseHandle(ch: Handle, res: *mut c_void) -> u32;
-    fn WlanEnumInterfaces(ch: Handle, res: *mut c_void, list: *mut *mut WlanInterfaceInfoList) -> u32;
-    fn WlanQueryInterface(ch: Handle, guid: *const Guid, op: u32, res: *mut c_void, sz: *mut u32, data: *mut *mut c_void, vt: *mut u32) -> u32;
-    fn WlanGetAvailableNetworkList(ch: Handle, guid: *const Guid, fl: u32, res: *mut c_void, list: *mut *mut WlanAvailNetList) -> u32;
-    fn WlanScan(ch: Handle, guid: *const Guid, ssid: *const c_void, ie: *const c_void, res: *mut c_void) -> u32;
-    fn WlanSetProfile(ch: Handle, guid: *const Guid, flags: u32, xml: *const u16, all_user_sec: *const u16, overwrite: Bool, res: *mut c_void, reason: *mut u32) -> u32;
-    fn WlanConnect(ch: Handle, guid: *const Guid, params: *const WlanConnectionParameters, res: *mut c_void) -> u32;
-    fn WlanDisconnect(ch: Handle, guid: *const Guid, res: *mut c_void) -> u32;
-    fn WlanFreeMemory(mem: *mut c_void);
+    pub fn WlanOpenHandle(ver: u32, res: *mut c_void, neg: *mut u32, ch: *mut Handle) -> u32;
+    pub fn WlanCloseHandle(ch: Handle, res: *mut c_void) -> u32;
+    pub fn WlanEnumInterfaces(ch: Handle, res: *mut c_void, list: *mut *mut WlanInterfaceInfoList) -> u32;
+    pub fn WlanQueryInterface(ch: Handle, guid: *const Guid, op: u32, res: *mut c_void, sz: *mut u32, data: *mut *mut c_void, vt: *mut u32) -> u32;
+    pub fn WlanGetAvailableNetworkList(ch: Handle, guid: *const Guid, fl: u32, res: *mut c_void, list: *mut *mut WlanAvailNetList) -> u32;
+    pub fn WlanScan(ch: Handle, guid: *const Guid, ssid: *const c_void, ie: *const c_void, res: *mut c_void) -> u32;
+    pub fn WlanSetProfile(ch: Handle, guid: *const Guid, flags: u32, xml: *const u16, all_user_sec: *const u16, overwrite: Bool, res: *mut c_void, reason: *mut u32) -> u32;
+    pub fn WlanConnect(ch: Handle, guid: *const Guid, params: *const WlanConnectionParameters, res: *mut c_void) -> u32;
+    pub fn WlanDisconnect(ch: Handle, guid: *const Guid, res: *mut c_void) -> u32;
+    pub fn WlanDeleteProfile(ch: Handle, guid: *const Guid, profile_name: *const u16, res: *mut c_void) -> u32;
+    pub fn WlanFreeMemory(mem: *mut c_void);
 }
 
 #[link(name = "bthprops")]
@@ -594,7 +596,7 @@ unsafe extern "C" fn bt_enum_collector(
     });
 }
 
-fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem>) {
+pub fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem>) {
     let mut raw: Vec<BtItem> = Vec::new();
     unsafe {
         let _ = crate::gpu::gpu_bt_query_devices(
@@ -777,7 +779,7 @@ fn xml_escape(s: &str) -> String {
     o
 }
 
-fn build_wlan_profile_xml(ssid: &str, key: &str, auth_alg: u32, cipher_alg: u32) -> String {
+pub fn build_wlan_profile_xml(ssid: &str, key: &str, auth_alg: u32, cipher_alg: u32) -> String {
     let ssid_esc = xml_escape(ssid);
     let hex_ssid: String = ssid.as_bytes().iter().map(|b| format!("{:02X}", b)).collect();
     let (auth_str, enc_str, key_elem) = if auth_alg == 1 || key.is_empty() {
@@ -987,11 +989,14 @@ pub struct TrayItem {
     pub uid: u32,
     pub cb_msg: u32,
     pub version: u32,
+    pub pid: u32,
     pub icon: Hicon,
     pub exe_path: String,
     pub title: String,
     pub hidden: bool,
     pub guid: [u8; 16],
+    pub screen_x: i32,
+    pub screen_y: i32,
 }
 
 fn utf16le_z(bytes: &[u8]) -> String {
@@ -1082,6 +1087,20 @@ pub unsafe fn handle_tray_copydata(items: &mut Vec<TrayItem>, cache: &mut IconCa
                         changed = true;
                     }
                 }
+                // Update cursor position and pid on every modify
+                let mut pt = Point::default();
+                let _ = GetCursorPos(&mut pt);
+                if ex.screen_x != pt.x || ex.screen_y != pt.y {
+                    ex.screen_x = pt.x;
+                    ex.screen_y = pt.y;
+                    changed = true;
+                }
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(target_hwnd, &mut pid);
+                if ex.pid != pid {
+                    ex.pid = pid;
+                    changed = true;
+                }
             }
         } else if nim != 4 {
             let title = if tip.trim().is_empty() { stem } else { tip.trim().to_string() };
@@ -1091,10 +1110,16 @@ pub unsafe fn handle_tray_copydata(items: &mut Vec<TrayItem>, cache: &mut IconCa
                     cache.path_cache.insert(tray_key, Some(b));
                 }
             }
+            let mut pt = Point::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(target_hwnd, &mut pid);
             items.push(TrayItem {
                 hwnd: target_hwnd, uid, cb_msg: ucb,
                 version: if nim == 0 { 0 } else { uver },
+                pid,
                 icon: null_mut(), exe_path: exe, title, hidden, guid,
+                screen_x: pt.x, screen_y: pt.y,
             });
             changed = true;
         }
@@ -1105,6 +1130,8 @@ pub unsafe fn handle_tray_copydata(items: &mut Vec<TrayItem>, cache: &mut IconCa
 pub fn activate_tray_item(it: &TrayItem, right_click: bool) {
     if it.hwnd.is_null() || it.cb_msg == 0 { return; }
     unsafe {
+        // Release Caelestia's mouse capture first if held
+        let _ = ReleaseCapture();
         let mut pid = 0u32;
         let _ = GetWindowThreadProcessId(it.hwnd, &mut pid);
         if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
@@ -1244,20 +1271,23 @@ pub fn index_apps() -> Vec<AppEntry> {
     let mut seen = HashMap::<String, bool>::new();
     let mut add = |name: &str, target: &str| {
         let clean = name.trim();
-        let key = clean.to_ascii_lowercase();
-        if !key.is_empty() && !target.trim().is_empty() && !seen.contains_key(&key) {
+        let target_clean = target.trim();
+        // Dedup by canonical target path (normalized lowercase) so the same
+        // executable appears once even if discovered via .lnk, shim, or AppID.
+        let key = target_clean.to_ascii_lowercase();
+        if !clean.is_empty() && !target_clean.is_empty() && !seen.contains_key(&key) {
             seen.insert(key, true);
-            items.push(AppEntry { name: clean.to_string(), target: target.trim().to_string(), kind: 0 });
+            items.push(AppEntry { name: clean.to_string(), target: target_clean.to_string(), kind: 0 });
         }
     };
 
-    add("Alacritty Terminal", r"C:\Program Files\Alacritty\alacritty.exe");
-    add("Files (RustyFiles)", &resolve_files_app());
+    add("Alacritty", r"C:\Program Files\Alacritty\alacritty.exe");
+    add("Files", &resolve_files_app());
     add("Zen Browser", r"C:\Program Files\Zen Browser\zen.exe");
     let core_len = 3usize;
 
     let mut found = Vec::new();
-    found.push(("Run Dialog".to_string(), r"explorer.exe shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}".to_string()));
+    found.push(("Run".to_string(), "RUN_DIALOG".to_string()));
     found.push(("About Windows (winver)".to_string(), r"C:\Windows\System32\winver.exe".to_string()));
     found.push(("Command Prompt (cmd)".to_string(), r"C:\Windows\System32\cmd.exe".to_string()));
     found.push(("Control Panel".to_string(), r"C:\Windows\System32\control.exe".to_string()));
@@ -1643,9 +1673,56 @@ pub fn trigger_sync_theme() {
     sync_theme_for_path(None);
 }
 
+// Palette cache keyed by (canonical_path, file_size, mtime) to avoid
+// re-running matugen on unchanged wallpapers.
+static PALETTE_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, u64, u64), PaletteCacheEntry>>> = std::sync::OnceLock::new();
+
+#[derive(Clone)]
+struct PaletteCacheEntry {
+    primary: String,
+    on_primary: String,
+    primary_container: String,
+    secondary: String,
+    tertiary: String,
+    muted: String,
+    fg: String,
+}
+
+fn palette_cache_get(key: &(String, u64, u64)) -> Option<PaletteCacheEntry> {
+    if let Ok(cache) = PALETTE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new())).lock() {
+        cache.get(key).cloned()
+    } else {
+        None
+    }
+}
+
+fn palette_cache_put(key: (String, u64, u64), entry: PaletteCacheEntry) {
+    if let Ok(mut m) = PALETTE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new())).lock() {
+        m.insert(key, entry);
+    }
+}
+
 pub fn sync_theme_for_path(hint: Option<PathBuf>) {
     thread::spawn(move || {
         let Some(wp_path) = resolve_wallpaper_path(hint) else { return; };
+        let Ok(metadata) = fs::metadata(&wp_path) else { return; };
+        let key = (
+            wp_path.to_string_lossy().to_string(),
+            metadata.len(),
+            metadata.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        );
+        // Check cache first
+        if let Some(cached) = palette_cache_get(&key) {
+            let _ = fs::write(config_dir().join("caelestia-palette.json"), format!(
+                "{{\n  \"primary\": \"{}\",\n  \"onPrimary\": \"{}\",\n  \"secondary\": \"{}\",\n  \"tertiary\": \"{}\",\n  \"muted\": \"{}\",\n  \"fg\": \"{}\"\n}}\n",
+                cached.primary, cached.on_primary, cached.secondary, cached.tertiary, cached.muted, cached.fg
+            ));
+            let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !mh.is_null() {
+                unsafe { let _ = PostMessageW(mh, WM_APP_SYNC_THEME, 0, 0); }
+            }
+            return;
+        }
         let up = env::var("USERPROFILE").unwrap_or_default();
         let cargo_matugen = PathBuf::from(&up).join(r".cargo\bin\matugen.exe");
         let matugen = if cargo_matugen.exists() { cargo_matugen } else { PathBuf::from("matugen.exe") };
@@ -1748,10 +1825,80 @@ pub fn sync_theme_for_path(hint: Option<PathBuf>) {
             }
             let _ = fs::write(&ff_path, out_ff);
         }
+
+        // Cache the computed palette keyed by (path, size, mtime)
+        let entry = PaletteCacheEntry {
+            primary, on_primary, primary_container: primary_cont, secondary, tertiary, muted, fg,
+        };
+        palette_cache_put(key, entry);
     });
 }
 
 pub fn apply_wallpaper(path: &Path) {
     set_desktop_wallpaper_only(path);
     sync_theme_for_path(Some(path.to_path_buf()));
+}
+
+// ========================================================================
+// Unit tests for XML escaping
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_tests() {
+        // No special chars -> unchanged
+        assert_eq!(xml_escape("hello world"), "hello world");
+
+        // Ampersand
+        assert_eq!(xml_escape("a & b"), "a &amp; b");
+
+        // Less than
+        assert_eq!(xml_escape("a < b"), "a &lt; b");
+
+        // Greater than
+        assert_eq!(xml_escape("a > b"), "a &gt; b");
+
+        // Double quote
+        assert_eq!(xml_escape("a \" b"), "a &quot; b");
+
+        // Single quote
+        assert_eq!(xml_escape("a ' b"), "a &apos; b");
+
+        // All special chars
+        assert_eq!(xml_escape("&<>'\""), "&amp;&lt;&gt;&apos;&quot;");
+
+        // Empty string
+        assert_eq!(xml_escape(""), "");
+    }
+
+    #[test]
+    fn build_wlan_profile_xml_tests() {
+        // Open network (auth_alg == 1)
+        let xml = build_wlan_profile_xml("MyNet", "", 1, 1);
+        assert!(xml.contains("MyNet"));
+        assert!(xml.contains("<authentication>open</authentication>"));
+        assert!(xml.contains("<encryption>none</encryption>"));
+        assert!(!xml.contains("keyMaterial"));
+
+        // WPA2-PSK with key
+        let xml = build_wlan_profile_xml("MyNet", "mypassword", 4, 4);
+        assert!(xml.contains("MyNet"));
+        assert!(xml.contains("<authentication>WPAPSK</authentication>"));
+        assert!(xml.contains("<encryption>AES</encryption>"));
+        assert!(xml.contains("mypassword"));
+
+        // WPA3-SAE
+        let xml = build_wlan_profile_xml("MyNet", "mypassword", 9, 4);
+        assert!(xml.contains("<authentication>WPA3SAE</authentication>"));
+
+        // SSID with special chars (XML escaping)
+        let xml = build_wlan_profile_xml("My&Net<>\",'", "pass", 4, 4);
+        assert!(xml.contains("&amp;"));
+        assert!(xml.contains("&lt;"));
+        assert!(xml.contains("&gt;"));
+        assert!(xml.contains("&quot;"));
+        assert!(xml.contains("&apos;"));
+    }
 }

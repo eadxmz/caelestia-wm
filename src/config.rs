@@ -174,6 +174,9 @@ pub struct GeneralConfig {
     pub block_win_a: bool,
     pub pass_win_v_clipboard: bool,
     pub dock_enabled: bool,
+    /// Minimum readable pane dimension (px). Splits that would produce a pane
+    /// smaller than this are parked/floated instead of collapsing to slivers.
+    pub min_pane: i32,
 }
 
 impl Default for GeneralConfig {
@@ -191,6 +194,7 @@ impl Default for GeneralConfig {
             block_win_a: true,
             pass_win_v_clipboard: true,
             dock_enabled: true,
+            min_pane: 300,
         }
     }
 }
@@ -384,7 +388,7 @@ pub fn default_keybinds() -> Vec<(String, String)> {
         ("win+shift+enter".into(), "launch_terminal_admin".into()),
         ("ctrl+enter".into(), "launch_terminal".into()),
         ("ctrl+shift+enter".into(), "launch_terminal_admin".into()),
-        ("alt+enter".into(), "open_launcher".into()),
+        ("alt+space".into(), "open_launcher".into()),
         ("win+space".into(), "open_launcher".into()),
         ("win+s".into(), "open_launcher".into()),
         ("win+shift+s".into(), "screen_snip".into()),
@@ -795,6 +799,7 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 "block_win_a" => cfg.general.block_win_a = parse_bool(&val, true),
                 "pass_win_v_clipboard" => cfg.general.pass_win_v_clipboard = parse_bool(&val, true),
                 "dock_enabled" => cfg.general.dock_enabled = parse_bool(&val, true),
+                "min_pane" => cfg.general.min_pane = parse_i32(&val, 300).clamp(100, 1000),
                 _ => {}
             },
             "animations" => match key.as_str() {
@@ -808,7 +813,14 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 _ => {}
             },
             "bar" => match key.as_str() {
-                "position" => cfg.bar.position = BarPos::from_str(&val),
+                "position" => {
+                    cfg.bar.position = BarPos::from_str(&val);
+                    crate::win32::enforce_dock_edge(&mut cfg.bar);
+                }
+                "dock_edge" => {
+                    cfg.bar.dock_edge = BarPos::from_str(&val);
+                    crate::win32::enforce_dock_edge(&mut cfg.bar);
+                }
                 "thickness" => cfg.bar.thickness = parse_i32(&val, 34).clamp(28, 44),
                 "outer_margin" => cfg.bar.outer_margin = parse_i32(&val, 5).clamp(0, 14),
                 "pill_radius" => cfg.bar.pill_radius = parse_i32(&val, 14).clamp(6, 18),
@@ -877,6 +889,7 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
         }
     }
     cfg.keybinds = compile_keybinds(&combined_binds);
+    crate::win32::enforce_dock_edge(&mut cfg.bar);
     cfg
 }
 
@@ -896,7 +909,8 @@ pub fn serialize_yaml(cfg: &CaelestiaConfig) -> String {
     s.push_str(&format!("  block_win_z: {}\n", cfg.general.block_win_z));
     s.push_str(&format!("  block_win_a: {}\n", cfg.general.block_win_a));
     s.push_str(&format!("  pass_win_v_clipboard: {}\n", cfg.general.pass_win_v_clipboard));
-    s.push_str(&format!("  dock_enabled: {}\n\n", cfg.general.dock_enabled));
+    s.push_str(&format!("  dock_enabled: {}\n", cfg.general.dock_enabled));
+    s.push_str(&format!("  min_pane: {}\n\n", cfg.general.min_pane));
 
     s.push_str("animations:\n");
     s.push_str(&format!("  enabled: {}\n", cfg.animations.enabled));
@@ -906,6 +920,7 @@ pub fn serialize_yaml(cfg: &CaelestiaConfig) -> String {
 
     s.push_str("bar:\n");
     s.push_str(&format!("  position: {}\n", cfg.bar.position.as_str()));
+    s.push_str(&format!("  dock_edge: {}\n", cfg.bar.dock_edge.as_str()));
     s.push_str(&format!("  thickness: {}\n", cfg.bar.thickness));
     s.push_str(&format!("  outer_margin: {}\n", cfg.bar.outer_margin));
     s.push_str(&format!("  pill_radius: {}\n", cfg.bar.pill_radius));

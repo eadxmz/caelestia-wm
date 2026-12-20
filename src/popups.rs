@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::gpu::*;
 use crate::smtc::{MediaArtCache, MediaSnapshot};
 use crate::sys::{filtered_search, AppEntry, BtItem, NetItem, TrayItem};
+use crate::tray_menu::MenuItemType;
 use crate::win32::*;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -22,6 +23,8 @@ pub enum PopupKind {
     ControlCenter,
     Power,
     Tray,
+    Run,
+    TrayContextMenu,
 }
 
 pub struct HomeItem {
@@ -54,6 +57,11 @@ pub struct PopupRenderState<'a> {
     pub search_apps: &'a [AppEntry],
     pub search_sel: usize,
     pub search_scroll: usize,
+    pub run_query: &'a str,
+    pub run_error: &'a str,
+    pub run_mru: &'a [String],
+    pub run_cursor: usize,
+    pub tray_menu_items: &'a [crate::tray_menu::MenuItemInfo],
     pub wallpapers: &'a [PathBuf],
     pub wp_thumbs: &'a HashMap<usize, GpuBmp>,
     pub wp_sel: usize,
@@ -82,8 +90,18 @@ pub struct PopupRenderState<'a> {
     pub bt_scanning: bool,
     pub net_status: &'a str,
     pub tray_items: &'a [TrayItem],
+    pub cpu_pct: u32,
+    pub ram_pct: u32,
+    pub batt_pct: u32,
     pub high_perf: bool,
     pub eye_warm: bool,
+    pub airplane_mode: bool,
+    pub caffeine_state: u8,
+    pub caffeine_deadline_ms: f64,
+    pub dnd_enabled: bool,
+    pub power_mode: u8,
+    pub mic_muted: bool,
+    pub cc_tab: u8,
     pub icons: &'a mut IconCache,
 }
 
@@ -121,6 +139,8 @@ pub fn popup_dimensions_ext(
         PopupKind::ControlCenter => (342, 412),
         PopupKind::Power => (340, 224),
         PopupKind::Tray => (288, 60 + tray_len.clamp(1, 10) as i32 * 38),
+        PopupKind::Run => (420, 200),
+        PopupKind::TrayContextMenu => (320, 400),
     }
 }
 
@@ -520,63 +540,97 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
         }
         PopupKind::ControlCenter => {
-            draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 160.0, 22.0, "Control Center");
+            // Header: Control Center title + close
+            draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 200.0, 22.0, "Control Center");
+
+            // T / B / L / R segmented pill (bar position)
+            draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, 40.0, 100.0, 18.0, "Bar Position");
             let edges = [("T", BarPos::Top), ("B", BarPos::Bottom), ("L", BarPos::Left), ("R", BarPos::Right)];
+            let epw = ((pw - 48) as f32) / 4.0;
             for (ei, (lbl, pos)) in edges.iter().enumerate() {
-                let ex = 218.0 + (ei as f32) * 27.0;
+                let ex = 16.0 + (ei as f32) * (epw + 4.0);
                 let act = st.cfg.position == *pos;
-                fill_round(ex, 12.0, 24.0, 22.0, 6.0, if act { accent } else if st.hover == 100 + ei as i32 { 0x30FF_FFFF } else { 0x18FF_FFFF });
-                draw_text(10.5, true, Align::Center, if act { accent_on } else { fg }, ex, 12.0, 24.0, 22.0, lbl);
+                let hov = st.hover == (100 + ei as i32);
+                fill_round(ex, 58.0, epw, 28.0, 10.0, if act { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_text(10.5, true, Align::Center, if act { accent_on } else if hov { accent } else { fg }, ex, 58.0, epw, 28.0, lbl);
             }
 
-            let bt_conn = st.bt_devs.iter().any(|d| d.connected);
-            let wifi_lbl = if st.wifi_connected { "Wi-Fi On" } else if st.wifi_radio_on { "Wi-Fi Ready" } else { "Wi-Fi Off" };
-            let bt_lbl = if bt_conn { "BT Active" } else if st.bt_radio_on { "Bluetooth On" } else { "BT Off" };
-            let tiles = [
-                ("\u{E701}", wifi_lbl, st.wifi_radio_on),
-                ("\u{E702}", bt_lbl, st.bt_radio_on),
-                ("\u{E945}", if st.high_perf { "Ultimate" } else { "Balanced" }, st.high_perf),
-                ("\u{E708}", if st.eye_warm { "Eye Warm" } else { "Eye Care" }, st.eye_warm),
-                ("\u{E7F4}", "Display", false),
-                ("\u{E790}", "Theme", false),
+            // Quick-toggle grid (2 rows x 4 cols)
+            let qt_start_y = 96.0;
+            let qt_w = ((pw - 48) as f32) / 4.0;
+            let qt_h = 36.0;
+            let qt_toggles = [
+                ("\u{E701}", "Wi-Fi", st.wifi_radio_on, 101),
+                ("\u{E702}", "Bluetooth", st.bt_radio_on, 102),
+                ("\u{E797}", "Airplane", st.airplane_mode, 103),
+                ("\u{E71A}", "Caffeine", st.caffeine_state != 0, 104),
+                ("\u{E71A}", "Do Not Disturb", st.dnd_enabled, 105),
+                ("\u{E708}", "Eye Care", st.eye_warm, 106),
+                ("\u{E7E7}", "Power Mode", true, 107),
+                ("\u{E790}", "Theme", true, 108),
             ];
-            let tw = ((pw - 44) as f32) / 3.0;
-            for (ti, (ico, lbl, act)) in tiles.iter().enumerate() {
-                let tx = 16.0 + ((ti % 3) as f32) * (tw + 6.0);
-                let ty = 46.0 + ((ti / 3) as f32) * 48.0;
-                let hov = st.hover == ti as i32;
-                fill_round(tx, ty, tw, 42.0, 10.0, if *act { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(12.5, Align::Left, if *act { accent_on } else { accent }, tx + 10.0, ty + 5.0, 20.0, 18.0, ico);
-                draw_text(10.5, *act, Align::Left, if *act { accent_on } else { fg }, tx + 10.0, ty + 22.0, tw - 16.0, 16.0, lbl);
+            for (ti, (ico, lbl, active, hov_base)) in qt_toggles.iter().enumerate() {
+                let tx = 16.0 + ((ti % 4) as f32) * (qt_w + 4.0);
+                let ty = qt_start_y + ((ti / 4) as f32) * (qt_h + 8.0);
+                let hov = st.hover == *hov_base as i32;
+                let on = *active;
+                fill_round(tx, ty, qt_w, qt_h, 10.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(12.5, Align::Left, if on { accent_on } else if hov { accent } else { fg }, tx + 8.0, ty, 20.0, 20.0, ico);
+                draw_text(10.5, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, tx + 32.0, ty, qt_w - 40.0, 20.0, lbl);
             }
 
-            // Volume & Brightness Sliders
-            let sw = (pw - 32) as f32;
-            draw_icon(12.0, Align::Left, sec, 16.0, 152.0, 20.0, 20.0, if st.vol_muted { "\u{E74F}" } else { "\u{E995}" });
-            draw_text(11.0, false, Align::Left, fg, 38.0, 152.0, 190.0, 20.0, &if st.vol_muted { "Volume  Muted".into() } else { format!("Volume  {}%", st.vol_pct) });
-            fill_round(16.0, 178.0, sw, 8.0, 4.0, 0x30FF_FFFF);
+            // Volume slider + Output Device Picker chevron
+            draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, qt_start_y + 2.0 * (qt_h + 8.0), 100.0, 18.0, "Audio Output");
+            let sw = (pw - 48) as f32;
+            fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 24.0, sw, 8.0, 4.0, 0x30FF_FFFF);
             let vw = (sw * (st.vol_pct as f32 / 100.0)).max(6.0);
-            fill_round(16.0, 178.0, vw, 8.0, 4.0, accent);
-            fill_circle(16.0 + vw, 182.0, 7.0, fg);
+            fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 24.0, vw, 8.0, 4.0, accent);
+            fill_circle(16.0 + vw, qt_start_y + 2.0 * (qt_h + 8.0) + 28.0, 7.0, fg);
+            let vol_chevron = if st.cc_tab == 1 { "\u{E72C}" } else { "\u{E72B}" };
+            let pwf = pw as f32;
+            fill_round(pwf - 36.0, qt_start_y + 2.0 * (qt_h + 8.0) + 18.0, 20.0, 20.0, 10.0, if st.cc_tab == 1 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+            draw_icon(11.0, Align::Center, if st.cc_tab == 1 { accent_on } else { fg }, pwf - 26.0, qt_start_y + 2.0 * (qt_h + 8.0) + 20.0, 12.0, 12.0, vol_chevron);
 
+            // Brightness slider
+            draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 56.0, 100.0, 18.0, "Brightness");
             let br = st.bright_pct.unwrap_or(100);
-            draw_icon(12.0, Align::Left, tert, 16.0, 202.0, 20.0, 20.0, "\u{E706}");
-            draw_text(11.0, false, Align::Left, fg, 38.0, 202.0, 200.0, 20.0, &format!("Brightness  {}%", br));
-            fill_round(16.0, 228.0, sw, 8.0, 4.0, 0x30FF_FFFF);
+            fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 80.0, sw, 8.0, 4.0, 0x30FF_FFFF);
             let bw_f = (sw * (br as f32 / 100.0)).max(6.0);
-            fill_round(16.0, 228.0, bw_f, 8.0, 4.0, tert);
-            fill_circle(16.0 + bw_f, 232.0, 7.0, fg);
+            fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 80.0, bw_f, 8.0, 4.0, tert);
+            fill_circle(16.0 + bw_f, qt_start_y + 2.0 * (qt_h + 8.0) + 84.0, 7.0, fg);
 
-            // Now Playing SMTC Card WITH Cover Art (`y = 252..344`)
-            fill_round(16.0, 252.0, (pw - 32) as f32, 92.0, 12.0, 0x18FF_FFFF);
-            stroke_round(16.0, 252.0, (pw - 32) as f32, 92.0, 12.0, 0x26FF_FFFF, 0.8);
+            // QoL chips row
+            let qol_y = qt_start_y + 2.0 * (qt_h + 8.0) + 120.0;
+            let qol_w = ((pw - 48) as f32) / 3.0;
+            let qol_items = [
+                ("\u{E74F}", "Mic Mute", st.mic_muted, 201),
+                ("\u{E7E7}", "Power Mode", true, 202),
+                ("\u{E7F4}", "Display", true, 203),
+                ("\u{E71A}", "Screenshot", false, 204),
+                ("\u{E762}", "Run", false, 205),
+                ("\u{E790}", "Theme", false, 206),
+            ];
+            for (qi, (ico, lbl, active, hov_base)) in qol_items.iter().enumerate() {
+                let tx = 16.0 + ((qi % 3) as f32) * (qol_w + 4.0);
+                let ty = qol_y + ((qi / 3) as f32) * 34.0;
+                let hov = st.hover == *hov_base as i32;
+                let on = *active;
+                fill_round(tx, ty, qol_w, 28.0, 8.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(11.0, Align::Left, if on { accent_on } else if hov { accent } else { fg }, tx + 8.0, ty, 16.0, 16.0, ico);
+                draw_text(10.0, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFA6_ADC8 }, tx + 28.0, ty, qol_w - 40.0, 16.0, lbl);
+            }
+
+            // SMTC Media Card
+            let smtc_y = qol_y + 2.0 * 34.0 + 16.0;
+            fill_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x18FF_FFFF);
+            stroke_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x26FF_FFFF, 0.8);
             let art = st.media_art.sync_from(st.media);
             if let Some(bmp) = art {
-                draw_bmp_rounded(bmp, 24.0, 268.0, 60.0, 60.0, 10.0, 1.0);
-                stroke_round(24.0, 268.0, 60.0, 60.0, 10.0, 0x5500_0000 | pal.primary, 1.0);
+                draw_bmp_rounded(bmp, 24.0, smtc_y + 18.0, 56.0, 60.0, 10.0, 1.0);
+                stroke_round(24.0, smtc_y + 18.0, 56.0, 60.0, 10.0, 0x5500_0000 | pal.primary, 1.0);
             } else {
-                fill_round(24.0, 268.0, 60.0, 60.0, 10.0, 0x2400_0000 | pal.primary);
-                draw_icon(20.0, Align::Center, accent, 24.0, 268.0, 60.0, 60.0, "\u{E8D6}");
+                fill_round(24.0, smtc_y + 18.0, 56.0, 60.0, 10.0, 0x2400_0000 | pal.primary);
+                draw_icon(20.0, Align::Center, accent, 24.0, smtc_y + 18.0, 56.0, 60.0, "\u{E8D6}");
             }
             let mtitle = if !st.media.title.is_empty() { st.media.title.as_str() } else { "No active music" };
             let martist = if !st.media.artist.is_empty() {
@@ -586,24 +640,51 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             } else {
                 "Play media to show cover art"
             };
-            draw_text(12.0, true, Align::Left, fg, 94.0, 262.0, (pw - 118) as f32, 20.0, mtitle);
-            draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 94.0, 282.0, (pw - 118) as f32, 18.0, martist);
+            draw_text(12.0, true, Align::Left, fg, 90.0, smtc_y + 20.0, (pw - 130) as f32, 20.0, mtitle);
+            draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 90.0, smtc_y + 42.0, (pw - 130) as f32, 18.0, martist);
 
             let play_ico = if st.media.playing { "\u{E769}" } else { "\u{E768}" };
+            let smtc_btn_y = smtc_y + 62.0;
             for (mi, ico) in ["\u{E892}", play_ico, "\u{E893}"].iter().enumerate() {
-                let bx = 94.0 + (mi as f32) * 38.0;
-                let hov = st.hover == (20 + mi as i32);
-                fill_round(bx, 306.0, 32.0, 28.0, 8.0, if hov { accent } else if mi == 1 { accent_soft } else { 0x18FF_FFFF });
-                draw_icon(12.0, Align::Center, if hov { accent_on } else if mi == 1 { accent } else { fg }, bx, 306.0, 32.0, 28.0, ico);
+                let bx = 90.0 + (mi as f32) * 38.0;
+                let hov = st.hover == (220 + mi as i32);
+                fill_round(bx, smtc_btn_y, 28.0, 28.0, 8.0, if hov { accent } else if mi == 1 { accent_soft } else { 0x18FF_FFFF });
+                draw_icon(12.0, Align::Center, if hov { accent_on } else if mi == 1 { accent } else { fg }, bx, smtc_btn_y, 28.0, 28.0, ico);
             }
 
-            // Bottom quick action bar
-            let qb_w = ((pw - 44) as f32) / 3.0;
-            for (qi, lbl) in ["Files", "Settings", "Lock"].iter().enumerate() {
-                let qx = 16.0 + (qi as f32) * (qb_w + 6.0);
-                let hov = st.hover == (30 + qi as i32);
-                fill_round(qx, 360.0, qb_w, 34.0, 9.0, if hov { if qi == 2 { 0xFFF3_8BA8 } else { accent } } else { 0x18FF_FFFF });
-                draw_text(11.0, true, Align::Center, if hov { accent_on } else if qi == 2 { 0xFFF3_8BA8 } else { fg }, qx, 360.0, qb_w, 34.0, lbl);
+            // Stats row (CPU, RAM, Battery)
+            let stats_y = smtc_y + 106.0;
+            let sw3 = ((pw - 48) as f32) / 3.0;
+            let cpu = st.cpu_pct;
+            let ram = st.ram_pct;
+            let batt = st.batt_pct;
+            let stats = [
+                ("\u{E7EA}", "CPU", cpu, 301),
+                ("\u{E7EC}", "RAM", ram, 302),
+                ("\u{E777}", "Batt", batt, 303),
+            ];
+            for (si, (ico, lbl, val, hov_base)) in stats.iter().enumerate() {
+                let sx = 16.0 + (si as f32) * (sw3 + 4.0);
+                let hov = st.hover == *hov_base as i32;
+                fill_round(sx, stats_y, sw3, 32.0, 8.0, if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(12.0, Align::Left, fg, sx + 8.0, stats_y + 8.0, 16.0, 16.0, ico);
+                draw_text(10.5, true, Align::Left, fg, sx + 28.0, stats_y + 6.0, sw3 - 40.0, 18.0, lbl);
+                draw_text(10.5, false, Align::Right, accent_on, sx + 4.0, stats_y + 6.0, sw3 - 12.0, 18.0, &format!("{}%", val));
+            }
+
+            // Bottom row: quick actions
+            let bottom_y = stats_y + 46.0;
+            let qb_w = ((pw - 48) as f32) / 3.0;
+            for (qi, (ico, lbl, hov_base)) in [
+                ("\u{EC50}", "Files", 310),
+                ("\u{E71A}", "Wallpaper", 311),
+                ("\u{E790}", "Theme", 312),
+            ].iter().enumerate() {
+                let qx = 16.0 + (qi as f32) * (qb_w + 4.0);
+                let hov = st.hover == *hov_base as i32;
+                fill_round(qx, bottom_y, qb_w, 28.0, 8.0, if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(11.0, Align::Left, if hov { accent_on } else { fg }, qx + 8.0, bottom_y + 6.0, 16.0, 16.0, ico);
+                draw_text(10.0, true, Align::Left, if hov { accent_on } else { fg }, qx + 28.0, bottom_y + 6.0, qb_w - 40.0, 16.0, lbl);
             }
         }
         PopupKind::Power => {
@@ -615,6 +696,82 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 if hov { fill_round(12.0, ry, (pw - 24) as f32, 30.0, 8.0, if dng { 0x44F3_8BA8 } else { accent_soft }); }
                 draw_icon(12.5, Align::Center, if dng { 0xFFF3_8BA8 } else { accent }, 18.0, ry, 24.0, 30.0, ico);
                 draw_text(12.0, hov, Align::Left, if dng { 0xFFF3_8BA8 } else { fg }, 48.0, ry, 240.0, 30.0, lbl);
+            }
+        }
+        PopupKind::TrayContextMenu => {
+            draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 200.0, 22.0, "Tray Actions");
+            let shell_actions = [
+                ("Show Window", true),
+                ("Restore / Minimize", true),
+                ("", false), // separator
+                ("Pin to Bar", true),
+                ("Pin to Overflow", true),
+                ("Open File Location", true),
+                ("End Task", true),
+            ];
+            let mut yy = 44.0;
+            for (si, (lbl, enabled)) in shell_actions.iter().enumerate() {
+                if lbl.is_empty() {
+                    fill_round(12.0, yy + 10.0, (pw - 24) as f32, 2.0, 1.0, 0x22FF_FFFF);
+                    yy += 16.0;
+                    continue;
+                }
+                let en = *enabled;
+                let hov = st.hover == (1000 + si as i32);
+                let act = hov && en;
+                if act { fill_round(12.0, yy, (pw - 24) as f32, 30.0, 8.0, accent_soft); }
+                draw_text(12.0, hov && en, Align::Left, if act { accent_on } else if en { fg } else { 0xFF6B_7380 }, 48.0, yy, (pw - 100) as f32, 30.0, lbl);
+                yy += 34.0;
+            }
+            yy += 8.0;
+            if !st.tray_menu_items.is_empty() {
+                draw_text(12.0, false, Align::Left, 0xFFA6_ADC8, 16.0, yy, 120.0, 18.0, "Application Menu");
+                yy += 26.0;
+            }
+            for (mi, item) in st.tray_menu_items.iter().enumerate() {
+                if item.item_type == MenuItemType::Separator {
+                    fill_round(12.0, yy + 10.0, (pw - 24) as f32, 2.0, 1.0, 0x22FF_FFFF);
+                    yy += 16.0;
+                    continue;
+                }
+                let hov = st.hover == (2000 + mi as i32);
+                let en = item.enabled;
+                let act = hov && en;
+                if act { fill_round(12.0, yy, (pw - 24) as f32, 30.0, 8.0, accent_soft); }
+                if item.submenu {
+                    draw_text(12.0, hov && en, Align::Left, if act { accent_on } else if en { fg } else { 0xFF6B_7380 }, 48.0, yy, (pw - 120) as f32, 30.0, &item.text);
+                    draw_text(10.0, false, Align::Right, sec, (pw - 30) as f32, yy, 16.0, 30.0, "\u{25BA}");
+                } else {
+                    draw_text(12.0, hov && en, Align::Left, if act { accent_on } else if en { fg } else { 0xFF6B_7380 }, 48.0, yy, (pw - 100) as f32, 30.0, &item.text);
+                }
+                yy += 34.0;
+                if yy > (ph - 40) as f32 { break; }
+            }
+        }
+        PopupKind::Run => {
+            // Run dialog glassmorphic input
+            fill_round(14.0, 14.0, (pw - 28) as f32, 42.0, 11.0, 0xFF1A_1B2B);
+            stroke_round(14.0, 14.0, (pw - 28) as f32, 42.0, 11.0, accent, 1.2);
+            draw_icon(13.5, Align::Center, accent, 22.0, 14.0, 24.0, 24.0, "\u{E762}");
+            let disp = if st.run_query.is_empty() { "Type a command, path, or URL...".to_string() } else { format!("{}|", st.run_query) };
+            let dcol = if st.run_query.is_empty() { 0xFF7D_8199 } else { fg };
+            draw_text(12.5, false, Align::Left, dcol, 50.0, 14.0, (pw - 100) as f32, 24.0, &disp);
+
+            if !st.run_error.is_empty() {
+                draw_text(12.0, false, Align::Left, 0xFFF3_8BA8, 22.0, 56.0, (pw - 44) as f32, 20.0, st.run_error);
+            }
+
+            // MRU history
+            if !st.run_mru.is_empty() {
+                draw_text(12.0, false, Align::Left, 0xFFA6_ADC8, 22.0, 84.0, 100.0, 18.0, "Recent");
+                let max_rows = 5;
+                let rows = st.run_mru.iter().take(max_rows).enumerate();
+                for (i, item) in rows {
+                    let ry = 106.0 + (i as f32) * 26.0;
+                    let hov = st.hover == (200 + i as i32);
+                    if hov { fill_round(14.0, ry, (pw - 28) as f32, 22.0, 7.0, accent_soft); }
+                    draw_text(12.0, hov, Align::Left, if hov { accent } else { fg }, 22.0, ry, (pw - 60) as f32, 22.0, item);
+                }
             }
         }
         PopupKind::None => {}

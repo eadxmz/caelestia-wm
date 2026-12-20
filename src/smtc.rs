@@ -32,6 +32,33 @@ pub struct MediaSnapshot {
 static MEDIA_STATE: OnceLock<Mutex<MediaSnapshot>> = OnceLock::new();
 static CMD_QUEUE: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 
+// Monotonic session revision: incremented whenever the selected session changes.
+// Guards async metadata/thumbnail reads so a stale cover never clobber title/artist/playback.
+static SESSION_REVISION: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+
+fn session_revision() -> &'static std::sync::atomic::AtomicU64 {
+    SESSION_REVISION.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+// Blocklist: capture/shell/system sessions that should never surface as "media".
+fn is_blocked_aumid(aumid: &str) -> bool {
+    let low = aumid.to_ascii_lowercase();
+    low.contains("screen sketch")
+        || low.contains("snippingtool")
+        || low.contains("screensketch")
+        || low.contains("systemsettings")
+        || low.contains("explorer.exe")
+        || low.contains("windows.immersivecontrolpanel")
+        || low.contains("shell")
+        || low.contains("searchhost")
+        || low.contains("startmenuexperiencehost")
+        || low.contains("shellexperiencehost")
+        || low.contains("textinputhost")
+        || low.contains("lockapp")
+        || low.contains("searchapp")
+        || low.contains("pickerhost")
+}
+
 pub fn media_lock() -> &'static Mutex<MediaSnapshot> {
     MEDIA_STATE.get_or_init(|| Mutex::new(MediaSnapshot::default()))
 }
@@ -45,6 +72,26 @@ pub fn enqueue_media_cmd(cmd: u8) {
     if let Ok(mut q) = cmd_lock().lock() {
         q.push(cmd);
     }
+}
+
+/// Non-blocking media action dispatched to the best valid SMTC session.
+/// Consumed by hooks (Fn + media keys) and top-bar transport buttons.
+pub fn dispatch_media_action(action: MediaAction) {
+    let cmd = match action {
+        MediaAction::PlayPause => 1u8,
+        MediaAction::Next => 2u8,
+        MediaAction::Prev => 3u8,
+        MediaAction::Stop => 4u8,
+    };
+    enqueue_media_cmd(cmd);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
 }
 
 pub fn get_media_snapshot() -> MediaSnapshot {
@@ -173,65 +220,81 @@ unsafe fn hstr_to_string(cb: &CombFn, hs: *mut c_void) -> String {
     s
 }
 
-unsafe fn pick_best_session(mgr: *mut c_void) -> (*mut c_void, bool) {
-    // Return (session_owned, is_playing)
-    let get_cur: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mgr, 6));
-    let mut cur: *mut c_void = null_mut();
-    if get_cur(mgr, &mut cur) == 0 && !cur.is_null() {
-        let get_pb: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(cur, 9));
-        let mut pb: *mut c_void = null_mut();
-        let mut playing = false;
-        if get_pb(cur, &mut pb) == 0 && !pb.is_null() {
-            let get_st: extern "system" fn(*mut c_void, *mut i32) -> Hresult = std::mem::transmute(vt(pb, 7));
-            let mut st = 0i32;
-            if get_st(pb, &mut st) == 0 { playing = st == 4; }
-            release(pb);
-        }
-        return (cur, playing);
-    }
+/// Get the AUMID string for a session (caller must release the returned string via win_delete? No — hstr_to_string already frees).
+unsafe fn session_aumid(sess: *mut c_void, cb: &CombFn) -> String {
+    let get_id: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 6));
+    let mut h_id: *mut c_void = null_mut();
+    let _ = get_id(sess, &mut h_id);
+    hstr_to_string(cb, h_id)
+}
 
-    // Fallback: inspect GetSessions() IVectorView
+/// Get playback status for a session. Returns (playing, alive).
+unsafe fn session_playback(sess: *mut c_void) -> (bool, bool) {
+    let get_pb: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 9));
+    let mut pb: *mut c_void = null_mut();
+    let mut playing = false;
+    let mut alive = false;
+    if get_pb(sess, &mut pb) == 0 && !pb.is_null() {
+        let get_st: extern "system" fn(*mut c_void, *mut i32) -> Hresult = std::mem::transmute(vt(pb, 7));
+        let mut st = 0i32;
+        if get_st(pb, &mut st) == 0 {
+            playing = st == 4; // Playing
+            alive = st == 4 || st == 5 || st == 1 || st == 2; // Playing/Paused/Buffering/Opening
+        }
+        release(pb);
+    }
+    (playing, alive)
+}
+
+/// Select the best media session across GetSessions() (never GetCurrentSession() alone).
+/// Ranking: (1) Playing session, (2) valid Paused session with title/artist, (3) nothing.
+unsafe fn pick_best_session(mgr: *mut c_void, cb: &CombFn) -> (*mut c_void, bool, String) {
+    // Return (session_owned, is_playing, aumid)
     let get_all: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mgr, 7));
     let mut vec: *mut c_void = null_mut();
     if get_all(mgr, &mut vec) != 0 || vec.is_null() {
-        return (null_mut(), false);
+        return (null_mut(), false, String::new());
     }
     let get_sz: extern "system" fn(*mut c_void, *mut u32) -> Hresult = std::mem::transmute(vt(vec, 7));
     let get_at: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(vec, 6));
     let mut cnt = 0u32;
     let _ = get_sz(vec, &mut cnt);
-    let mut best: *mut c_void = null_mut();
-    let mut best_playing = false;
+
+    let mut best_playing: *mut c_void = null_mut();
+    let mut best_playing_aumid = String::new();
+    let mut best_paused: *mut c_void = null_mut();
+    let mut best_paused_aumid = String::new();
+
     for i in 0..cnt.min(12) {
         let mut s: *mut c_void = null_mut();
-        if get_at(vec, i, &mut s) == 0 && !s.is_null() {
-            let get_pb: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(s, 9));
-            let mut pb: *mut c_void = null_mut();
-            let mut playing = false;
-            let mut alive = false;
-            if get_pb(s, &mut pb) == 0 && !pb.is_null() {
-                let get_st: extern "system" fn(*mut c_void, *mut i32) -> Hresult = std::mem::transmute(vt(pb, 7));
-                let mut st = 0i32;
-                if get_st(pb, &mut st) == 0 {
-                    playing = st == 4;
-                    alive = st == 4 || st == 5 || st == 1 || st == 2;
-                }
-                release(pb);
-            }
-            if playing {
-                release(best);
-                best = s;
-                best_playing = true;
-                break;
-            } else if alive && best.is_null() {
-                best = s;
-            } else {
-                release(s);
-            }
+        if get_at(vec, i, &mut s) != 0 || s.is_null() { continue; }
+        let aumid = session_aumid(s, cb);
+        if is_blocked_aumid(&aumid) {
+            release(s);
+            continue;
+        }
+        let (playing, alive) = session_playback(s);
+        if playing {
+            release(best_playing);
+            best_playing = s;
+            best_playing_aumid = aumid;
+            break; // Playing takes absolute priority
+        } else if alive && best_paused.is_null() {
+            best_paused = s;
+            best_paused_aumid = aumid;
+        } else {
+            release(s);
         }
     }
     release(vec);
-    (best, best_playing)
+
+    if !best_playing.is_null() {
+        (best_playing, true, best_playing_aumid)
+    } else if !best_paused.is_null() {
+        (best_paused, false, best_paused_aumid)
+    } else {
+        (null_mut(), false, String::new())
+    }
 }
 
 fn friendly_app_name(aumid: &str) -> String {
@@ -281,138 +344,165 @@ pub fn spawn_smtc_thread() {
         let mut cover_ver = 0u64;
         let mut cached_cover: Vec<u8> = Vec::new();
         let mut ticks_since_cover = 0u32;
+        let mut backoff_ms: u64 = 0;
 
         loop {
-            let mut cmds = Vec::new();
-            if let Ok(mut q) = cmd_lock().lock() {
-                if !q.is_empty() {
-                    cmds.append(&mut *q);
-                }
+            // Panic recovery: catch_unwind + bounded exponential backoff so a
+            // bad COM call never kills the SMTC thread permanently.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                smtc_iteration(
+                    mgr, &cb,
+                    &mut last_key, &mut last_playing, &mut last_active,
+                    &mut cover_ver, &mut cached_cover, &mut ticks_since_cover,
+                )
+            })).is_err();
+            if panicked {
+                backoff_ms = (backoff_ms + 500).min(8000);
+                thread::sleep(Duration::from_millis(backoff_ms));
+                continue;
             }
+            backoff_ms = 0;
 
-            let (sess, is_playing) = pick_best_session(mgr);
-            if !sess.is_null() {
-                for cmd in cmds {
-                    let slot = match cmd {
-                        1 => 20, // TryTogglePlayPauseAsync
-                        2 => 16, // TrySkipNextAsync
-                        3 => 17, // TrySkipPreviousAsync
-                        _ => 20,
-                    };
-                    let fn_ptr: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, slot));
-                    let mut cop: *mut c_void = null_mut();
-                    if fn_ptr(sess, &mut cop) == 0 && !cop.is_null() {
-                        let _ = await_async_bool(cop);
-                        release(cop);
-                    }
-                }
-
-                // Read AUMID
-                let get_id: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 6));
-                let mut h_id: *mut c_void = null_mut();
-                let _ = get_id(sess, &mut h_id);
-                let aumid = hstr_to_string(&cb, h_id);
-                let app_name = friendly_app_name(&aumid);
-
-                // Read MediaProperties
-                let try_mp: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 7));
-                let mut mp_op: *mut c_void = null_mut();
-                let _ = try_mp(sess, &mut mp_op);
-                let mp = await_async_obj(mp_op);
-                release(mp_op);
-
-                let mut title = String::new();
-                let mut artist = String::new();
-                let mut album = String::new();
-                let mut thumb_ref: *mut c_void = null_mut();
-
-                if !mp.is_null() {
-                    let gt: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 6));
-                    let ga: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 9));
-                    let gal: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 10));
-                    let gth: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 15));
-                    let (mut ht, mut ha, mut hal) = (null_mut(), null_mut(), null_mut());
-                    if gt(mp, &mut ht) == 0 { title = hstr_to_string(&cb, ht); }
-                    if ga(mp, &mut ha) == 0 { artist = hstr_to_string(&cb, ha); }
-                    if gal(mp, &mut hal) == 0 { album = hstr_to_string(&cb, hal); }
-                    let _ = gth(mp, &mut thumb_ref);
-                    release(mp);
-                }
-
-                let active = !title.trim().is_empty() || is_playing;
-                let key = format!("{}|{}|{}", app_name, title.trim(), artist.trim());
-                let key_changed = key != last_key;
-                if key_changed {
-                    ticks_since_cover = 0;
-                    cached_cover.clear();
-                } else {
-                    ticks_since_cover = ticks_since_cover.saturating_add(1);
-                }
-
-                // Fetch thumbnail when track changes OR retry briefly if thumbnail arrived a beat later (Chromium/Zen!)
-                let need_thumb = !thumb_ref.is_null() && (key_changed || (cached_cover.is_empty() && ticks_since_cover < 5));
-                if need_thumb {
-                    let open_read: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(thumb_ref, 6));
-                    let mut st_op: *mut c_void = null_mut();
-                    if open_read(thumb_ref, &mut st_op) == 0 && !st_op.is_null() {
-                        let stm = await_async_obj(st_op);
-                        release(st_op);
-                        if !stm.is_null() {
-                            let mut buf = vec![0u8; 80 * 80 * 4];
-                            if wic_decode_winrt_stream_pbgra(stm, 80, 80, buf.as_mut_ptr()) != 0 {
-                                cached_cover = buf;
-                                cover_ver = cover_ver.wrapping_add(1).max(1);
-                            }
-                            release(stm);
-                        }
-                    }
-                }
-                release(thumb_ref);
-
-                if key_changed || is_playing != last_playing || active != last_active || need_thumb {
-                    last_key = key;
-                    last_playing = is_playing;
-                    last_active = active;
-                    if let Ok(mut ms) = media_lock().lock() {
-                        ms.active = active;
-                        ms.playing = is_playing;
-                        ms.title = title;
-                        ms.artist = artist;
-                        ms.album = album;
-                        ms.source_app = app_name;
-                        ms.cover_ver = if cached_cover.is_empty() { 0 } else { cover_ver };
-                        ms.cover_px = cached_cover.clone();
-                    }
-                    let mw = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
-                    if !mw.is_null() {
-                        let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
-                    }
-                }
-                release(sess);
-            } else {
-                for cmd in cmds {
-                    // Fallback media VK if SMTC has no session yet
-                    extern "system" { fn keybd_event(vk: u8, sc: u8, fl: u32, ex: usize); }
-                    let vk: u8 = match cmd { 2 => 0xB0, 3 => 0xB1, _ => 0xB3 };
-                    keybd_event(vk, 0, 0, 0);
-                    keybd_event(vk, 0, 2, 0);
-                }
-                if last_active || last_playing {
-                    last_key.clear();
-                    last_playing = false;
-                    last_active = false;
-                    cached_cover.clear();
-                    if let Ok(mut ms) = media_lock().lock() {
-                        *ms = MediaSnapshot::default();
-                    }
-                    let mw = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
-                    if !mw.is_null() {
-                        let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
-                    }
-                }
-            }
-
-            thread::sleep(Duration::from_millis(if is_playing { 650 } else { 1100 }));
+            thread::sleep(Duration::from_millis(if last_playing { 650 } else { 1100 }));
         }
     });
+}
+
+/// Per-iteration SMTC work, wrapped by `catch_unwind` in the loop above.
+#[allow(unused_variables)]
+unsafe fn smtc_iteration(
+    mgr: *mut c_void, cb: &CombFn,
+    last_key: &mut String, last_playing: &mut bool, last_active: &mut bool,
+    cover_ver: &mut u64, cached_cover: &mut Vec<u8>, ticks_since_cover: &mut u32,
+) {
+    let mut cmds = Vec::new();
+    if let Ok(mut q) = cmd_lock().lock() {
+        if !q.is_empty() {
+            cmds.append(&mut *q);
+        }
+    }
+
+    let (sess, is_playing, aumid) = pick_best_session(mgr, cb);
+    if !sess.is_null() {
+        let app_name = friendly_app_name(&aumid);
+
+        for cmd in cmds {
+            let slot = match cmd {
+                1 => 20, // TryTogglePlayPauseAsync
+                2 => 16, // TrySkipNextAsync
+                3 => 17, // TrySkipPreviousAsync
+                _ => 20,
+            };
+            let fn_ptr: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, slot));
+            let mut cop: *mut c_void = null_mut();
+            if fn_ptr(sess, &mut cop) == 0 && !cop.is_null() {
+                let _ = await_async_bool(cop);
+                release(cop);
+            }
+        }
+
+        let try_mp: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 7));
+        let mut mp_op: *mut c_void = null_mut();
+        let _ = try_mp(sess, &mut mp_op);
+        let mp = await_async_obj(mp_op);
+        release(mp_op);
+
+        let mut title = String::new();
+        let mut artist = String::new();
+        let mut album = String::new();
+        let mut thumb_ref: *mut c_void = null_mut();
+
+        if !mp.is_null() {
+            let gt: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 6));
+            let ga: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 9));
+            let gal: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 10));
+            let gth: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(mp, 15));
+            let (mut ht, mut ha, mut hal) = (null_mut(), null_mut(), null_mut());
+            if gt(mp, &mut ht) == 0 { title = hstr_to_string(&cb, ht); }
+            if ga(mp, &mut ha) == 0 { artist = hstr_to_string(&cb, ha); }
+            if gal(mp, &mut hal) == 0 { album = hstr_to_string(&cb, hal); }
+            let _ = gth(mp, &mut thumb_ref);
+            release(mp);
+        }
+
+        let active = !title.trim().is_empty() || is_playing;
+        let key = format!("{}|{}|{}", app_name, title.trim(), artist.trim());
+        let key_changed = key != *last_key;
+        if key_changed {
+            *ticks_since_cover = 0;
+            cached_cover.clear();
+        } else {
+            *ticks_since_cover = ticks_since_cover.saturating_add(1);
+        }
+
+        // session_revision guard: bump when the session changes so async
+        // thumbnail reads never overwrite newer title/artist with stale art.
+        let cur_rev = session_revision().load(Ordering::Relaxed);
+        if key_changed {
+            session_revision().store(cur_rev.wrapping_add(1), Ordering::Relaxed);
+        }
+
+        let need_thumb = !thumb_ref.is_null() && (key_changed || (cached_cover.is_empty() && *ticks_since_cover < 5));
+        if need_thumb {
+            let read_rev = session_revision().load(Ordering::Relaxed);
+            let open_read: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(thumb_ref, 6));
+            let mut st_op: *mut c_void = null_mut();
+            if open_read(thumb_ref, &mut st_op) == 0 && !st_op.is_null() {
+                let stm = await_async_obj(st_op);
+                release(st_op);
+                if !stm.is_null() {
+                    let mut buf = vec![0u8; 80 * 80 * 4];
+                    if wic_decode_winrt_stream_pbgra(stm, 80, 80, buf.as_mut_ptr()) != 0 {
+                        if read_rev == session_revision().load(Ordering::Relaxed) {
+                            *cached_cover = buf;
+                            *cover_ver = cover_ver.wrapping_add(1).max(1);
+                        }
+                    }
+                    release(stm);
+                }
+            }
+        }
+        release(thumb_ref);
+
+        if key_changed || is_playing != *last_playing || active != *last_active || need_thumb {
+            *last_key = key;
+            *last_playing = is_playing;
+            *last_active = active;
+            if let Ok(mut ms) = media_lock().lock() {
+                ms.active = active;
+                ms.playing = is_playing;
+                ms.title = title;
+                ms.artist = artist;
+                ms.album = album;
+                ms.source_app = app_name;
+                ms.cover_ver = if cached_cover.is_empty() { 0 } else { *cover_ver };
+                ms.cover_px = cached_cover.clone();
+            }
+            let mw = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !mw.is_null() {
+                let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
+            }
+        }
+        release(sess);
+    } else {
+        for cmd in cmds {
+            extern "system" { fn keybd_event(vk: u8, sc: u8, fl: u32, ex: usize); }
+            let vk: u8 = match cmd { 2 => 0xB0, 3 => 0xB1, _ => 0xB3 };
+            keybd_event(vk, 0, 0, 0);
+            keybd_event(vk, 0, 2, 0);
+        }
+        if *last_active || *last_playing {
+            *last_key = String::new();
+            *last_playing = false;
+            *last_active = false;
+            cached_cover.clear();
+            if let Ok(mut ms) = media_lock().lock() {
+                *ms = MediaSnapshot::default();
+            }
+            let mw = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            if !mw.is_null() {
+                let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
+            }
+        }
+    }
 }

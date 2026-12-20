@@ -123,15 +123,67 @@ struct GpuBmp {
 
 extern "C" {
 
+// Prefer integrated Intel HD 4400 over discrete AMD R5 M430 for shell rendering.
+// Enumerates all DXGI adapters and selects the first non-software, non-remote
+// adapter with the smallest dedicated video memory (typically the iGPU).
+static IDXGIAdapter1* select_preferred_adapter(IDXGIFactory1* factory) {
+    IDXGIAdapter1* best = nullptr;
+    SIZE_T best_mem = SIZE_MAX;
+    for (UINT i = 0; factory->EnumAdapters1(i, &best) != DXGI_ERROR_NOT_FOUND; i++) {
+        if (best) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            best->GetDesc1(&desc);
+            // Skip software / remote / WARP adapters
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+                best->Release();
+                best = nullptr;
+                continue;
+            }
+            // Prefer the adapter with the least dedicated video memory (iGPU)
+            if (desc.DedicatedVideoMemory < best_mem) {
+                if (best_mem != SIZE_MAX && best) best->Release();
+                best_mem = desc.DedicatedVideoMemory;
+                // best already holds this adapter (don't release, we keep it)
+                // but we released the previous one above; need to AddRef this one
+                best->AddRef();
+            } else {
+                best->Release();
+                best = nullptr;
+            }
+        }
+    }
+    return best;
+}
+
 int gpu_init() {
     if (g_dcomp) return 1;
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
-    if (FAILED(hr) || !g_d3d) {
-        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) {
+        // Fallback: default device creation
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+        if (FAILED(hr) || !g_d3d) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+        }
+        if (FAILED(hr) || !g_d3d) return 0;
+    } else {
+        IDXGIAdapter1* adapter = select_preferred_adapter(factory);
+        HRESULT hr = E_FAIL;
+        if (adapter) {
+            hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            adapter->Release();
+        }
+        if (FAILED(hr) || !g_d3d) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+        }
+        if (FAILED(hr) || !g_d3d) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+        }
+        factory->Release();
+        if (FAILED(hr) || !g_d3d) return 0;
     }
-    if (FAILED(hr) || !g_d3d) return 0;
 
     if (FAILED(g_d3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&g_dxgi)) || !g_dxgi) return 0;
 
@@ -857,7 +909,7 @@ void gpu_draw_wallpaper_transition(
         // Mode 1: Staggered Diagonal Blades Wipe
         float skew = h * 0.24f;
         const int slices = 7;
-        float sw_slice = (w + skew + 16.0f) / (float)slices;
+        float sw_slice = (w + skew + 24.0f) / (float)slices;
         for (int i = 0; i < slices; i++) {
             float delay = (float)i * 0.045f;
             float span = 1.0f - (float)(slices - 1) * 0.045f;
@@ -865,8 +917,10 @@ void gpu_draw_wallpaper_transition(
             if (t <= 0.0f) continue;
             if (t > 1.0f) t = 1.0f;
             float se = 1.0f - powf(1.0f - t, 3.0f);
-            float x0 = -skew + (float)i * sw_slice - 2.0f;
-            float cw = (sw_slice + 6.0f) * se;
+            // Add ~2px overlap on each side to prevent hairline gaps between diagonal blades
+            float ov = 2.0f;
+            float x0 = -skew + (float)i * sw_slice - ov;
+            float cw = (sw_slice + ov * 4.0f) * se;
             D2D1_POINT_2F pts[4] = {
                 D2D1::Point2F(x0 + skew, 0.0f),
                 D2D1::Point2F(x0 + skew + cw, 0.0f),

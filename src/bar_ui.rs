@@ -330,7 +330,18 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
         }
 
         // Active Window & Tiling Mode Pill cleanly filling space between left & clock
-        let max_aw = (clk_x - lx - 8.0).min(176.0);
+        let mut max_aw = (clk_x - lx - 8.0).min(176.0);
+        // Non-invasive capture-toolbar yield: if the Snipping Tool recording
+        // toolbar overlaps the bar, compact the pill away from it instead of
+        // mutating the toolbar's styles. Last valid title is kept by the WM.
+        if !st.cfg.position.is_vert() {
+            if let Some(tr) = crate::win32::recording_toolbar_rect() {
+                if tr.bottom > 0 && tr.top < bh && tr.right > lx as i32 + 10 && tr.left < clk_x as i32 - 8 {
+                    let cap = (tr.left - lx as i32).max(0) as f32;
+                    max_aw = max_aw.min(cap);
+                }
+            }
+        }
         if max_aw >= 68.0 {
             let aw_s = if st.active_alt { st.active_mode } else { st.active_title };
             let aw_tw = measure_text(11.5, true, aw_s);

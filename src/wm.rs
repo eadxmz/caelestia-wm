@@ -6,6 +6,8 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::config::get_config_snapshot;
+use crate::dock_ui::RAIL_W;
 use crate::gpu::{stroke_round, GpuSurface};
 use crate::win32::*;
 
@@ -424,6 +426,13 @@ pub struct BorderAnim {
     pub active: bool,
 }
 
+#[derive(Copy, Clone)]
+pub struct BorderTarget {
+    pub hwnd: isize,
+    pub frame: Rect,   // DWM extended frame bounds of the target
+    pub rect: Rect,    // outer border rect (with offset, clipped from bar/dock edges)
+}
+
 pub struct ActiveMorph {
     pub hwnd: isize,
     pub from_er: Rect,
@@ -482,6 +491,7 @@ pub struct WmEngine {
     last_border_color: u32,
     pub suppressed_hide: bool,
     pub pending_swipe_dx: i32,
+    pub last_managed_title: String,
 }
 
 pub static WM_SELF_MOVING: AtomicBool = AtomicBool::new(false);
@@ -531,6 +541,7 @@ impl WmEngine {
             last_border_color: 0,
             suppressed_hide: false,
             pending_swipe_dx: 0,
+            last_managed_title: String::new(),
         }
     }
 
@@ -562,15 +573,29 @@ impl WmEngine {
             BarPos::Left => r.left = m.left + v_res + go,
             BarPos::Right => r.right = m.right - v_res - go,
         }
-        if cfg.position != BarPos::Left && dock_reserve_left > 0 {
-            r.left = r.left.max(m.left + dock_reserve_left);
+        // Dock reserve is cleared from the vacated edge and applied on the
+        // mirrored dock edge (dock_edge != bar_edge is enforced by config).
+        match cfg.dock_edge {
+            BarPos::Left => r.left = r.left.max(m.left + dock_reserve_left),
+            BarPos::Right => r.right = r.right.min(m.right - dock_reserve_left),
+            BarPos::Top => r.top = r.top.max(m.top + dock_reserve_left),
+            BarPos::Bottom => r.bottom = r.bottom.min(m.bottom - dock_reserve_left),
         }
         r
     }
 
     fn is_manageable_hwnd(&mut self, hwnd: Hwnd) -> Option<(String, String, bool)> {
+        // Canonical classification: capture toolbars/overlays, Snipping Tool,
+        // shells, IME/DDE/tooltips and Caelestia's own HWNDs are never managed.
+        let class = classify_window(hwnd);
+        if class.kind != WinClassKind::Managed {
+            return None;
+        }
+        if hwnd.is_null() {
+            return None;
+        }
         unsafe {
-            if hwnd.is_null() || IsWindow(hwnd) == 0 || is_caelestia_own_hwnd(hwnd) {
+            if IsWindow(hwnd) == 0 {
                 return None;
             }
             let hi = hwnd as isize;
@@ -604,35 +629,13 @@ impl WmEngine {
             } else {
                 self.uipi_blocked.remove(&hi);
             }
-            let cls = window_class(hwnd);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                    | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
-                    | "Windows.UI.Core.CoreWindow" | "TaskListThumbnailWnd" | "MultitaskingViewFrame"
-                    | "ForegroundStaging" | "ApplicationManager_DesktopShellWindow" | "#32768"
-                    | "Xaml_WindowedPopupClass" | "Chrome_RenderWidgetHostHWND"
-                    | "Windows.UI.Composition.DesktopWindowContentBridge"
-            ) || cls.starts_with("Caelestia") {
-                return None;
-            }
-            let title = window_title(hwnd);
+            let cls = class.cls;
+            let title = class.title;
             if title.is_empty() { return None; }
-            let path = process_image_path(hwnd);
+            let path = class.exe;
             let exe_low = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            if matches!(
-                exe_low.as_str(),
-                "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
-                    | "textinputhost.exe" | "lockapp.exe" | "screenclippinghost.exe"
-                    | "searchapp.exe" | "pickerhost.exe"
-            ) {
-                return None;
-            }
             let tlow = title.to_ascii_lowercase();
-            if tlow.contains("snipping tool overlay")
-                || tlow.contains("screen clipping")
-                || tlow.contains("windows input experience")
-            {
+            if tlow.contains("windows input experience") {
                 return None;
             }
             let full_cfg = crate::config::get_config_snapshot();
@@ -701,8 +704,11 @@ impl WmEngine {
     }
 
     fn is_minimized_manageable(&self, hwnd: Hwnd) -> bool {
+        if classify_window(hwnd).kind != WinClassKind::Managed {
+            return false;
+        }
         unsafe {
-            if hwnd.is_null() || IsWindow(hwnd) == 0 || is_caelestia_own_hwnd(hwnd) {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
                 return false;
             }
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) == 0 || is_window_cloaked(hwnd) {
@@ -712,26 +718,8 @@ impl WmEngine {
             if (style & WS_CHILD) != 0 || (style & WS_DISABLED) != 0 { return false; }
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0 { return false; }
-            let cls = window_class(hwnd);
-            if matches!(
-                cls.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                    | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
-                    | "Windows.UI.Core.CoreWindow" | "TaskListThumbnailWnd" | "MultitaskingViewFrame"
-                    | "ForegroundStaging" | "ApplicationManager_DesktopShellWindow" | "#32768"
-                    | "Xaml_WindowedPopupClass"
-            ) || cls.starts_with("Caelestia") {
-                return false;
-            }
             let title = window_title(hwnd);
-            if title.is_empty() { return false; }
-            let path = process_image_path(hwnd);
-            let exe_low = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            !matches!(
-                exe_low.as_str(),
-                "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
-                    | "textinputhost.exe" | "lockapp.exe" | "screenclippinghost.exe"
-            )
+            !title.is_empty()
         }
     }
 
@@ -893,7 +881,7 @@ impl WmEngine {
                 let keep_missing = valid_win && !is_min && (
                     wi != self.active_ws
                         || self.unhide_grace_until.get(&dh).copied().unwrap_or(0.0) > now
-                        || is_window_cloaked(dh as Hwnd)
+                        || self.morph_cloaked.contains(&dh)
                         || is_true_fullscreen_hwnd(dh as Hwnd)
                 );
                 if keep_missing { continue; }
@@ -917,7 +905,7 @@ impl WmEngine {
                 if live_map.contains_key(h) { return true; }
                 let valid_win = unsafe { IsWindow(*h as Hwnd) != 0 };
                 let is_min = valid_win && minimized_live.contains(h);
-                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || is_window_cloaked(*h as Hwnd)) {
+                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || self.morph_cloaked.contains(h)) {
                     return true;
                 }
                 dead_float.push(*h);
@@ -940,7 +928,7 @@ impl WmEngine {
                 if live_map.contains_key(h) { return true; }
                 let valid_win = unsafe { IsWindow(*h as Hwnd) != 0 };
                 let is_min = valid_win && minimized_live.contains(h);
-                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || is_window_cloaked(*h as Hwnd)) {
+                if valid_win && !is_min && (wi != active_ws || grace.get(h).copied().unwrap_or(0.0) > now || self.morph_cloaked.contains(h)) {
                     return true;
                 }
                 dead_parked.push(*h);
@@ -1715,18 +1703,51 @@ impl WmEngine {
                 self.fit_auto_float_window(victim, bounds);
             }
         }
-        let ws = &self.workspaces[self.active_ws];
+        let active_ws = self.active_ws;
+        let ws_monocle = self.workspaces[active_ws].monocle;
+        let ws_focused = self.workspaces[active_ws].focused;
         let mut targets = Vec::<(isize, Rect)>::new();
-        if ws.monocle {
-            if let Some(fh) = ws.focused {
+        if ws_monocle {
+            if let Some(fh) = ws_focused {
                 if !self.uipi_blocked.contains(&fh) && !self.monocle_parked.contains(&fh) {
                     targets.push((fh, bounds));
                 }
             }
-        } else if let Some(t) = &ws.tree {
+        } else if let Some(t) = &self.workspaces[active_ws].tree {
             t.compute_rects(bounds, &self.min_sizes, &mut targets);
         }
         targets.retain(|&(hi, _)| !self.uipi_blocked.contains(&hi));
+
+        // min_pane readability guardrail: float panes that would collapse below min_pane.
+        let min_pane = get_config_snapshot().general.min_pane;
+        let mut too_small = Vec::new();
+        for &(hi, r) in &targets {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w < min_pane || h < min_pane {
+                too_small.push(hi);
+            }
+        }
+        for hi in &too_small {
+            if let Some(t) = self.workspaces[active_ws].tree.take() {
+                self.workspaces[active_ws].tree = t.remove(*hi);
+            }
+            if !self.workspaces[active_ws].floating.contains(hi) {
+                self.workspaces[active_ws].floating.push(*hi);
+            }
+            self.auto_floated.insert(*hi);
+        }
+        if !too_small.is_empty() {
+            if let Some(ref mut t) = self.workspaces[active_ws].tree {
+                t.rebalance_for_mins(bounds, &self.min_sizes, true);
+            }
+            // Recompute targets after floating small panes
+            targets.clear();
+            if let Some(t) = &self.workspaces[active_ws].tree {
+                t.compute_rects(bounds, &self.min_sizes, &mut targets);
+            }
+            targets.retain(|&(hi, _)| !self.uipi_blocked.contains(&hi));
+        }
 
         if targets.is_empty() {
             self.animating = false;
@@ -1735,8 +1756,8 @@ impl WmEngine {
             return;
         }
 
-        if ws.monocle {
-            if let Some(fh) = ws.focused {
+        if ws_monocle {
+            if let Some(fh) = ws_focused {
                 if !self.uipi_blocked.contains(&fh) {
                     unsafe { let _ = BringWindowToTop(fh as Hwnd); }
                 }
@@ -1797,7 +1818,7 @@ impl WmEngine {
                     WM_SELF_MOVING.store(true, Ordering::Relaxed);
                     if zoomed { let _ = ShowWindow(hi as Hwnd, SW_RESTORE); }
                     let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                    let is_nosend = self.nosendchanging_wins.contains(&hi) && !ws.floating.contains(&hi);
+                    let is_nosend = self.nosendchanging_wins.contains(&hi) && !self.workspaces[active_ws].floating.contains(&hi);
                     if is_nosend {
                         fl = SWP_NOZORDER | SWP_NOACTIVATE | 0x0400; // SWP_NOSENDCHANGING: bypasses Gecko's artificial min-height clamp while tiled
                     }
@@ -2270,7 +2291,7 @@ impl WmEngine {
                 for &(hi, r, no_size) in batch {
                     let h = hi as Hwnd;
                     if IsWindow(h) == 0 { continue; }
-                    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE;
+                    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
                     if no_size { fl |= SWP_NOSIZE; }
                     if async_pos { fl |= SWP_ASYNCWINDOWPOS; }
                     let next = DeferWindowPos(cur, h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
@@ -2303,53 +2324,83 @@ impl WmEngine {
         }
     }
 
-    fn live_border_target(&self) -> Option<(isize, Rect)> {
+    /// Bar/dock rects for border clipping, computed purely from cfg + monitor.
+    fn shell_layout_rects(&self, cfg: &BarConfig) -> (Rect, Rect) {
+        let mi = primary_monitor_info();
+        let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(1);
+        let layout = resolve_shell_layout(cfg.position, mi.rc_monitor, 1.0, cfg.thickness, cfg.outer_margin, RAIL_W, mh);
+        (layout.bar_rect, layout.dock_rect)
+    }
+
+    /// Canonical focus-border resolution. Returns None (border hidden, cache
+    /// cleared) when the foreground HWND is null, dead, invisible, iconic,
+    /// cloaked, a Caelestia overlay, an excluded capture/shell window, the
+    /// desktop, or not on the active workspace.
+    pub fn resolve_focus_border_target(&self, cfg: &BarConfig, bar_rect: Rect, dock_rect: Rect) -> Option<BorderTarget> {
         if self.suppressed_hide { return None; }
         let fg = unsafe { GetForegroundWindow() as isize };
-        let valid = fg != 0
-            && !is_caelestia_own_hwnd(fg as Hwnd)
-            && self.find_ws_for(fg) == Some(self.active_ws)
-            && unsafe { IsWindowVisible(fg as Hwnd) != 0 && IsIconic(fg as Hwnd) == 0 }
-            && (!is_window_cloaked(fg as Hwnd) || self.morph_cloaked.contains(&fg));
-        if !valid { return None; }
-        let mut r = Rect::default();
-        if self.animating {
-            if let Some(wr) = self.last_rects.get(&fg).copied() {
-                let pad = self.shadow_pad.get(&fg).copied().unwrap_or_default();
-                r = Rect {
-                    left: wr.left + pad.left,
-                    top: wr.top + pad.top,
-                    right: wr.right - pad.right,
-                    bottom: wr.bottom - pad.bottom,
-                };
-            }
+        if fg == 0 { return None; }
+        let hwnd = fg as Hwnd;
+        if unsafe { IsWindow(hwnd) == 0 } { return None; }
+        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } { return None; }
+        if is_window_cloaked(hwnd) { return None; }
+        if is_caelestia_own_hwnd(hwnd) { return None; }
+        match classify_window(hwnd).kind {
+            WinClassKind::Excluded | WinClassKind::DesktopShell => return None,
+            WinClassKind::Managed => {}
         }
-        if r.right - r.left <= 0 {
-            unsafe {
-                if DwmGetWindowAttribute(fg as Hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut Rect as *mut c_void, std::mem::size_of::<Rect>() as u32) != 0 {
-                    let _ = GetWindowRect(fg as Hwnd, &mut r);
-                }
+        if self.find_ws_for(fg) != Some(self.active_ws) { return None; }
+        if self.workspaces[self.active_ws].tree.is_none() && self.workspaces[self.active_ws].floating.is_empty() && self.workspaces[self.active_ws].tab_parked.is_empty() {
+            return None;
+        }
+        let mut r = Rect::default();
+        unsafe {
+            if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut Rect as *mut c_void, std::mem::size_of::<Rect>() as u32) != 0 {
+                let _ = GetWindowRect(hwnd, &mut r);
             }
         }
         if r.right - r.left < 60 || r.bottom - r.top < 60 { return None; }
         let off = crate::config::get_config_snapshot().border.offset.clamp(0, 12);
-        Some((fg, Rect { left: r.left - off, top: r.top - off, right: r.right + off, bottom: r.bottom + off }))
+        let mut target = Rect { left: r.left - off, top: r.top - off, right: r.right + off, bottom: r.bottom + off };
+        // Clip away from the active bar edge.
+        match cfg.position {
+            BarPos::Top => target.top = target.top.max(bar_rect.bottom.saturating_add(1)),
+            BarPos::Bottom => target.bottom = target.bottom.min(bar_rect.top.saturating_sub(1)),
+            BarPos::Left => target.left = target.left.max(bar_rect.right.saturating_add(1)),
+            BarPos::Right => target.right = target.right.min(bar_rect.left.saturating_sub(1)),
+        }
+        // Clip away from the active dock edge.
+        match cfg.dock_edge {
+            BarPos::Left => target.left = target.left.max(dock_rect.right.saturating_add(1)),
+            BarPos::Right => target.right = target.right.min(dock_rect.left.saturating_sub(1)),
+            BarPos::Top => target.top = target.top.max(dock_rect.bottom.saturating_add(1)),
+            BarPos::Bottom => target.bottom = target.bottom.min(dock_rect.top.saturating_sub(1)),
+        }
+        if target.right - target.left < 60 || target.bottom - target.top < 60 { return None; }
+        Some(BorderTarget { hwnd: fg, frame: r, rect: target })
+    }
+
+    fn live_border_target(&self) -> Option<(isize, Rect)> {
+        let cfg = crate::config::get_config_snapshot().bar.clone();
+        let (bar_rect, dock_rect) = self.shell_layout_rects(&cfg);
+        self.resolve_focus_border_target(&cfg, bar_rect, dock_rect).map(|t| (t.hwnd, t.rect))
     }
 
     pub fn update_border_target(&mut self, cfg: &BarConfig, animate: bool) {
         let pal = self.pal;
-        let live = self.live_border_target();
+        let (bar_rect, dock_rect) = self.shell_layout_rects(cfg);
+        let live = self.resolve_focus_border_target(cfg, bar_rect, dock_rect);
 
         if !animate || !cfg.enable_animations {
-            if let Some((fg, target)) = live {
-                self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: false };
-                self.border_fg = fg;
+            if let Some(target) = live {
+                self.border_anim = BorderAnim { from: target.rect, cur: target.rect, to: target.rect, start_ms: 0.0, active: false };
+                self.border_fg = target.hwnd;
                 self.border_ws = self.active_ws;
                 self.border_phase = BorderPhase::Idle;
                 self.border_opacity = 1.0;
                 self.render_border(pal);
-                let w = (target.right - target.left).max(20) as f32;
-                let h = (target.bottom - target.top).max(20) as f32;
+                let w = (target.rect.right - target.rect.left).max(20) as f32;
+                let h = (target.rect.bottom - target.rect.top).max(20) as f32;
                 if let Some(ref s) = self.border_surf { s.set_transform(1.0, 1.0, w * 0.5, h * 0.5, 0.0, 0.0); }
             } else {
                 self.border_phase = BorderPhase::Idle;
@@ -2366,7 +2417,7 @@ impl WmEngine {
 
         let switched = match live {
             None => self.border_opacity > 0.05,
-            Some((fg, _)) => fg != self.border_fg || self.active_ws != self.border_ws || self.border_opacity <= 0.05,
+            Some(t) => t.hwnd != self.border_fg || self.active_ws != self.border_ws || self.border_opacity <= 0.05,
         };
 
         if switched {
@@ -2382,16 +2433,16 @@ impl WmEngine {
                     self.border_fade_ms = qpc_now_ms();
                     self.border_anim.active = true;
                 }
-            } else if let Some((fg, target)) = live {
-                self.border_anim = BorderAnim { from: target, cur: target, to: target, start_ms: 0.0, active: true };
-                self.border_fg = fg;
+            } else if let Some(target) = live {
+                self.border_anim = BorderAnim { from: target.rect, cur: target.rect, to: target.rect, start_ms: 0.0, active: true };
+                self.border_fg = target.hwnd;
                 self.border_ws = self.active_ws;
                 self.border_phase = BorderPhase::FadeIn;
                 self.border_fade_ms = qpc_now_ms();
                 self.border_opacity = 0.0;
                 self.render_border(pal);
-                let w = (target.right - target.left).max(20) as f32;
-                let h = (target.bottom - target.top).max(20) as f32;
+                let w = (target.rect.right - target.rect.left).max(20) as f32;
+                let h = (target.rect.bottom - target.rect.top).max(20) as f32;
                 if let Some(ref s) = self.border_surf { s.set_transform(0.0, 0.985, w * 0.5, h * 0.5, 0.0, 0.0); }
             } else {
                 self.border_phase = BorderPhase::Idle;
@@ -2403,7 +2454,8 @@ impl WmEngine {
                     self.last_border_rgn_size = (0, 0);
                 }
             }
-        } else if let Some((_, target)) = live {
+        } else if let Some(target) = live {
+            let target = target.rect;
             // Same focused window moving/resizing (e.g. BSP layout or theme refresh)
             if self.border_phase == BorderPhase::FadeOut {
                 // Reverted focus back to same window before FadeOut completed -> fade cleanly back in
@@ -2463,7 +2515,7 @@ impl WmEngine {
         if w < 20 || h < 20 { return; }
         self.prepare_border_surface(pal, w, h);
         unsafe {
-            let mut fl = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER;
+            let mut fl = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOOWNERZORDER;
             if POPUP_OPEN_FLAG.load(Ordering::Relaxed) || SWITCHER_OPEN_FLAG.load(Ordering::Relaxed) {
                 fl |= SWP_NOZORDER;
             }
@@ -2645,7 +2697,10 @@ impl WmEngine {
             }
             WmAction::CloseFocused => {
                 let sys_fg = unsafe { GetForegroundWindow() as isize };
-                let fg = if sys_fg != 0 && !is_caelestia_own_hwnd(sys_fg as Hwnd) {
+                let fg = if sys_fg != 0
+                    && !is_caelestia_own_hwnd(sys_fg as Hwnd)
+                    && classify_window(sys_fg as Hwnd).kind == WinClassKind::Managed
+                {
                     sys_fg
                 } else {
                     self.focused_managed_hwnd().unwrap_or(0)
@@ -2766,7 +2821,8 @@ impl WmEngine {
             if same_ws_only && wi != self.active_ws { return; }
             if seen.insert(hi, true).is_some() { return; }
             let h = hi as Hwnd;
-            if unsafe { IsWindow(h) == 0 } { return; }
+            // Prune ghost / excluded entries before they reach the Dock or Switcher.
+            if classify_window(h).kind != WinClassKind::Managed { return; }
             let is_min = unsafe { IsIconic(h) != 0 };
             let path = process_image_path(h);
             let title = clean_window_title(&window_title(h), &path);
@@ -2799,6 +2855,9 @@ impl WmEngine {
         }
         let h = hi as Hwnd;
         if unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 } {
+            return false;
+        }
+        if classify_window(h).kind != WinClassKind::Managed {
             return false;
         }
         let mut r = Rect::default();
@@ -2987,7 +3046,7 @@ impl WmEngine {
         self.enforce_z_order();
     }
 
-    pub fn focus_title_hint(&self) -> (String, String) {
+    pub fn focus_title_hint(&mut self) -> (String, String) {
         let ws = &self.workspaces[self.active_ws];
         let mode = if ws.monocle {
             "MONOCLE".to_string()
@@ -2998,11 +3057,24 @@ impl WmEngine {
         };
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() && !is_caelestia_own_hwnd(fg) {
-            let raw_t = window_title(fg);
-            let p = process_image_path(fg);
-            let proc_n = clean_proc_label(&p, &raw_t);
-            let full = clean_window_title(&raw_t, &p);
-            return (full, format!("{} • {}", proc_n, mode));
+            match classify_window(fg).kind {
+                WinClassKind::Managed => {
+                    let raw_t = window_title(fg);
+                    let p = process_image_path(fg);
+                    let proc_n = clean_proc_label(&p, &raw_t);
+                    let full = clean_window_title(&raw_t, &p);
+                    self.last_managed_title = full.clone();
+                    return (full, format!("{} • {}", proc_n, mode));
+                }
+                // Excluded overlays (Snipping Tool, recording toolbar, ...)
+                // keep the last valid managed title so the pill does not jitter.
+                WinClassKind::Excluded => {
+                    if !self.last_managed_title.is_empty() {
+                        return (self.last_managed_title.clone(), mode.clone());
+                    }
+                }
+                WinClassKind::DesktopShell => {}
+            }
         }
         ("Desktop".to_string(), mode)
     }
@@ -3118,4 +3190,66 @@ unsafe fn sync_place_morph_target(h: Hwnd, insert_after: Hwnd, r: Rect, allow_no
 
 fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
     (a as f32 + (b - a) as f32 * t).round() as i32
+}
+
+// ========================================================================
+// Unit tests for pure title/window-label logic
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_window_title_tests() {
+        // Program manager -> Desktop
+        assert_eq!(clean_window_title("Program Manager", ""), "Desktop");
+
+        // Empty explorer title -> Desktop
+        assert_eq!(clean_window_title("", "C:\\Windows\\explorer.exe"), "Desktop");
+
+        // Alacritty terminal -> Terminal
+        assert_eq!(clean_window_title("alacritty", "C:\\Program Files\\Alacritty\\alacritty.exe"), "Terminal");
+        assert_eq!(clean_window_title("", "C:\\Program Files\\Alacritty\\alacritty.exe"), "Terminal");
+
+        // PowerShell - raw title returned as-is
+        assert_eq!(clean_window_title("powershell", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), "powershell");
+
+        // Admin terminal
+        assert_eq!(clean_window_title("administrator:alacritty", "C:\\Program Files\\Alacritty\\alacritty.exe"), "Terminal (Admin)");
+
+        // Regular title preserved
+        assert_eq!(clean_window_title("My Document - Notepad", "C:\\Windows\\notepad.exe"), "My Document - Notepad");
+
+        // Empty raw title falls back to proc label
+        assert_eq!(clean_window_title("", "C:\\Program Files\\Alacritty\\alacritty.exe"), "Terminal");
+    }
+
+    #[test]
+    fn clean_proc_label_tests() {
+        // Alacritty -> Terminal
+        assert_eq!(clean_proc_label("C:\\Program Files\\Alacritty\\alacritty.exe", "alacritty"), "Terminal");
+        assert_eq!(clean_proc_label("C:\\Program Files\\Alacritty\\alacritty.exe", ""), "Terminal");
+
+        // PowerShell variants
+        assert_eq!(clean_proc_label("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell"), "PowerShell");
+        assert_eq!(clean_proc_label("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "pwsh"), "PowerShell");
+
+        // Explorer with empty title -> Desktop
+        assert_eq!(clean_proc_label("C:\\Windows\\explorer.exe", ""), "Desktop");
+        assert_eq!(clean_proc_label("C:\\Windows\\explorer.exe", "Program Manager"), "Desktop");
+
+        // RustyFiles -> Files
+        assert_eq!(clean_proc_label("C:\\Users\\user\\rustyfiles\\rustyfiles.exe", "rustyfiles"), "Files");
+
+        // Unknown exe -> file stem
+        assert_eq!(clean_proc_label("C:\\Program Files\\FooBar\\foobar.exe", "FooBar"), "foobar");
+    }
+
+    #[test]
+    fn lerp_i32_tests() {
+        assert_eq!(lerp_i32(0, 100, 0.0), 0);
+        assert_eq!(lerp_i32(0, 100, 1.0), 100);
+        assert_eq!(lerp_i32(0, 100, 0.5), 50);
+        assert_eq!(lerp_i32(10, 20, 0.25), 13);
+    }
 }

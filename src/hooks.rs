@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Orderin
 use std::sync::{OnceLock, RwLock};
 
 use crate::config::{CaelestiaConfig, KeyAction, KeyCombo};
+use crate::smtc::{dispatch_media_action, MediaAction};
 use crate::win32::*;
 use crate::wm::focus_hwnd_clean;
 
@@ -65,10 +66,18 @@ static ALT_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RETURN_DOWN: AtomicBool = AtomicBool::new(false);
 static FFM_ARMED: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_VKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+static LAST_MEDIA_KEY_MS: AtomicUsize = AtomicUsize::new(0);
+pub static ALT_SPACE_PRESSED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// Pure check: should Alt+Space be handled?
+/// Plain Alt+Space only (no Ctrl/Shift/Win, no auto-repeat).
+pub fn should_handle_alt_space(vk: u32, alt: bool, ctrl: bool, shift: bool, win: bool, is_repeat: bool) -> bool {
+    vk == 0x20 && alt && !ctrl && !shift && !win && !is_repeat
 }
 static LAST_MOUSE_X: AtomicIsize = AtomicIsize::new(-9999);
 static LAST_MOUSE_Y: AtomicIsize = AtomicIsize::new(-9999);
@@ -267,9 +276,26 @@ fn dispatch_action(action: KeyAction, vk: u32) {
             LAST_HID_BRIGHT_MS.store(unsafe { GetTickCount64() } as usize, Ordering::Relaxed);
             post_main(WM_APP_WM_ACTION, ACT_BRIGHT_DOWN, 0);
         }
-        KeyAction::MediaPlayPause => post_main(WM_APP_WM_ACTION, ACT_MEDIA_PLAY, 0),
-        KeyAction::MediaNext => post_main(WM_APP_WM_ACTION, ACT_MEDIA_NEXT, 0),
-        KeyAction::MediaPrev => post_main(WM_APP_WM_ACTION, ACT_MEDIA_PREV, 0),
+        KeyAction::MediaPlayPause => {
+            let now = unsafe { GetTickCount64() } as usize;
+            dispatch_media_action(MediaAction::PlayPause);
+            LAST_MEDIA_KEY_MS.store(now, Ordering::Relaxed);
+        }
+        KeyAction::MediaNext => {
+            let now = unsafe { GetTickCount64() } as usize;
+            dispatch_media_action(MediaAction::Next);
+            LAST_MEDIA_KEY_MS.store(now, Ordering::Relaxed);
+        }
+        KeyAction::MediaPrev => {
+            let now = unsafe { GetTickCount64() } as usize;
+            // Double-tap guard: ignore if a media key fired within 300ms (prevents
+            // Fn+F8 double-skipping two tracks back when the key repeats).
+            let prev = LAST_MEDIA_KEY_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 300 {
+                dispatch_media_action(MediaAction::Prev);
+                LAST_MEDIA_KEY_MS.store(now, Ordering::Relaxed);
+            }
+        }
         KeyAction::ReloadConfig => post_main(WM_APP_WM_ACTION, ACT_RELOAD_CFG, 0),
         KeyAction::BlockNative => {}
     }
@@ -462,6 +488,19 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 return 1;
             }
 
+            // 5c) Alt+Space -> Search/Launcher (suppresses native Win32 system menu SC_KEYMENU)
+            // Ignore key auto-repeat (l_param bit 30 = 1). Ignore Ctrl+Alt+Space, Alt+Shift+Space,
+            // Win+Alt+Space — plain Alt+Space only.
+            if is_down && vk == 0x20 && alt && !ctrl && !shift && !win {
+                let is_repeat = (l_param & 0x4000_0000) != 0;
+                if !is_repeat && should_handle_alt_space(vk, alt, ctrl, shift, win, is_repeat) {
+                    ALT_SPACE_PRESSED.store(true, Ordering::Relaxed);
+                    post_main(WM_APP_TOGGLE_SEARCH, 0, 0);
+                    SWALLOWED_VKS[0x20].store(true, Ordering::Relaxed);
+                    return 1;
+                }
+            }
+
             // 6) Unified config.yaml chord & hardware key lookup
             if is_down {
                 if let Some(act) = match_key_action(win, ctrl, alt, shift, vk, k.scan_code) {
@@ -631,4 +670,36 @@ pub fn stop_hooks_thread(jh: std::thread::JoinHandle<()>) {
         unsafe { let _ = PostThreadMessageW(tid, 0x0012 /* WM_QUIT */, 0, 0); }
     }
     let _ = jh.join();
+}
+
+// ========================================================================
+// Unit tests for Alt+Space filter
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_handle_alt_space_tests() {
+        // Plain Alt+Space -> handled
+        assert!(should_handle_alt_space(0x20, true, false, false, false, false));
+
+        // Ctrl+Alt+Space -> not handled
+        assert!(!should_handle_alt_space(0x20, true, true, false, false, false));
+
+        // Alt+Shift+Space -> not handled
+        assert!(!should_handle_alt_space(0x20, true, false, true, false, false));
+
+        // Win+Alt+Space -> not handled
+        assert!(!should_handle_alt_space(0x20, true, false, false, true, false));
+
+        // Auto-repeat -> not handled
+        assert!(!should_handle_alt_space(0x20, true, false, false, false, true));
+
+        // Wrong key -> not handled
+        assert!(!should_handle_alt_space(0x21, true, false, false, false, false));
+
+        // No Alt -> not handled
+        assert!(!should_handle_alt_space(0x20, false, false, false, false, false));
+    }
 }
