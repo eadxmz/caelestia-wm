@@ -41,6 +41,40 @@ pub fn unpark_needs_resize(has_os: bool, os_w: i32, os_h: i32, target_w: i32, ta
     !has_os || (os_w - target_w).abs() > 2 || (os_h - target_h).abs() > 2
 }
 
+/// Delayed GPU-composited animation progress:
+/// - `elapsed_ms < delay_ms` => `None` (settle phase: lets DWM finish parking/unparking
+///   and sizing client textures cleanly BEFORE frame 1 glides — zero hitch / CPU spike).
+/// - `delay_ms <= elapsed_ms < delay_ms + dur_ms` => `Some(t)` in `[0.0, 1.0)`.
+/// - `elapsed_ms >= delay_ms + dur_ms` => `Some(1.0)` (finish & release thumbnails).
+#[inline]
+pub fn delayed_gpu_progress(elapsed_ms: f64, delay_ms: f64, dur_ms: f64) -> Option<f32> {
+    if elapsed_ms < delay_ms {
+        None
+    } else if dur_ms <= 0.0 || elapsed_ms >= delay_ms + dur_ms {
+        Some(1.0)
+    } else {
+        Some(((elapsed_ms - delay_ms) / dur_ms).clamp(0.0, 1.0) as f32)
+    }
+}
+
+pub const WS_ANIM_DELAY_MS: f64 = 40.0;
+pub const WS_ANIM_DUR_MS: f64 = 220.0;
+pub const TILE_ANIM_DELAY_MS: f64 = 18.0;
+pub const TILE_ANIM_DUR_MS: f64 = 115.0;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum GpuThumbKind {
+    WsSwitch,
+    Tile,
+}
+
+pub struct GpuThumbItem {
+    pub thumb: Handle,
+    pub from: Rect,
+    pub to: Rect,
+    pub start_opacity: u8,
+}
+
 #[inline]
 fn anim_ms() -> f64 {
     let a = crate::config::get_config_snapshot().animations;
@@ -132,6 +166,22 @@ impl BspNode {
         match self {
             BspNode::Leaf(_) => 1,
             BspNode::Split { a, b, .. } => a.leaf_count() + b.leaf_count(),
+        }
+    }
+
+    fn largest_leaf(&self, rect: Rect, gap_in: i32) -> (isize, i64, Rect) {
+        match self {
+            BspNode::Leaf(h) => {
+                let w = (rect.right - rect.left).max(1) as i64;
+                let ht = (rect.bottom - rect.top).max(1) as i64;
+                (*h, w * ht, rect)
+            }
+            BspNode::Split { axis, ratio, a, b } => {
+                let (ra, rb) = split_rect(rect, *axis, *ratio, gap_in);
+                let la = a.largest_leaf(ra, gap_in);
+                let lb = b.largest_leaf(rb, gap_in);
+                if la.1 >= lb.1 { la } else { lb }
+            }
         }
     }
 
@@ -496,6 +546,12 @@ pub struct WmEngine {
     anim_step_idx: u32,
     pub animating: bool,
     pub border_hwnd: Hwnd,
+    pub gpu_anim_hwnd: Hwnd,
+    gpu_thumbs: Vec<GpuThumbItem>,
+    gpu_anim_kind: GpuThumbKind,
+    gpu_anim_start_ms: f64,
+    gpu_anim_delay_ms: f64,
+    gpu_anim_dur_ms: f64,
     pub border_surf: Option<GpuSurface>,
     pub border_anim: BorderAnim,
     pub border_fg: isize,
@@ -548,6 +604,12 @@ impl WmEngine {
             anim_step_idx: 0,
             animating: false,
             border_hwnd: null_mut(),
+            gpu_anim_hwnd: null_mut(),
+            gpu_thumbs: Vec::new(),
+            gpu_anim_kind: GpuThumbKind::Tile,
+            gpu_anim_start_ms: 0.0,
+            gpu_anim_delay_ms: TILE_ANIM_DELAY_MS,
+            gpu_anim_dur_ms: TILE_ANIM_DUR_MS,
             border_surf: None,
             border_anim: BorderAnim { from: Rect::default(), cur: Rect::default(), to: Rect::default(), start_ms: 0.0, active: false },
             border_fg: 0,
@@ -1435,8 +1497,19 @@ impl WmEngine {
             }
         }
         let ws = &mut self.workspaces[wi];
+        // Opening a new tiled window exits stale monocle so terminals actually tile!
+        if ws.monocle {
+            ws.monocle = false;
+        }
         if let Some(ref mut t) = ws.tree {
-            t.insert(hi, focus_h, bounds, gap_in, explicit_axis);
+            // Keep 2..8 window grids balanced by splitting the largest leaf when
+            // no explicit split axis was requested and the tree already has >= 2 panes.
+            let target_focus = if explicit_axis.is_none() && t.leaf_count() >= 2 {
+                Some(t.largest_leaf(bounds, gap_in).0)
+            } else {
+                focus_h
+            };
+            t.insert(hi, target_focus, bounds, gap_in, explicit_axis);
             if explicit_axis.is_some() {
                 ws.axis_locked = true;
             }
@@ -1904,13 +1977,15 @@ impl WmEngine {
                 && is_window_shifted_fullscreen(hi as Hwnd).is_none()
         });
 
-        // min_pane readability guardrail: float panes that would collapse below min_pane.
+        // min_pane readability guardrail: keep terminals tiled cleanly (180px floor)
+        // instead of auto-floating/parking them fullscreen!
         let min_pane = get_config_snapshot().general.min_pane;
         let mut too_small = Vec::new();
         for &(hi, r) in &targets {
+            let eff_min = if self.alacritty_wins.contains(&hi) { 180 } else { min_pane };
             let w = r.right - r.left;
             let h = r.bottom - r.top;
-            if w < min_pane || h < min_pane {
+            if w < eff_min || h < eff_min {
                 too_small.push(hi);
             }
         }
@@ -1975,94 +2050,108 @@ impl WmEngine {
             return;
         }
 
-        // Fast instant resize + GPU pure-slide path:
-        // - Resized windows (extend/de-extend) receive ONE non-blocking target resize immediately with 0 offscreen stalling and 0 PrintWindow CPU capture!
-        // - Newly launched / workspace-swiped windows enter at exact target size and glide cleanly on pure position.
-        // - Border animates smoothly on GPU across all transitions!
-        let mut instant_resizes: Vec<(isize, Rect)> = Vec::new();
-        self.anim_list.clear();
-        for (hi, to) in targets {
-            let adj_to = self.adjusted_target_rect(hi, to, bounds);
-            let target_w = (adj_to.right - adj_to.left).max(100);
-            let target_h = (adj_to.bottom - adj_to.top).max(80);
-            let zoomed = unsafe { IsZoomed(hi as Hwnd) != 0 };
-
-            let mut os_r = Rect::default();
-            let has_os = unsafe { GetWindowRect(hi as Hwnd, &mut os_r) != 0 && (os_r.right - os_r.left) > 0 };
-            let was_parked = !has_os || os_r.left >= vright - 50;
-            let known_before = self.last_rects.contains_key(&hi);
-            let is_fixed = self.fixed_sizes.contains_key(&hi);
-
-            let from = if was_parked || swipe_dx != 0 || (!known_before && !is_fixed) {
-                let start_dx = if swipe_dx != 0 {
-                    swipe_dx
-                } else if adj_to.right >= bounds.right - 20 {
-                    -18
-                } else {
-                    20
-                };
-                let start_dy = if swipe_dx == 0 && !was_parked && !known_before && adj_to.bottom < bounds.bottom - 20 { 10 } else { 0 };
-                let sx = adj_to.left + start_dx;
-                let sy = adj_to.top + start_dy;
-                unsafe {
-                    WM_SELF_MOVING.store(true, Ordering::Relaxed);
-                    if zoomed { let _ = ShowWindow(hi as Hwnd, SW_RESTORE); }
-                    let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                    let already_sized = !zoomed && !unpark_needs_resize(has_os, os_r.right - os_r.left, os_r.bottom - os_r.top, target_w, target_h);
-                    if already_sized {
-                        fl |= SWP_NOSIZE;
-                    }
-                    let is_nosend = self.nosendchanging_wins.contains(&hi) && !self.workspaces[active_ws].floating.contains(&hi);
-                    if is_nosend {
-                        fl = SWP_NOZORDER | SWP_NOACTIVATE | 0x0400; // SWP_NOSENDCHANGING: bypasses Gecko's artificial min-height clamp while tiled
-                    }
-                    let _ = SetWindowPos(hi as Hwnd, null_mut(), sx, sy, target_w, target_h, fl);
-                    if is_nosend {
-                        let mut chk = Rect::default();
-                        if GetWindowRect(hi as Hwnd, &mut chk) != 0 && ((chk.right - chk.left) > target_w + 4 || (chk.bottom - chk.top) > target_h + 4) {
-                            let _ = SetWindowPos(hi as Hwnd, null_mut(), sx, sy, target_w, target_h, fl);
-                        }
-                    }
-                    WM_SELF_MOVING.store(false, Ordering::Relaxed);
+        // Zero-copy DWM GPU Thumbnail animation path (100% hardware-rendered in dwm.exe):
+        // 1) Snapshot previous rects from memory (0 Win32 calls).
+        // 2) Place ALL live HWNDs at their exact final rects ONCE (zero per-frame SetWindowPos loop!).
+        // 3) Slide/fade DWM GPU thumbnails after a short settle delay (tile: 18ms+115ms, WS: 40ms+220ms).
+        let adj: Vec<(isize, Rect)> = targets.iter().map(|&(hi, to)| {
+            (hi, self.adjusted_target_rect(hi, to, bounds))
+        }).collect();
+        let mut thumb_specs: Vec<(isize, Rect, Rect)> = Vec::new();
+        for &(hi, to) in &adj {
+            if let Some(prev) = self.last_rects.get(&hi).copied() {
+                if prev.left < vright - 50
+                    && ((prev.left - to.left).abs() > 2
+                        || (prev.top - to.top).abs() > 2
+                        || ((prev.right - prev.left) - (to.right - to.left)).abs() > 4
+                        || ((prev.bottom - prev.top) - (to.bottom - to.top)).abs() > 4)
+                {
+                    thumb_specs.push((hi, prev, to));
                 }
-                Rect { left: sx, top: sy, right: sx + target_w, bottom: sy + target_h }
-            } else {
-                self.last_rects.get(&hi).copied().filter(|r| r.left < vright && r.right - r.left > 0).unwrap_or(os_r)
-            };
-
-            let from_w = (from.right - from.left).max(1);
-            let from_h = (from.bottom - from.top).max(1);
-            let pure_slide = from_w == target_w && from_h == target_h && !zoomed;
-            let sig_resize = (target_w - from_w).abs() >= 12 || (target_h - from_h).abs() >= 12;
-            let os_mismatch = has_os && os_r != adj_to;
-
-            if sig_resize && known_before && !is_fixed {
-                instant_resizes.push((hi, adj_to));
-                self.last_rects.insert(hi, adj_to);
-            } else if from != adj_to || zoomed || os_mismatch {
-                self.anim_list.push(AnimPair { hwnd: hi, from, to: adj_to, heavy: false, size_applied: pure_slide });
-            } else {
-                self.last_rects.insert(hi, adj_to);
             }
         }
-        if !instant_resizes.is_empty() {
-            let batch: Vec<(isize, Rect, bool)> = instant_resizes.iter().map(|&(h, r)| (h, r, false)).collect();
-            self.commit_window_rects_mode(&batch, false);
-            for &(hi, req) in &instant_resizes {
-                let _ = self.refresh_shadow_pad(hi as Hwnd);
-                let _ = self.record_actual_min_size(hi, req);
-            }
+        self.anim_list.clear();
+        self.commit_window_rects(&adj, true);
+        for &(hi, req) in &adj {
+            let _ = self.refresh_shadow_pad(hi as Hwnd);
+            self.record_actual_min_size(hi, req);
+            self.last_rects.insert(hi, req);
         }
-        if self.anim_list.is_empty() && self.morphs.is_empty() {
-            self.animating = false;
+        if !thumb_specs.is_empty() && !self.gpu_anim_hwnd.is_null() {
+            self.start_gpu_thumb_anim(GpuThumbKind::Tile, &thumb_specs);
         } else {
-            self.anim_start_ms = qpc_now_ms();
-            self.anim_step_idx = 0;
-            self.animating = true;
+            self.animating = false;
         }
         if finalize_z {
             self.update_border_target(cfg, cfg.enable_animations);
             self.enforce_z_order();
+        }
+    }
+
+    pub fn clear_gpu_thumbs(&mut self) {
+        if !self.gpu_thumbs.is_empty() {
+            for item in self.gpu_thumbs.drain(..) {
+                if !item.thumb.is_null() {
+                    unsafe { let _ = DwmUnregisterThumbnail(item.thumb); }
+                }
+            }
+        }
+        if !self.gpu_anim_hwnd.is_null() {
+            unsafe { let _ = ShowWindow(self.gpu_anim_hwnd, SW_HIDE); }
+        }
+    }
+
+    fn start_gpu_thumb_anim(&mut self, kind: GpuThumbKind, specs: &[(isize, Rect, Rect)]) {
+        self.clear_gpu_thumbs();
+        if self.gpu_anim_hwnd.is_null() || specs.is_empty() {
+            self.animating = false;
+            return;
+        }
+        let mi = primary_monitor_info();
+        let m = mi.rc_monitor;
+        let mw = (m.right - m.left).max(640);
+        let mh = (m.bottom - m.top).max(400);
+        let (delay_ms, dur_ms, start_op) = match kind {
+            GpuThumbKind::WsSwitch => (WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS, 255u8),
+            GpuThumbKind::Tile => (TILE_ANIM_DELAY_MS, TILE_ANIM_DUR_MS, 225u8),
+        };
+        let mut created: Vec<GpuThumbItem> = Vec::with_capacity(specs.len().min(8));
+        for &(hi, from, to) in specs.iter().take(8) {
+            let src = hi as Hwnd;
+            if unsafe { IsWindow(src) == 0 } { continue; }
+            let mut thumb: Handle = null_mut();
+            let hr = unsafe { DwmRegisterThumbnail(self.gpu_anim_hwnd, src, &mut thumb) };
+            if hr == 0 && !thumb.is_null() {
+                let props = DwmThumbnailProperties {
+                    dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                    rc_destination: Rect {
+                        left: from.left - m.left,
+                        top: from.top - m.top,
+                        right: from.right - m.left,
+                        bottom: from.bottom - m.top,
+                    },
+                    rc_source: Rect::default(),
+                    opacity: start_op,
+                    f_visible: 1,
+                    f_source_client_area_only: 0,
+                };
+                unsafe { let _ = DwmUpdateThumbnailProperties(thumb, &props); }
+                created.push(GpuThumbItem { thumb, from, to, start_opacity: start_op });
+            }
+        }
+        if created.is_empty() {
+            self.animating = false;
+            return;
+        }
+        self.gpu_thumbs = created;
+        self.gpu_anim_kind = kind;
+        self.gpu_anim_delay_ms = delay_ms;
+        self.gpu_anim_dur_ms = dur_ms;
+        self.gpu_anim_start_ms = qpc_now_ms();
+        self.animating = true;
+        unsafe {
+            // Keep overlay above normal app windows and strictly below bar/dock/border (TOPMOST).
+            let _ = SetWindowPos(self.gpu_anim_hwnd, HWND_TOP, m.left, m.top, mw, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 
@@ -2139,6 +2228,43 @@ impl WmEngine {
 
         if !self.animating && (!self.morphs.is_empty() || !self.morph_cloaked.is_empty() || self.has_visible_morph()) {
             self.cancel_all_morphs();
+        }
+
+        // Pure GPU-composited DWM thumbnail animation tick (0 cross-process SetWindowPos calls!).
+        if self.animating && !self.gpu_thumbs.is_empty() {
+            let elapsed = now - self.gpu_anim_start_ms;
+            match delayed_gpu_progress(elapsed, self.gpu_anim_delay_ms, self.gpu_anim_dur_ms) {
+                None => {
+                    // Silent Windows-style settle delay before frame 1 moves (0% CPU).
+                    need_more = true;
+                }
+                Some(p) if p >= 1.0 => {
+                    self.clear_gpu_thumbs();
+                    self.animating = false;
+                }
+                Some(p) => {
+                    let e = ease_out_cubic(p);
+                    let mi = primary_monitor_info();
+                    let m = mi.rc_monitor;
+                    for item in &self.gpu_thumbs {
+                        let l = lerp_i32(item.from.left, item.to.left, e) - m.left;
+                        let t = lerp_i32(item.from.top, item.to.top, e) - m.top;
+                        let r = lerp_i32(item.from.right, item.to.right, e) - m.left;
+                        let b = lerp_i32(item.from.bottom, item.to.bottom, e) - m.top;
+                        let op = ((item.start_opacity as f32) * (1.0 - e)).round().clamp(0.0, 255.0) as u8;
+                        let props = DwmThumbnailProperties {
+                            dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                            rc_destination: Rect { left: l, top: t, right: r, bottom: b },
+                            rc_source: Rect::default(),
+                            opacity: op,
+                            f_visible: if op > 2 { 1 } else { 0 },
+                            f_source_client_area_only: 0,
+                        };
+                        unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
+                    }
+                    need_more = true;
+                }
+            }
         }
 
         if self.animating && (!self.anim_list.is_empty() || !self.morphs.is_empty()) {
@@ -2849,19 +2975,37 @@ impl WmEngine {
                 if self.active_ws == wi { return; }
                 let old_ws = self.active_ws;
                 let dir: i32 = if wi > old_ws { 1 } else { -1 };
-                // Stop any in-flight animation/morph from the outgoing workspace so
-                // an animating outgoing window never stays visible on the new WS.
+                // Snapshot outgoing visible windows BEFORE switching/parking for zero-copy
+                // DWM GPU thumbnail slide-out (40ms settle + 220ms GPU slide/fade).
+                let mut outgoing_specs: Vec<(isize, Rect, Rect)> = Vec::new();
+                if cfg.enable_animations && !self.gpu_anim_hwnd.is_null() {
+                    let vright = virtual_screen_right();
+                    let ws_old = &self.workspaces[old_ws];
+                    let mut out_hwnds = Vec::new();
+                    if let Some(ref t) = ws_old.tree { t.collect_leaves(&mut out_hwnds); }
+                    out_hwnds.extend_from_slice(&ws_old.floating);
+                    for hi in out_hwnds.into_iter().take(6) {
+                        let mut r = Rect::default();
+                        if unsafe { IsWindow(hi as Hwnd) != 0 && IsWindowVisible(hi as Hwnd) != 0 && IsIconic(hi as Hwnd) == 0 && GetWindowRect(hi as Hwnd, &mut r) != 0 } && r.left < vright - 50 {
+                            let to = Rect { left: r.left - dir * 64, top: r.top, right: r.right - dir * 64, bottom: r.bottom };
+                            outgoing_specs.push((hi, r, to));
+                        }
+                    }
+                }
+                self.clear_gpu_thumbs();
                 self.cancel_all_morphs();
                 self.anim_list.clear();
                 self.last_anim_rects.clear();
                 self.animating = false;
                 self.active_ws = wi;
                 self.last_managed_title.clear();
-                // Lightweight Hyprland pure-slide (SWP_NOSIZE DWM texture glide —
-                // zero SWP_NOCOPYBITS, zero SetWindowRgn, zero scan_and_reconcile!).
-                self.pending_swipe_dx = if cfg.enable_animations { dir * 36 } else { 0 };
+                self.pending_swipe_dx = 0;
+                // Place incoming windows ONCE at their exact final rects (0 SetWindowPos loop!).
                 self.apply_cloak_state();
-                self.apply_layout_inner(cfg, dock_reserve_left, cfg.enable_animations, false);
+                self.apply_layout_inner(cfg, dock_reserve_left, false, false);
+                if !outgoing_specs.is_empty() {
+                    self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, &outgoing_specs);
+                }
                 if let Some(fh) = self.valid_ws_focus(wi) {
                     self.workspaces[wi].focused = Some(fh);
                     focus_hwnd_clean(fh as Hwnd);
@@ -3016,6 +3160,7 @@ impl WmEngine {
             }
             WmAction::Retile => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
+                self.workspaces[self.active_ws].monocle = false;
                 self.last_rects.clear();
                 self.scan_and_reconcile(cfg, dock_reserve_left, true);
             }
@@ -3803,5 +3948,20 @@ mod tests {
         assert_eq!(clean & WS_VISIBLE, WS_VISIBLE);
         // Second call is a strict no-op (prevents redundant SetWindowLongW/SWP_FRAMECHANGED).
         assert!(!needs_style_strip(clean));
+    }
+
+    #[test]
+    fn delayed_gpu_anim_and_dwm_struct_tests() {
+        // Exact Win32 x64 pack(1) DWM_THUMBNAIL_PROPERTIES ABI size
+        assert_eq!(std::mem::size_of::<DwmThumbnailProperties>(), 45);
+        // Settle delay holds frame 0 before moving (Windows/Hyprland feel, 0 hitch)
+        assert_eq!(delayed_gpu_progress(0.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
+        assert_eq!(delayed_gpu_progress(39.9, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
+        // Progress advances smoothly after delay and clamps at 1.0
+        assert!(delayed_gpu_progress(150.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS).unwrap() > 0.45);
+        assert_eq!(delayed_gpu_progress(WS_ANIM_DELAY_MS + WS_ANIM_DUR_MS, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), Some(1.0));
+        // Tiling animation is strictly shorter than workspace switch animation
+        assert!(TILE_ANIM_DELAY_MS < WS_ANIM_DELAY_MS);
+        assert!(TILE_ANIM_DUR_MS < WS_ANIM_DUR_MS);
     }
 }

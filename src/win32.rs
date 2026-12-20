@@ -280,6 +280,7 @@ pub static DOCK_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static SWITCHER_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static OSD_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static BORDER_HWND: AtomicUsize = AtomicUsize::new(0);
+pub static GPU_ANIM_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static WP_TRANS_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static TRAY_PROXY_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static REAL_TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -572,11 +573,30 @@ extern "system" {
     pub fn DeleteObject(obj: Handle) -> Bool;
 }
 
+pub const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
+pub const DWM_TNP_OPACITY: u32 = 0x0000_0004;
+pub const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
+
+/// Exact Windows x64 `pack(1)` ABI layout of DWM_THUMBNAIL_PROPERTIES (45 bytes).
+#[repr(C, packed)]
+#[derive(Copy, Clone)]
+pub struct DwmThumbnailProperties {
+    pub dw_flags: u32,
+    pub rc_destination: Rect,
+    pub rc_source: Rect,
+    pub opacity: u8,
+    pub f_visible: Bool,
+    pub f_source_client_area_only: Bool,
+}
+
 #[link(name = "dwmapi")]
 extern "system" {
     pub fn DwmGetWindowAttribute(hwnd: Hwnd, attr: u32, val: *mut c_void, sz: u32) -> Hresult;
     pub fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, val: *const c_void, sz: u32) -> Hresult;
     pub fn DwmFlush() -> Hresult;
+    pub fn DwmRegisterThumbnail(hwnd_destination: Hwnd, hwnd_source: Hwnd, ph_thumbnail_id: *mut Handle) -> Hresult;
+    pub fn DwmUnregisterThumbnail(h_thumbnail_id: Handle) -> Hresult;
+    pub fn DwmUpdateThumbnailProperties(h_thumbnail_id: Handle, ptn_properties: *const DwmThumbnailProperties) -> Hresult;
 }
 
 #[link(name = "shell32")]
@@ -998,6 +1018,7 @@ pub fn is_caelestia_own_hwnd(hwnd: Hwnd) -> bool {
             || h == SWITCHER_HWND.load(Ordering::Relaxed)
             || h == OSD_HWND.load(Ordering::Relaxed)
             || h == BORDER_HWND.load(Ordering::Relaxed)
+            || h == GPU_ANIM_HWND.load(Ordering::Relaxed)
             || h == WP_TRANS_HWND.load(Ordering::Relaxed)
             || h == TRAY_PROXY_HWND.load(Ordering::Relaxed)
     )

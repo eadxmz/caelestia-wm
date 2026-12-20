@@ -3919,6 +3919,8 @@ fn main() {
         let mi0 = primary_monitor_info();
         let mw0 = (mi0.rc_monitor.right - mi0.rc_monitor.left).max(640);
         let mh0 = (mi0.rc_monitor.bottom - mi0.rc_monitor.top).max(400);
+        let h_gpu_anim = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaWpTransWnd").as_ptr(), wide("CaelestiaGpuAnimWnd").as_ptr(), WS_POPUP, mi0.rc_monitor.left, mi0.rc_monitor.top, mw0, mh0, null_mut(), null_mut(), hinst, null_mut());
+        GPU_ANIM_HWND.store(h_gpu_anim as usize, Ordering::Relaxed);
         let h_wp_trans = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaWpTransWnd").as_ptr(), wide("CaelestiaWpTransWnd").as_ptr(), WS_POPUP, mi0.rc_monitor.left, mi0.rc_monitor.top, mw0, mh0, null_mut(), null_mut(), hinst, null_mut());
         WP_TRANS_HWND.store(h_wp_trans as usize, Ordering::Relaxed);
 
@@ -3938,6 +3940,7 @@ fn main() {
         let cfg = load_config();
         let mut wm = WmEngine::new();
         wm.border_hwnd = h_border;
+        wm.gpu_anim_hwnd = h_gpu_anim;
         wm.border_surf = Some(GpuSurface::create(h_border, 200, 200));
         for _ in 0..4 {
             let h_morph = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wide("CaelestiaMorphWnd").as_ptr(), wide("CaelestiaMorphWnd").as_ptr(), WS_POPUP, 0, 0, 200, 200, null_mut(), null_mut(), hinst, null_mut());
