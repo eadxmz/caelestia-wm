@@ -68,6 +68,7 @@ static FFM_ARMED: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_VKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 static LAST_MEDIA_KEY_MS: AtomicUsize = AtomicUsize::new(0);
 pub static ALT_SPACE_PRESSED: AtomicBool = AtomicBool::new(false);
+static ALT_SPACE_HELD: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn is_modifier_vk(vk: u32) -> bool {
@@ -78,6 +79,28 @@ fn is_modifier_vk(vk: u32) -> bool {
 /// Plain Alt+Space only (no Ctrl/Shift/Win, no auto-repeat).
 pub fn should_handle_alt_space(vk: u32, alt: bool, ctrl: bool, shift: bool, win: bool, is_repeat: bool) -> bool {
     vk == 0x20 && alt && !ctrl && !shift && !win && !is_repeat
+}
+
+/// Pure hotkey classifier for plain Alt+Space vs Alt+Enter:
+/// - Plain Alt+Space toggles when fresh, swallows auto-repeat while held.
+/// - Alt+Enter passes straight through to terminals/browsers/fullscreen apps.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum AltHotkeyAction {
+    ToggleSearchAndSwallow,
+    SwallowOnly,
+    PassThrough,
+}
+
+pub fn classify_alt_hotkey(vk: u32, alt: bool, ctrl: bool, shift: bool, win: bool, was_held: bool) -> AltHotkeyAction {
+    if vk == 0x20 && alt && !ctrl && !shift && !win {
+        if was_held {
+            AltHotkeyAction::SwallowOnly
+        } else {
+            AltHotkeyAction::ToggleSearchAndSwallow
+        }
+    } else {
+        AltHotkeyAction::PassThrough
+    }
 }
 static LAST_MOUSE_X: AtomicIsize = AtomicIsize::new(-9999);
 static LAST_MOUSE_Y: AtomicIsize = AtomicIsize::new(-9999);
@@ -488,16 +511,26 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 return 1;
             }
 
-            // 5c) Alt+Space -> Search/Launcher (suppresses native Win32 system menu SC_KEYMENU)
-            // Ignore key auto-repeat (l_param bit 30 = 1). Ignore Ctrl+Alt+Space, Alt+Shift+Space,
-            // Win+Alt+Space — plain Alt+Space only.
-            if is_down && vk == 0x20 && alt && !ctrl && !shift && !win {
-                let is_repeat = (l_param & 0x4000_0000) != 0;
-                if !is_repeat && should_handle_alt_space(vk, alt, ctrl, shift, win, is_repeat) {
-                    ALT_SPACE_PRESSED.store(true, Ordering::Relaxed);
-                    post_main(WM_APP_TOGGLE_SEARCH, 0, 0);
-                    SWALLOWED_VKS[0x20].store(true, Ordering::Relaxed);
-                    return 1;
+            // 5c) Alt+Space -> Search/Launcher (suppresses native Win32 system menu SC_KEYMENU).
+            // NOTE: WH_KEYBOARD_LL l_param is a pointer to KbdLlHookStruct, NOT WM_KEYDOWN lParam,
+            // so auto-repeat MUST be tracked via ALT_SPACE_HELD (not l_param bit 30).
+            if is_up && (vk == 0x20 || vk == 0x12 || vk == 0xA4 || vk == 0xA5) {
+                ALT_SPACE_HELD.store(false, Ordering::Relaxed);
+            }
+            if is_down {
+                match classify_alt_hotkey(vk, alt, ctrl, shift, win, ALT_SPACE_HELD.load(Ordering::Relaxed)) {
+                    AltHotkeyAction::ToggleSearchAndSwallow => {
+                        ALT_SPACE_HELD.store(true, Ordering::Relaxed);
+                        ALT_SPACE_PRESSED.store(true, Ordering::Relaxed);
+                        post_main(WM_APP_TOGGLE_SEARCH, 0, 0);
+                        SWALLOWED_VKS[0x20].store(true, Ordering::Relaxed);
+                        return 1;
+                    }
+                    AltHotkeyAction::SwallowOnly => {
+                        SWALLOWED_VKS[0x20].store(true, Ordering::Relaxed);
+                        return 1;
+                    }
+                    AltHotkeyAction::PassThrough => {}
                 }
             }
 
@@ -711,5 +744,14 @@ mod tests {
 
         // No Alt -> not handled
         assert!(!should_handle_alt_space(0x20, false, false, false, false, false));
+
+        // Alt+Space toggles when fresh, swallows auto-repeat when held
+        assert_eq!(classify_alt_hotkey(0x20, true, false, false, false, false), AltHotkeyAction::ToggleSearchAndSwallow);
+        assert_eq!(classify_alt_hotkey(0x20, true, false, false, false, true), AltHotkeyAction::SwallowOnly);
+        // Alt+Enter (VK_RETURN = 0x0D) passes straight through to terminals/browsers
+        assert_eq!(classify_alt_hotkey(0x0D, true, false, false, false, false), AltHotkeyAction::PassThrough);
+        assert_eq!(classify_alt_hotkey(0x0D, true, false, false, false, true), AltHotkeyAction::PassThrough);
+        // Win+S (VK_S = 0x53) does not conflict with Alt+Space classifier
+        assert_eq!(classify_alt_hotkey(0x53, false, false, false, true, false), AltHotkeyAction::PassThrough);
     }
 }

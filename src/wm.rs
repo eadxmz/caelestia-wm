@@ -1004,6 +1004,7 @@ impl WmEngine {
         }
 
         // Assign newly discovered / restored / reclaimed windows into their workspace
+        let mut had_new_spawn = false;
         for &hi in &discovered {
             if self.find_ws_for(hi).is_none() {
                 let (_, _, is_dlg) = &live_map[&hi];
@@ -1022,7 +1023,7 @@ impl WmEngine {
                 if restored_target.contains_key(&hi) && tws == self.active_ws { structure_changed = true; }
                 let ws_rect = self.workspace_bounds(cfg, dock_reserve_left);
                 if self.insert_window_into_ws(tws, hi, ws_rect, *is_dlg, hi == fg) {
-                    if tws == self.active_ws { structure_changed = true; }
+                    if tws == self.active_ws { structure_changed = true; had_new_spawn = true; }
                 } else if *is_dlg && tws == self.active_ws {
                     structure_changed = true;
                 }
@@ -1065,7 +1066,8 @@ impl WmEngine {
                 }
             }
         }
-        if drift_fix {
+        if drift_fix || had_new_spawn {
+            // Place newly spawned windows directly in their final tiled slot (no white center-spawn flash or slide lag).
             self.apply_layout(cfg, dock_reserve_left, false);
         } else if !was_animating || structure_changed || !animate {
             self.apply_layout(cfg, dock_reserve_left, animate);
@@ -1672,6 +1674,41 @@ impl WmEngine {
     fn apply_layout_inner(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool, finalize_z: bool) {
         self.cancel_all_morphs();
         let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+        // Prune dead or orphaned invisible leaves from the active WS tree BEFORE
+        // computing rects so closing from 6-8 windows down to 2 always reflows
+        // surviving windows across 100% of work_area (never stranded in a corner).
+        {
+            let now_ms = qpc_now_ms();
+            let mut ghost_leaves = Vec::new();
+            if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                let mut ls = Vec::new();
+                t.collect_leaves(&mut ls);
+                for hi in ls {
+                    let h = hi as Hwnd;
+                    let alive = unsafe { IsWindow(h) != 0 };
+                    let visible = alive && unsafe { IsWindowVisible(h) != 0 };
+                    let protected = self.hidden_by_ws.contains(&hi)
+                        || self.monocle_parked.contains(&hi)
+                        || self.morph_cloaked.contains(&hi)
+                        || self.unhide_grace_until.get(&hi).copied().unwrap_or(0.0) > now_ms;
+                    if !alive || (!visible && !protected) {
+                        ghost_leaves.push(hi);
+                    }
+                }
+            }
+            for gh in ghost_leaves {
+                if let Some(t) = self.workspaces[self.active_ws].tree.take() {
+                    self.workspaces[self.active_ws].tree = t.remove(gh);
+                }
+                self.forget_hwnd_state(gh);
+            }
+            // Clear stale axis lock when <= 2 leaves remain so surviving pair splits evenly.
+            if let Some(ref t) = self.workspaces[self.active_ws].tree {
+                if t.leaf_count() <= 2 {
+                    self.workspaces[self.active_ws].axis_locked = false;
+                }
+            }
+        }
         if !self.workspaces[self.active_ws].monocle {
             // Re-tile auto-floated windows cleanly when another pane closes and opens enough space
             let recheck: Vec<isize> = self.workspaces[self.active_ws]
@@ -2783,8 +2820,6 @@ impl WmEngine {
             WmAction::FocusWs(wi) if wi < WS_COUNT => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 if self.active_ws == wi { return; }
-                let old_ws = self.active_ws;
-                let dir: i32 = if wi > old_ws { 1 } else { -1 };
                 // Stop any in-flight animation/morph from the outgoing workspace so
                 // an animating outgoing window never stays visible on the new WS.
                 self.cancel_all_morphs();
@@ -2793,12 +2828,11 @@ impl WmEngine {
                 self.animating = false;
                 self.active_ws = wi;
                 self.last_managed_title.clear();
-                self.pending_swipe_dx = if cfg.enable_animations { dir * 32 } else { 0 };
+                // Crisp single-frame atomic swap (zero cross-process slide CPU spike on HD 4400
+                // and zero scan_and_reconcile() on empty WS switches).
+                self.pending_swipe_dx = 0;
                 self.apply_cloak_state();
-                self.apply_layout_inner(cfg, dock_reserve_left, true, false);
-                if self.workspaces[wi].tree.is_none() && self.workspaces[wi].floating.is_empty() && self.workspaces[wi].tab_parked.is_empty() {
-                    self.scan_and_reconcile(cfg, dock_reserve_left, false);
-                }
+                self.apply_layout_inner(cfg, dock_reserve_left, false, false);
                 if let Some(fh) = self.valid_ws_focus(wi) {
                     self.workspaces[wi].focused = Some(fh);
                     focus_hwnd_clean(fh as Hwnd);
@@ -3697,5 +3731,36 @@ mod tests {
         assert!(!unpark_needs_resize(true, 641, 701, 640, 700));
         assert!(unpark_needs_resize(true, 640, 700, 800, 700));
         assert!(unpark_needs_resize(false, 640, 700, 640, 700));
+    }
+
+    #[test]
+    fn grid_reflow_8_to_2_fills_work_area() {
+        let bounds = Rect { left: 46, top: 44, right: 1366, bottom: 768 };
+        let gap = gap_inner();
+        let mut tree: Option<BspNode> = Some(BspNode::Leaf(1));
+        for h in 2..=8isize {
+            if let Some(ref mut t) = tree {
+                t.insert(h, Some(h - 1), bounds, gap, None);
+            }
+        }
+        // Close 6 windows, leaving only windows 1 and 8.
+        for h in 2..=7isize {
+            tree = tree.and_then(|t| t.remove(h));
+        }
+        let t = tree.expect("2 windows remain");
+        assert_eq!(t.leaf_count(), 2);
+        let mut rects = Vec::new();
+        t.compute_rects(bounds, &HashMap::new(), &mut rects);
+        assert_eq!(rects.len(), 2);
+        let (_, r0) = rects[0];
+        let (_, r1) = rects[1];
+        // Surviving pair must span 100% of work_area horizontally & vertically with zero overlap.
+        assert_eq!(r0.left.min(r1.left), bounds.left);
+        assert_eq!(r0.top.min(r1.top), bounds.top);
+        assert_eq!(r0.right.max(r1.right), bounds.right);
+        assert_eq!(r0.bottom.max(r1.bottom), bounds.bottom);
+        let overlap_x = (r0.right.min(r1.right) - r0.left.max(r1.left)).max(0);
+        let overlap_y = (r0.bottom.min(r1.bottom) - r0.top.max(r1.top)).max(0);
+        assert_eq!(overlap_x * overlap_y, 0);
     }
 }

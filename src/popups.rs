@@ -111,6 +111,25 @@ pub struct PopupRenderState<'a> {
     pub icons: &'a mut IconCache,
 }
 
+/// Pure layout helper for Output Picker header (`cc_tab == 1`) returning
+/// non-overlapping `(back_btn, title_rect, refresh_btn)` rectangles.
+pub fn output_picker_header_rects(pw: i32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let pwf = pw as f32;
+    let back = (16.0, 12.0, 72.0, 24.0);
+    let refresh = (pwf - 76.0, 12.0, 60.0, 24.0);
+    let title_x = back.0 + back.2 + 12.0; // strictly right of Back button
+    let title_w = (refresh.0 - 8.0 - title_x).max(60.0);
+    (back, (title_x, 12.0, title_w, 24.0), refresh)
+}
+
+/// Tight popup height for Output Device Picker (`cc_tab == 1`) so no giant
+/// blank block sits below the last audio device row.
+pub fn output_picker_height(dev_count: usize, bt_mismatch: bool) -> i32 {
+    let list_top = if bt_mismatch { 80 } else { 52 };
+    let rows = dev_count.max(1) as i32;
+    (list_top + rows * 42 + 14).clamp(112, 520)
+}
+
 pub fn popup_dimensions_ext(
     kind: PopupKind,
     wifi_len: usize,
@@ -590,8 +609,10 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
         }
         PopupKind::ControlCenter => {
-            // Header: Control Center title + close
-            draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 200.0, 22.0, "Control Center");
+            // Header: Control Center title (tab 0 only — tab 1 renders its own Back + Output Device header).
+            if st.cc_tab == 0 {
+                draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 220.0, 22.0, "Control Center");
+            }
 
             // T / B / L / R segmented pill (bar position) — hidden in the output picker tab
             if st.cc_tab == 0 {
@@ -636,7 +657,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 ("\u{E708}", "DND", st.dnd_enabled, 105),
                 ("\u{E706}", "Eye Care", st.eye_warm, 106),
                 ("\u{E945}", if st.high_perf { "Perf" } else { "Balanced" }, st.high_perf, 107),
-                ("\u{E790}", "Theme", false, 108),
+                ("\u{E713}", "Settings", false, 108),
             ];
             for (ti, (ico, lbl, active, hov_base)) in qt_toggles.iter().enumerate() {
                 let tx = 16.0 + ((ti % 4) as f32) * (qt_w + 4.0);
@@ -644,8 +665,8 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 let hov = st.hover == *hov_base as i32;
                 let on = *active;
                 fill_round(tx, ty, qt_w, qt_h, 10.0, if on { accent } else if hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(12.5, Align::Center, if on { accent_on } else if hov { accent } else { fg }, tx + 6.0, ty, 18.0, qt_h, ico);
-                draw_text(10.0, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFD0_D5E6 }, tx + 26.0, ty, qt_w - 30.0, qt_h, lbl);
+                draw_icon(12.0, Align::Center, if on { accent_on } else if hov { accent } else { fg }, tx + 5.0, ty, 18.0, qt_h, ico);
+                draw_text(10.0, on, Align::Left, if on { accent_on } else if hov { fg } else { 0xFFD0_D5E6 }, tx + 24.0, ty, qt_w - 28.0, qt_h, lbl);
             }
             }
 
@@ -653,15 +674,16 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             let sw = (pw - 32) as f32;
             let pwf = pw as f32;
             if st.cc_tab == 1 {
-                // <- Back header + inline output device list + BT mismatch banner.
+                // Non-overlapping <- Back button, Output Device title, and Refresh button.
+                let (back_r, title_r, ref_r) = output_picker_header_rects(pw);
                 let back_hov = st.hover == 149;
-                fill_round(16.0, 12.0, 76.0, 24.0, 8.0, if back_hov { accent } else { 0x18FF_FFFF });
-                draw_icon(11.5, Align::Center, if back_hov { accent_on } else { fg }, 20.0, 12.0, 14.0, 24.0, "\u{E72B}");
-                draw_text(10.5, true, Align::Left, if back_hov { accent_on } else { fg }, 38.0, 12.0, 50.0, 24.0, "Back");
-                draw_text(13.5, true, Align::Left, accent, 104.0, 12.0, 190.0, 24.0, "Output Device");
+                fill_round(back_r.0, back_r.1, back_r.2, back_r.3, 8.0, if back_hov { accent } else { 0x18FF_FFFF });
+                draw_icon(11.0, Align::Center, if back_hov { accent_on } else { fg }, back_r.0 + 4.0, back_r.1, 16.0, back_r.3, "\u{E72B}");
+                draw_text(10.5, true, Align::Left, if back_hov { accent_on } else { fg }, back_r.0 + 22.0, back_r.1, back_r.2 - 26.0, back_r.3, "Back");
+                draw_text(13.0, true, Align::Left, accent, title_r.0, title_r.1, title_r.2, title_r.3, "Output Device");
                 let ref_hov = st.hover == 148;
-                fill_round(pwf - 76.0, 12.0, 60.0, 24.0, 8.0, if ref_hov { accent_soft } else { 0x18FF_FFFF });
-                draw_text(10.0, false, Align::Center, if ref_hov { accent } else { fg }, pwf - 76.0, 12.0, 60.0, 24.0, "Refresh");
+                fill_round(ref_r.0, ref_r.1, ref_r.2, ref_r.3, 8.0, if ref_hov { accent_soft } else { 0x18FF_FFFF });
+                draw_text(10.0, false, Align::Center, if ref_hov { accent } else { fg }, ref_r.0, ref_r.1, ref_r.2, ref_r.3, "Refresh");
                 let mut list_top = 52.0f32;
                 if st.bt_mismatch {
                     fill_round(16.0, 46.0, (pw - 32) as f32, 26.0, 8.0, 0x33F9_E2AF);
@@ -685,7 +707,14 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 }
             } else {
                 let vy = qt_start_y + 2.0 * (qt_h + 8.0);
-                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, vy, 120.0, 18.0, "Audio Output");
+                let def_name = st.output_devices.iter().find(|(_, _, d)| *d).map(|(_, n, _)| n.as_str()).unwrap_or("");
+                let audio_hdr = if def_name.is_empty() {
+                    "Audio Output".to_string()
+                } else {
+                    format!("Audio Output · {}", def_name)
+                };
+                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, vy, (pw - 86) as f32, 18.0, &audio_hdr);
+                draw_text(10.5, true, Align::Right, accent, pwf - 66.0, vy, 50.0, 18.0, &if st.vol_muted { "muted".to_string() } else { format!("{}%", st.vol_pct) });
                 // Clickable volume/mute icon (hover id 109)
                 let mute_hov = st.hover == 109;
                 fill_round(16.0, vy + 18.0, 22.0, 20.0, 6.0, if st.vol_muted { 0x3AF3_8BA8 } else if mute_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
@@ -699,7 +728,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 fill_circle(sl_x + vw, vy + 28.0, 7.0, fg);
                 let vol_chevron = "\u{E72A}";
                 fill_round(pwf - 36.0, vy + 18.0, 20.0, 20.0, 10.0, if st.hover == 100 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(11.0, Align::Center, fg, pwf - 26.0, vy + 20.0, 12.0, 12.0, vol_chevron);
+                draw_icon(10.5, Align::Center, fg, pwf - 36.0, vy + 18.0, 20.0, 20.0, vol_chevron);
                 if !st.net_status.is_empty() {
                     draw_text(10.5, false, Align::Left, 0xFFF9_E2AF, 16.0, vy + 46.0, (pw - 32) as f32, 18.0, st.net_status);
                 }
@@ -707,12 +736,14 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
 
             // Brightness slider (cc_tab 0)
             if st.cc_tab == 0 {
-                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 56.0, 100.0, 18.0, "Brightness");
+                let by = qt_start_y + 2.0 * (qt_h + 8.0) + 56.0;
                 let br = st.bright_pct.unwrap_or(100);
-                fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 80.0, sw, 8.0, 4.0, 0x30FF_FFFF);
+                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, by, 120.0, 18.0, "Brightness");
+                draw_text(10.5, true, Align::Right, tert, pwf - 66.0, by, 50.0, 18.0, &format!("{}%", br));
+                fill_round(16.0, by + 24.0, sw, 8.0, 4.0, 0x30FF_FFFF);
                 let bw_f = (sw * (br as f32 / 100.0)).max(6.0);
-                fill_round(16.0, qt_start_y + 2.0 * (qt_h + 8.0) + 80.0, bw_f, 8.0, 4.0, tert);
-                fill_circle(16.0 + bw_f, qt_start_y + 2.0 * (qt_h + 8.0) + 84.0, 7.0, fg);
+                fill_round(16.0, by + 24.0, bw_f, 8.0, 4.0, tert);
+                fill_circle(16.0 + bw_f, by + 28.0, 7.0, fg);
             }
 
             let qol_y = qt_start_y + 2.0 * (qt_h + 8.0) + 120.0;
@@ -897,4 +928,24 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
         PopupKind::None => {}
     }
     surf.end();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{output_picker_header_rects, output_picker_height};
+
+    #[test]
+    fn output_picker_header_and_height_tests() {
+        let (back, title, refresh) = output_picker_header_rects(390);
+        // Back button must end strictly left of title start (zero overlap).
+        assert!(back.0 + back.2 < title.0, "back overlaps title: {:?} vs {:?}", back, title);
+        // Title must end strictly left of Refresh button start (zero overlap).
+        assert!(title.0 + title.2 < refresh.0, "title overlaps refresh: {:?} vs {:?}", title, refresh);
+        // Height scales tightly to device count (no giant empty void below last row).
+        let h2 = output_picker_height(2, false);
+        let h2_bt = output_picker_height(2, true);
+        assert!(h2 < 200, "expected tight height for 2 devices, got {}", h2);
+        assert!(h2_bt > h2, "BT mismatch banner should add vertical room");
+        assert!(output_picker_height(0, false) >= 112);
+    }
 }
