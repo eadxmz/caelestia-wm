@@ -115,6 +115,13 @@ struct GpuSurface {
     int height;
     int surf_w;
     int surf_h;
+    int has_xform;
+    float last_op;
+    float last_scale;
+    float last_cx;
+    float last_cy;
+    float last_dx;
+    float last_dy;
 };
 
 struct GpuBmp {
@@ -157,43 +164,56 @@ static IDXGIAdapter1* select_preferred_adapter(IDXGIFactory1* factory) {
 
 int gpu_init() {
     if (g_dcomp) return 1;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    // All D3D11/D2D/DComp calls run exclusively on the UI thread, so SINGLETHREADED
+    // eliminates internal driver/runtime critical-section locks on every draw call.
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
+    UINT flags_fallback = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
 
     IDXGIFactory1* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory))) {
-        // Fallback: default device creation
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
         if (FAILED(hr) || !g_d3d) {
-            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags_fallback, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+        }
+        if (FAILED(hr) || !g_d3d) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags_fallback, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
         }
         if (FAILED(hr) || !g_d3d) return 0;
     } else {
         IDXGIAdapter1* adapter = select_preferred_adapter(factory);
         HRESULT hr = E_FAIL;
         if (adapter) {
-            // Prefer the iGPU adapter (least dedicated video memory). If device
-            // creation with it fails, fall through to the default adapter below.
             hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            if (FAILED(hr) || !g_d3d) {
+                hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags_fallback, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            }
             adapter->Release();
         }
         if (FAILED(hr) || !g_d3d) {
-            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags_fallback, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
         }
         if (FAILED(hr) || !g_d3d) {
-            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags_fallback, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
         }
         factory->Release();
         if (FAILED(hr) || !g_d3d) return 0;
     }
 
     if (FAILED(g_d3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&g_dxgi)) || !g_dxgi) return 0;
+    IDXGIDevice1* dxgi1 = nullptr;
+    if (SUCCEEDED(g_dxgi->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
+        // Cap queued frames at 1 for minimal latency on Intel HD 4400.
+        dxgi1->SetMaximumFrameLatency(1);
+        dxgi1->Release();
+    }
 
     D2D1_FACTORY_OPTIONS fo = {};
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, (void**)&g_d2d_fac)) || !g_d2d_fac) return 0;
     if (FAILED(g_d2d_fac->CreateDevice(g_dxgi, &g_d2d_dev)) || !g_d2d_dev) return 0;
     if (FAILED(g_d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_d2d_dc)) || !g_d2d_dc) return 0;
 
+    g_d2d_dc->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
     g_d2d_dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     g_d2d_dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     g_d2d_dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_brush);
@@ -299,9 +319,27 @@ void gpu_set_offset(GpuSurface* s, float dx, float dy) {
 
 void gpu_set_visual_transform(GpuSurface* s, float opacity, float scale, float cx, float cy, float dx, float dy) {
     if (!s || !s->visual || !g_dcomp) return;
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+    // Dirty-state guard: skip redundant DirectComposition IPC commits in dwm.exe
+    // when transform and opacity haven't changed meaningfully.
+    if (s->has_xform
+        && fabsf(s->last_op - opacity) < 0.002f
+        && fabsf(s->last_scale - scale) < 0.0005f
+        && fabsf(s->last_cx - cx) < 0.25f
+        && fabsf(s->last_cy - cy) < 0.25f
+        && fabsf(s->last_dx - dx) < 0.25f
+        && fabsf(s->last_dy - dy) < 0.25f) {
+        return;
+    }
+    s->has_xform = 1;
+    s->last_op = opacity;
+    s->last_scale = scale;
+    s->last_cx = cx;
+    s->last_cy = cy;
+    s->last_dx = dx;
+    s->last_dy = dy;
     if (s->eff) {
-        if (opacity < 0.0f) opacity = 0.0f;
-        if (opacity > 1.0f) opacity = 1.0f;
         s->eff->SetOpacity(opacity);
     }
     D2D1_MATRIX_3X2_F m = D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(cx, cy))

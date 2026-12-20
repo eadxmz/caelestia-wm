@@ -1075,6 +1075,12 @@ pub fn insert_above_desktop_hwnd(wp_hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) 
 pub fn hide_native_taskbar_quick() {
     unsafe {
         let proxy = TRAY_PROXY_HWND.load(Ordering::Relaxed) as Hwnd;
+        let real = REAL_TRAY_HWND.load(Ordering::Relaxed) as Hwnd;
+        // O(1) fast path: skip full EnumWindows scan when the native taskbar is
+        // already known and hidden (cuts idle UI-thread CPU significantly).
+        if !real.is_null() && real != proxy && IsWindow(real) != 0 && IsWindowVisible(real) == 0 {
+            return;
+        }
         unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
             let proxy = lp as Hwnd;
             if hwnd != proxy {

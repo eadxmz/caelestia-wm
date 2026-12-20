@@ -1520,13 +1520,7 @@ fn step_vsync_frame(c: &mut AppCtx) {
                 finish_close_popup(c);
             }
         }
-        PopupState::Open => {
-            // Ensure transform is identity when fully open
-            let cx = c.popup_w.max(100) as f32 * 0.5;
-            let cy = c.popup_h.max(100) as f32 * 0.5;
-            c.pop_surf.set_transform(1.0, 1.0, cx, cy, 0.0, 0.0);
-        }
-        PopupState::Hidden => {}
+        PopupState::Open | PopupState::Hidden => {}
     }
 
     if c.popup == PopupKind::Wallpapers && (c.wp_scroll_cur - c.wp_scroll_target).abs() > 0.002 {
@@ -1566,15 +1560,7 @@ fn step_vsync_frame(c: &mut AppCtx) {
                 refresh_hires_timer(c);
             }
         }
-        DockState::Open => {
-            let ch = c.dock_cur_h.max(100) as f32;
-            c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
-        }
-        DockState::Hidden => {
-            // Collapsed rail stays visibly rendered at opacity 1.0 / scale 1.0.
-            let ch = c.dock_cur_h.max(100) as f32;
-            c.dock_surf.set_transform(1.0, 1.0, 0.0, ch * 0.5, 0.0, 0.0);
-        }
+        DockState::Open | DockState::Hidden => {}
     }
 
     if c.sw_animating {
@@ -2423,13 +2409,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 }
                 TIMER_METRICS => {
                     hide_native_taskbar_quick();
+                    let prev_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
                     update_metrics(c);
+                    let cur_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
                     let cfg = c.cfg.clone();
                     let dl = dock_reserve_left(c);
                     c.wm.reconcile_active_drift(&cfg, dl);
-                    render_bar();
-                    if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 {
-                        render_popup();
+                    // Skip D2D/DComp bar & popup redraws when telemetry values haven't changed.
+                    if cur_m != prev_m {
+                        render_bar();
+                        if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 {
+                            render_popup();
+                        }
                     }
                 }
                 TIMER_NET_SLOW => {
