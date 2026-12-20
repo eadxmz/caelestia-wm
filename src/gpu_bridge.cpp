@@ -127,32 +127,30 @@ extern "C" {
 // Enumerates all DXGI adapters and selects the first non-software, non-remote
 // adapter with the smallest dedicated video memory (typically the iGPU).
 static IDXGIAdapter1* select_preferred_adapter(IDXGIFactory1* factory) {
+    // Prefer the integrated Intel HD 4400 over a discrete AMD R5 M430: enumerate
+    // all DXGI adapters and keep the first non-software adapter with the smallest
+    // dedicated video memory (iGPUs report 0 or a small shared-memory value).
     IDXGIAdapter1* best = nullptr;
     SIZE_T best_mem = SIZE_MAX;
-    for (UINT i = 0; factory->EnumAdapters1(i, &best) != DXGI_ERROR_NOT_FOUND; i++) {
-        if (best) {
-            DXGI_ADAPTER_DESC1 desc = {};
-            best->GetDesc1(&desc);
-            // Skip software / remote / WARP adapters
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-                best->Release();
-                best = nullptr;
-                continue;
-            }
-            // Prefer the adapter with the least dedicated video memory (iGPU)
-            if (desc.DedicatedVideoMemory < best_mem) {
-                if (best_mem != SIZE_MAX && best) best->Release();
-                best_mem = desc.DedicatedVideoMemory;
-                // best already holds this adapter (don't release, we keep it)
-                // but we released the previous one above; need to AddRef this one
-                best->AddRef();
-            } else {
-                best->Release();
-                best = nullptr;
-            }
+    IDXGIAdapter1* cur = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &cur) != DXGI_ERROR_NOT_FOUND; i++) {
+        if (!cur) continue;
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (FAILED(cur->GetDesc1(&desc))) { cur->Release(); cur = nullptr; continue; }
+        // Skip software / remote / WARP adapters
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+            cur->Release(); cur = nullptr; continue;
+        }
+        if (desc.DedicatedVideoMemory < best_mem) {
+            if (best) { best->Release(); best = nullptr; }
+            best = cur;       // take ownership of cur's reference
+            best_mem = desc.DedicatedVideoMemory;
+            cur = nullptr;    // do not release; best now owns it
+        } else {
+            cur->Release(); cur = nullptr;
         }
     }
-    return best;
+    return best; // caller releases
 }
 
 int gpu_init() {
@@ -172,7 +170,9 @@ int gpu_init() {
         IDXGIAdapter1* adapter = select_preferred_adapter(factory);
         HRESULT hr = E_FAIL;
         if (adapter) {
-            hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
+            // Prefer the iGPU adapter (least dedicated video memory). If device
+            // creation with it fails, fall through to the default adapter below.
+            hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, &fl, nullptr);
             adapter->Release();
         }
         if (FAILED(hr) || !g_d3d) {

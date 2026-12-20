@@ -1760,6 +1760,15 @@ unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwn
     }
 }
 
+/// Pure guard for wallpaper-transition results: a posted result should only be
+/// applied when both its WALL_TRANS_GEN generation and its monotonic
+/// transition_id still match the current ones, otherwise a rapid successive
+/// wallpaper pick superseded it and the stale result is dropped cleanly.
+#[inline]
+fn transition_result_applies(msg_gen: u64, wall_trans_gen: u64, msg_transition_id: u64, current_transition_id: u64) -> bool {
+    msg_gen == wall_trans_gen && msg_transition_id == current_transition_id
+}
+
 unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
     let c = ctx_mut();
     match msg {
@@ -1954,9 +1963,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             if l_param != 0 {
                 let p = Box::from_raw(l_param as *mut WpTransPayload);
                 // Monotonic transition_id guard: ignore stale transitions superseded by a newer pick
-                if w_param == WALL_TRANS_GEN.load(Ordering::Relaxed)
-                    && p.transition_id == c.wp_transition_id
-                {
+                if transition_result_applies(
+                    w_param as u64,
+                    WALL_TRANS_GEN.load(Ordering::Relaxed) as u64,
+                    p.transition_id,
+                    c.wp_transition_id,
+                ) {
                     let old_bmp = p.old_px.as_ref().and_then(|px| GpuBmp::from_pbgra(px, p.mw, p.mh));
                     let new_bmp = GpuBmp::from_pbgra(&p.new_px, p.mw, p.mh);
                     c.wp_old_bmp = old_bmp;
@@ -3674,5 +3686,27 @@ fn main() {
         if !loc_hook.is_null() { let _ = UnhookWinEvent(loc_hook); }
         stop_hooks_thread(hook_jh);
         shutdown_gpu();
+    }
+}
+
+// ========================================================================
+// Unit tests for pure wallpaper-transition logic
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::transition_result_applies;
+
+    #[test]
+    fn wallpaper_transition_interruption_tests() {
+        // Current generation + matching id -> apply
+        assert!(transition_result_applies(5, 5, 9, 9));
+        // Stale generation (superseded by a newer pick) -> drop
+        assert!(!transition_result_applies(4, 5, 9, 9));
+        // Stale transition_id (superseded by a newer pick) -> drop
+        assert!(!transition_result_applies(5, 5, 8, 9));
+        // Both stale -> drop
+        assert!(!transition_result_applies(4, 5, 8, 9));
+        // Wrapping ids still compare by equality
+        assert!(transition_result_applies(u64::MAX, u64::MAX, 0, 0));
     }
 }

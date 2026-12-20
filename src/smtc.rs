@@ -228,6 +228,15 @@ unsafe fn session_aumid(sess: *mut c_void, cb: &CombFn) -> String {
     hstr_to_string(cb, h_id)
 }
 
+/// Classify a `GlobalSystemMediaTransportControlsSessionPlaybackStatus` value into
+/// `(playing, alive)`. Values: Closed=0, Opened=1, Changing=2, Stopped=3,
+/// Playing=4, Paused=5. Pure and side-effect free (testable).
+pub(crate) fn classify_playback_status(st: i32) -> (bool, bool) {
+    let playing = st == 4; // Playing
+    let alive = st == 1 || st == 2 || st == 4 || st == 5; // Opened/Changing/Playing/Paused
+    (playing, alive)
+}
+
 /// Get playback status for a session. Returns (playing, alive).
 unsafe fn session_playback(sess: *mut c_void) -> (bool, bool) {
     let get_pb: extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult = std::mem::transmute(vt(sess, 9));
@@ -238,8 +247,7 @@ unsafe fn session_playback(sess: *mut c_void) -> (bool, bool) {
         let get_st: extern "system" fn(*mut c_void, *mut i32) -> Hresult = std::mem::transmute(vt(pb, 7));
         let mut st = 0i32;
         if get_st(pb, &mut st) == 0 {
-            playing = st == 4; // Playing
-            alive = st == 4 || st == 5 || st == 1 || st == 2; // Playing/Paused/Buffering/Opening
+            (playing, alive) = classify_playback_status(st);
         }
         release(pb);
     }
@@ -504,5 +512,49 @@ unsafe fn smtc_iteration(
                 let _ = PostMessageW(mw, WM_APP_SMTC_UPDATED, 0, 0);
             }
         }
+    }
+}
+
+// ========================================================================
+// Unit tests for SMTC session classification (pure logic)
+// ========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smtc_blocked_aumid_tests() {
+        assert!(is_blocked_aumid("Microsoft.ScreenSketch_8wekyb3d8bbwe!App"));
+        assert!(is_blocked_aumid("SnippingTool.exe"));
+        assert!(is_blocked_aumid("SearchHost.exe"));
+        assert!(is_blocked_aumid("ShellExperienceHost.exe"));
+        assert!(!is_blocked_aumid("Spotify.exe"));
+        assert!(!is_blocked_aumid("ZenBrowser.exe"));
+        assert!(!is_blocked_aumid("Microsoft.Edge.exe"));
+    }
+
+    #[test]
+    fn smtc_playback_classification_tests() {
+        // Closed -> not playing, not alive
+        let (p, a) = classify_playback_status(0);
+        assert!(!p && !a, "Closed: {:?}", (p, a));
+        // Opened -> alive, not playing
+        let (p, a) = classify_playback_status(1);
+        assert!(!p && a, "Opened: {:?}", (p, a));
+        // Changing -> alive, not playing
+        let (p, a) = classify_playback_status(2);
+        assert!(!p && a, "Changing: {:?}", (p, a));
+        // Stopped -> not alive, not playing
+        let (p, a) = classify_playback_status(3);
+        assert!(!p && !a, "Stopped: {:?}", (p, a));
+        // Playing -> alive AND playing
+        let (p, a) = classify_playback_status(4);
+        assert!(p && a, "Playing: {:?}", (p, a));
+        // Paused -> alive, not playing
+        let (p, a) = classify_playback_status(5);
+        assert!(!p && a, "Paused: {:?}", (p, a));
+        // Out-of-range -> not alive, not playing
+        let (p, a) = classify_playback_status(99);
+        assert!(!p && !a, "OutOfRange: {:?}", (p, a));
     }
 }
