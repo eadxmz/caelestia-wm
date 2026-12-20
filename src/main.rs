@@ -429,6 +429,7 @@ pub enum DockState {
 
 fn any_anim_active(c: &AppCtx) -> bool {
     c.wm.animating
+        || c.wm.has_gpu_thumbs()
         || c.wm.border_anim.active
         || c.wp_pending_path.is_some()
         || c.pal_animating
@@ -1484,10 +1485,13 @@ fn step_vsync_frame(c: &mut AppCtx) {
     }
 
     if (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004 {
+        let prev = c.ws_anim_pos;
         let p = ((now - c.ws_anim_ms) / 185.0).clamp(0.0, 1.0) as f32;
         c.ws_anim_pos = c.ws_anim_start + ((c.wm.active_ws as f32) - c.ws_anim_start) * ease_out_expo(p);
         if p >= 1.0 { c.ws_anim_pos = c.wm.active_ws as f32; }
-        render_bar();
+        if (c.ws_anim_pos - prev).abs() > 0.008 || p >= 1.0 {
+            render_bar();
+        }
     }
 
     match c.popup_state {
@@ -2395,8 +2399,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     c.vol_pct = vp; c.vol_muted = vm;
                     check_fullscreen_snip(c);
                     let now_ms = qpc_now_ms();
-                    if (!c.wm.animating && c.wm.has_visible_morph())
+                    if (!c.wm.animating && (c.wm.has_visible_morph() || c.wm.has_gpu_thumbs()))
                         || c.wm.is_anim_stalled(now_ms, 700.0)
+                        || c.wm.is_gpu_thumbs_stalled(now_ms, 600.0)
                     {
                         c.wm.cancel_all_morphs();
                         let cfg = c.cfg.clone();

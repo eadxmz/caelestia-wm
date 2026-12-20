@@ -73,6 +73,16 @@ pub struct GpuThumbItem {
     pub from: Rect,
     pub to: Rect,
     pub start_opacity: u8,
+    pub last_rect: Rect,
+    pub last_op: u8,
+}
+
+/// Pure guard: a window whose WS_THICKFRAME was stripped by Caelestia (or a
+/// terminal like alacritty.exe) MUST NOT be misclassified as a fixed-size dialog
+/// (which caused all 4 Alacritty terminals to auto-float stacked at 1312x708).
+#[inline]
+pub fn is_truly_fixed_size(style: u32, already_stripped: bool, is_terminal: bool) -> bool {
+    !already_stripped && !is_terminal && (style & WS_THICKFRAME) == 0
 }
 
 #[inline]
@@ -739,7 +749,10 @@ impl WmEngine {
 
             let owner = GetWindow(hwnd, GW_OWNER);
             let is_dlg_or_picker = is_dialog_or_picker_window(&cls, style, !owner.is_null(), &title);
-            let is_non_resizable_dlg = (style & WS_THICKFRAME) == 0;
+            let exe_low_chk = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let is_term = self.alacritty_wins.contains(&hi) || exe_low_chk == "alacritty.exe";
+            let already_stripped = self.known_titlebar_stripped.get(&hi).copied().unwrap_or(false);
+            let is_non_resizable_dlg = is_truly_fixed_size(style, already_stripped, is_term);
             if is_non_resizable_dlg {
                 let mut fwr = Rect::default();
                 if GetWindowRect(hwnd, &mut fwr) != 0 && (fwr.right - fwr.left) >= 120 && (fwr.bottom - fwr.top) >= 80 {
@@ -1525,11 +1538,20 @@ impl WmEngine {
         self.animating && (now_ms - self.anim_start_ms) > max_ms
     }
 
+    pub fn has_gpu_thumbs(&self) -> bool {
+        !self.gpu_thumbs.is_empty()
+    }
+
+    pub fn is_gpu_thumbs_stalled(&self, now_ms: f64, max_ms: f64) -> bool {
+        !self.gpu_thumbs.is_empty() && (now_ms - self.gpu_anim_start_ms) > max_ms
+    }
+
     pub fn has_visible_morph(&self) -> bool {
         self.morph_pool.iter().any(|(mph, _)| !mph.is_null() && unsafe { IsWindowVisible(*mph) != 0 })
     }
 
     pub fn cancel_all_morphs(&mut self) {
+        self.clear_gpu_thumbs();
         if self.morphs.is_empty() && self.morph_cloaked.is_empty() && !self.has_visible_morph() {
             return;
         }
@@ -2031,7 +2053,7 @@ impl WmEngine {
 
         self.animating = false;
         let vright = virtual_screen_right();
-        let swipe_dx = std::mem::take(&mut self.pending_swipe_dx);
+        let _ = std::mem::take(&mut self.pending_swipe_dx);
 
         if !animate || !cfg.enable_animations {
             self.anim_list.clear();
@@ -2092,7 +2114,18 @@ impl WmEngine {
         if !self.gpu_thumbs.is_empty() {
             for item in self.gpu_thumbs.drain(..) {
                 if !item.thumb.is_null() {
-                    unsafe { let _ = DwmUnregisterThumbnail(item.thumb); }
+                    let hide = DwmThumbnailProperties {
+                        dw_flags: DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                        rc_destination: Rect::default(),
+                        rc_source: Rect::default(),
+                        opacity: 0,
+                        f_visible: 0,
+                        f_source_client_area_only: 0,
+                    };
+                    unsafe {
+                        let _ = DwmUpdateThumbnailProperties(item.thumb, &hide);
+                        let _ = DwmUnregisterThumbnail(item.thumb);
+                    }
                 }
             }
         }
@@ -2136,7 +2169,13 @@ impl WmEngine {
                     f_source_client_area_only: 0,
                 };
                 unsafe { let _ = DwmUpdateThumbnailProperties(thumb, &props); }
-                created.push(GpuThumbItem { thumb, from, to, start_opacity: start_op });
+                let dest = Rect {
+                    left: from.left - m.left,
+                    top: from.top - m.top,
+                    right: from.right - m.left,
+                    bottom: from.bottom - m.top,
+                };
+                created.push(GpuThumbItem { thumb, from, to, start_opacity: start_op, last_rect: dest, last_op: start_op });
             }
         }
         if created.is_empty() {
@@ -2231,38 +2270,50 @@ impl WmEngine {
         }
 
         // Pure GPU-composited DWM thumbnail animation tick (0 cross-process SetWindowPos calls!).
-        if self.animating && !self.gpu_thumbs.is_empty() {
+        // Never gate on `self.animating` so an interrupted animation can NEVER leave a ghost
+        // thumbnail stranded on CaelestiaGpuAnimWnd underneath translucent windows.
+        if !self.gpu_thumbs.is_empty() {
             let elapsed = now - self.gpu_anim_start_ms;
-            match delayed_gpu_progress(elapsed, self.gpu_anim_delay_ms, self.gpu_anim_dur_ms) {
-                None => {
-                    // Silent Windows-style settle delay before frame 1 moves (0% CPU).
-                    need_more = true;
-                }
-                Some(p) if p >= 1.0 => {
-                    self.clear_gpu_thumbs();
-                    self.animating = false;
-                }
-                Some(p) => {
-                    let e = ease_out_cubic(p);
-                    let mi = primary_monitor_info();
-                    let m = mi.rc_monitor;
-                    for item in &self.gpu_thumbs {
-                        let l = lerp_i32(item.from.left, item.to.left, e) - m.left;
-                        let t = lerp_i32(item.from.top, item.to.top, e) - m.top;
-                        let r = lerp_i32(item.from.right, item.to.right, e) - m.left;
-                        let b = lerp_i32(item.from.bottom, item.to.bottom, e) - m.top;
-                        let op = ((item.start_opacity as f32) * (1.0 - e)).round().clamp(0.0, 255.0) as u8;
-                        let props = DwmThumbnailProperties {
-                            dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-                            rc_destination: Rect { left: l, top: t, right: r, bottom: b },
-                            rc_source: Rect::default(),
-                            opacity: op,
-                            f_visible: if op > 2 { 1 } else { 0 },
-                            f_source_client_area_only: 0,
-                        };
-                        unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
+            if !self.animating {
+                self.clear_gpu_thumbs();
+            } else {
+                match delayed_gpu_progress(elapsed, self.gpu_anim_delay_ms, self.gpu_anim_dur_ms) {
+                    None => {
+                        // Silent Windows-style settle delay before frame 1 moves (0% CPU).
+                        need_more = true;
                     }
-                    need_more = true;
+                    Some(p) if p >= 1.0 => {
+                        self.clear_gpu_thumbs();
+                        self.animating = false;
+                    }
+                    Some(p) => {
+                        let e = ease_out_quint(p);
+                        let mi = primary_monitor_info();
+                        let m = mi.rc_monitor;
+                        for item in &mut self.gpu_thumbs {
+                            let l = lerp_i32(item.from.left, item.to.left, e) - m.left;
+                            let t = lerp_i32(item.from.top, item.to.top, e) - m.top;
+                            let r = lerp_i32(item.from.right, item.to.right, e) - m.left;
+                            let b = lerp_i32(item.from.bottom, item.to.bottom, e) - m.top;
+                            let op = ((item.start_opacity as f32) * (1.0 - e)).round().clamp(0.0, 255.0) as u8;
+                            let cur_r = Rect { left: l, top: t, right: r, bottom: b };
+                            // Skip redundant DWM IPC calls when quantized rect & opacity haven't changed.
+                            if cur_r != item.last_rect || op != item.last_op {
+                                item.last_rect = cur_r;
+                                item.last_op = op;
+                                let props = DwmThumbnailProperties {
+                                    dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                                    rc_destination: cur_r,
+                                    rc_source: Rect::default(),
+                                    opacity: op,
+                                    f_visible: if op > 2 { 1 } else { 0 },
+                                    f_source_client_area_only: 0,
+                                };
+                                unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
+                            }
+                        }
+                        need_more = true;
+                    }
                 }
             }
         }
@@ -3000,12 +3051,11 @@ impl WmEngine {
                 self.active_ws = wi;
                 self.last_managed_title.clear();
                 self.pending_swipe_dx = 0;
-                // Place incoming windows ONCE at their exact final rects (0 SetWindowPos loop!).
+                // Place incoming windows ONCE at their exact final rects (0 SetWindowPos loop!),
+                // focus target FIRST, then start outgoing DWM thumbnail slide-out strictly above
+                // incoming windows (so it can never get trapped underneath translucent agy!).
                 self.apply_cloak_state();
                 self.apply_layout_inner(cfg, dock_reserve_left, false, false);
-                if !outgoing_specs.is_empty() {
-                    self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, &outgoing_specs);
-                }
                 if let Some(fh) = self.valid_ws_focus(wi) {
                     self.workspaces[wi].focused = Some(fh);
                     focus_hwnd_clean(fh as Hwnd);
@@ -3014,6 +3064,9 @@ impl WmEngine {
                 }
                 self.update_border_target(cfg, cfg.enable_animations);
                 self.enforce_z_order();
+                if !outgoing_specs.is_empty() {
+                    self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, &outgoing_specs);
+                }
             }
             WmAction::CycleWs(delta) => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
@@ -3963,5 +4016,10 @@ mod tests {
         // Tiling animation is strictly shorter than workspace switch animation
         assert!(TILE_ANIM_DELAY_MS < WS_ANIM_DELAY_MS);
         assert!(TILE_ANIM_DUR_MS < WS_ANIM_DUR_MS);
+        // Stripped terminals MUST NOT be misclassified as fixed-size dialogs
+        assert!(!is_truly_fixed_size(0x1600_0000, true, true));
+        assert!(!is_truly_fixed_size(0x1600_0000, true, false));
+        assert!(!is_truly_fixed_size(0x1600_0000, false, true));
+        assert!(is_truly_fixed_size(0x1600_0000, false, false));
     }
 }
