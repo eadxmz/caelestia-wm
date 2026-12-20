@@ -22,7 +22,7 @@ use std::fs;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -42,7 +42,7 @@ use hooks::{
     ALT_SPACE_PRESSED,
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
-use audio::audio_backend;
+use audio::{audio_backend, list_output_devices, set_default_output};
 use radios::{bt_forget, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_begin, forget_confirm, is_forget_pending, snapshot, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, ForgetKind};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filtered_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
@@ -73,6 +73,92 @@ static RESIZE_COALESCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static POST_SPAWN_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TIMER_1MS_ON: AtomicBool = AtomicBool::new(false);
 static APPBAR_REG: AtomicBool = AtomicBool::new(false);
+// Caffeine keep-awake backend. A persistent long-lived thread (spawned in
+// main()) owns SetThreadExecutionState for the whole session; the main thread
+// only flips these atomics (0=Off, 1=30m, 2=1h, 3=2h, 4=∞).
+static CAFFEINE_MODE: AtomicU8 = AtomicU8::new(0);
+static CAFFEINE_DEADLINE: AtomicU64 = AtomicU64::new(0); // f64::to_bits of qpc deadline ms; 0 = ∞
+static CAFFEINE_STOP: AtomicBool = AtomicBool::new(false); // set on WM_DESTROY to shut the thread down
+static CAFFEINE_LOCK: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new(); // wakes the thread immediately on toggle/exit
+
+// Panic-safe snapshot of Eye Care state (updated on every set_eye_warm /
+// saved_gamma mutation) so the panic hook can restore gamma without borrowing CTX_PTR.
+static PANIC_EYE_WARM: AtomicBool = AtomicBool::new(false);
+static PANIC_SAVED_GAMMA: Mutex<Option<[u16; 768]>> = Mutex::new(None);
+
+fn panic_sync_eye_warm(eye_warm: bool, saved_gamma: &Option<[u16; 768]>) {
+    PANIC_EYE_WARM.store(eye_warm, Ordering::Relaxed);
+    *PANIC_SAVED_GAMMA.lock().unwrap() = *saved_gamma;
+}
+
+const CAFFEINE_ES: u32 = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+
+fn caffeine_clear_es() {
+    unsafe { let _ = SetThreadExecutionState(ES_CONTINUOUS); }
+}
+
+fn caffeine_pair() -> &'static (Mutex<bool>, Condvar) {
+    CAFFEINE_LOCK.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+// Persistent keep-awake thread: owns SetThreadExecutionState for the whole
+// session. It blocks on a condvar while Off (idle wakeups = 0) and is notified
+// immediately on toggle/expiry/exit. The main thread only flips the atomics and
+// notifies; the thread itself drops the keep-awake state on any transition to
+// Off (toggle-off, expiry, WM_DESTROY).
+fn caffeine_thread() {
+    let pair = caffeine_pair();
+    let mut prev_mode: u8 = 0;
+    'session: loop {
+        let mut g = match pair.0.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let stopped = CAFFEINE_STOP.load(Ordering::Acquire);
+        if stopped {
+            drop(g);
+            if prev_mode != 0 { caffeine_clear_es(); }
+            break 'session;
+        }
+        let mode = CAFFEINE_MODE.load(Ordering::Acquire);
+        if mode == 0 {
+            // Off: block until notified (idle wakeups = 0). Transition to Off
+            // (toggle-off/expiry) drops the keep-awake state here.
+            if prev_mode != 0 { caffeine_clear_es(); }
+            g = match pair.1.wait(g) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            drop(g);
+            prev_mode = 0;
+            continue;
+        }
+        drop(g);
+        // On: enforce expiry, re-assert keep-awake state, then nap up to 1s
+        // (interrupted immediately on toggle-off/stop via the condvar).
+        let now = qpc_now_ms();
+        if mode != 4 {
+            // CAFFEINE_DEADLINE is stored before CAFFEINE_MODE (Release); load
+            // MODE then DEADLINE with Acquire so the deadline is always visible.
+            let deadline = f64::from_bits(CAFFEINE_DEADLINE.load(Ordering::Acquire));
+            if deadline != 0.0 && now >= deadline {
+                CAFFEINE_MODE.store(0, Ordering::Release);
+                caffeine_clear_es();
+                prev_mode = 0;
+                let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+                if !mh.is_null() { unsafe { let _ = PostMessageW(mh, WM_APP_CAFFEINE_EXPIRED, 0, 0); } }
+                continue;
+            }
+        }
+        unsafe { let _ = SetThreadExecutionState(CAFFEINE_ES); }
+        prev_mode = mode;
+        let g = match pair.0.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let _ = pair.1.wait_timeout(g, Duration::from_secs(1));
+    }
+}
 static VSYNC_PAIR: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 static VSYNC_QUEUED: AtomicBool = AtomicBool::new(false);
 static VSYNC_STOP: AtomicBool = AtomicBool::new(false);
@@ -227,7 +313,9 @@ struct AppCtx {
     dnd_enabled: bool,
     power_mode: u8, // 0=Power Saver, 1=Balanced, 2=Performance
     mic_muted: bool,
-    cc_tab: u8, // 0=Quick toggles, 1=Audio output, 2=Display, 3=Theme
+    cc_tab: u8, // 0=Quick toggles, 1=Audio output picker
+    output_devices: Vec<(String, String, bool)>, // (id, friendly_name, is_default) for cc_tab 1
+    airplane_pending: bool,
 
     // Popup state machine: Hidden -> Opening(t) -> Open -> Closing(t) -> Hidden
     popup: PopupKind,
@@ -794,6 +882,7 @@ fn render_popup() {
             power_mode: c.power_mode,
             mic_muted: c.mic_muted,
             cc_tab: c.cc_tab,
+            output_devices: &c.output_devices,
             icons: &mut c.icons,
         },
     );
@@ -971,6 +1060,11 @@ fn open_popup(kind: PopupKind, anchor_override: Option<bar_ui::RectF>) {
         PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::ControlCenter => {
             c.net_status.clear();
             update_net_bt(c);
+            // Enumerate output devices only when the picker tab is open (cc_tab == 1),
+            // never on every render pass.
+            if c.cc_tab == 1 {
+                c.output_devices = list_output_devices();
+            }
         }
         PopupKind::Tray => refresh_tray_items(&mut c.tray_items),
         _ => {}
@@ -1821,6 +1915,41 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             }
             0
         }
+        WM_APP_CAFFEINE_EXPIRED => {
+            // Keep-awake timer expired on the persistent thread: reflect Off in UI.
+            if c.caffeine_state != 0 {
+                c.caffeine_state = 0;
+                c.caffeine_deadline_ms = 0.0;
+                CAFFEINE_MODE.store(0, Ordering::Relaxed);
+                CAFFEINE_DEADLINE.store(0, Ordering::Relaxed);
+                caffeine_clear_es();
+                render_popup();
+            }
+            0
+        }
+        WM_APP_AIRPLANE_DONE => {
+            let on = (l_param & 1) != 0;
+            let ok = w_param == 0; // 0 = switched OK, 1 = access denied, 2 = failed
+            let wifi_final = (l_param >> 1) & 1 != 0;
+            let bt_final = (l_param >> 2) & 1 != 0;
+            let was_pending = c.airplane_pending;
+            c.airplane_pending = false;
+            if was_pending && ok {
+                c.airplane_mode = on;
+                // Verified final radio states (restore only what was previously On when leaving).
+                c.wifi_radio_on = wifi_final;
+                c.bt_radio_on = bt_final;
+                c.net_status = if on { "Airplane Mode on — Wi-Fi/Bluetooth off".into() } else { "Airplane Mode off — radios restored".into() };
+            } else if was_pending {
+                c.net_status = match w_param {
+                    1 => "Airplane Mode access denied — open Settings".into(),
+                    _ => "Airplane Mode switch failed".into(),
+                };
+                if w_param == 1 { let _ = shell_open("ms-settings:network-airplane"); }
+            }
+            render_popup();
+            0
+        }
         WM_APP_WP_TRANS_READY => {
             if l_param != 0 {
                 let p = Box::from_raw(l_param as *mut WpTransPayload);
@@ -1971,6 +2100,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 if matches!(c.popup, PopupKind::Media | PopupKind::ControlCenter) {
                     render_popup();
                 }
+                // Re-assert keep-awake state after sleep wake (the persistent
+                // caffeine thread also re-asserts within one second).
+                if c.caffeine_state != 0 {
+                    unsafe { let _ = SetThreadExecutionState(CAFFEINE_ES); }
+                }
             }
             0
         }
@@ -1982,6 +2116,16 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             let dl = dock_reserve_left(c);
             c.wm.scan_and_reconcile(&cfg, dl, false);
             refresh_hires_timer(c);
+            // Windows resets the gamma ramp on display change: re-sample the
+            // baseline and re-apply Eye Care warmth when active, otherwise drop
+            // the stale baseline so the next enable re-samples the new display.
+            if c.eye_warm {
+                c.saved_gamma = None;
+                let _ = set_eye_warm(true, &mut c.saved_gamma);
+            } else {
+                c.saved_gamma = None;
+            }
+            panic_sync_eye_warm(c.eye_warm, &c.saved_gamma);
             0
         }
         WM_TIMER => {
@@ -2033,6 +2177,8 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     }
                 }
                 TIMER_FAST_CLOCK => {
+                    // Caffeine expiry is owned by the persistent caffeine thread
+                    // (it posts WM_APP_CAFFEINE_EXPIRED to refresh the UI).
                     let old = c.clock_str.clone();
                     update_clock(c);
                     let (vp, vm) = audio_backend().read();
@@ -2101,6 +2247,17 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             set_hires_timer(false);
             c.wm.restore_all_hidden();
             if c.eye_warm { let _ = set_eye_warm(false, &mut c.saved_gamma); }
+            panic_sync_eye_warm(c.eye_warm, &c.saved_gamma);
+            // Signal the caffeine thread to stop; it drops the keep-awake state
+            // itself as it transitions to Off (woken immediately via condvar).
+            {
+                let g = caffeine_pair().0.lock().unwrap();
+                CAFFEINE_MODE.store(0, Ordering::Release);
+                CAFFEINE_STOP.store(true, Ordering::Release);
+                drop(g);
+            }
+            caffeine_pair().1.notify_all();
+            caffeine_clear_es(); // harmless belt-and-suspenders on exit
             unregister_appbar();
             let tp = TRAY_PROXY_HWND.swap(0, Ordering::Relaxed) as Hwnd;
             if !tp.is_null() { let _ = DestroyWindow(tp); }
@@ -2322,17 +2479,41 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
             -1
         }
         PopupKind::ControlCenter => {
-            if fy >= 12.0 && fy <= 34.0 {
-                for ei in 0..4 { let ex = 218.0 + (ei as f32) * 27.0; if fx >= ex && fx <= ex + 24.0 { return 100 + ei; } }
+            let epw = ((pw - 48) as f32) / 4.0;
+            let qtw = ((pw - 48) as f32) / 4.0;
+            if c.cc_tab == 1 {
+                // Output Device Picker: <- Back header + device rows.
+                if fy >= 12.0 && fy <= 34.0 && fx >= 16.0 && fx <= 92.0 { return 149; }
+                for di in 0..c.output_devices.len() {
+                    let ry = 52.0 + (di as f32) * 46.0;
+                    if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= ry && fy <= ry + 34.0 { return 150 + di as i32; }
+                }
+            } else {
+                // Bar position pills (top row; hover ids 110-113).
+                if fy >= 58.0 && fy <= 86.0 {
+                    for ei in 0..4 { let ex = 16.0 + (ei as f32) * (epw + 4.0); if fx >= ex && fx <= ex + epw { return 110 + ei; } }
+                }
+                // Quick-toggle grid (hover ids 101-108).
+                for ti in 0..8 {
+                    let tx = 16.0 + ((ti % 4) as f32) * (qtw + 4.0);
+                    let ty = 96.0 + ((ti / 4) as f32) * 44.0;
+                    if fx >= tx && fx <= tx + qtw && fy >= ty && fy <= ty + 36.0 { return 101 + ti; }
+                }
+                // Output Device Picker chevron.
+                if fx >= (pw - 36) as f32 && fx <= (pw - 16) as f32 && fy >= 202.0 && fy <= 222.0 { return 100; }
             }
-            let tw = ((pw - 44) as f32) / 3.0;
-            for ti in 0..6 {
-                let tx = 16.0 + ((ti % 3) as f32) * (tw + 6.0); let ty = 46.0 + ((ti / 3) as f32) * 48.0;
-                if fx >= tx && fx <= tx + tw && fy >= ty && fy <= ty + 42.0 { return ti; }
+            // QoL chips row (hover ids 201-206), matching the drawn rects.
+            if c.cc_tab == 0 {
+                let qol_w = ((pw - 48) as f32) / 3.0;
+                let qol_y = 304.0;
+                for qi in 0..6 {
+                    let tx = 16.0 + ((qi % 3) as f32) * (qol_w + 4.0);
+                    let ty = qol_y + ((qi / 3) as f32) * 34.0;
+                    if fx >= tx && fx <= tx + qol_w && fy >= ty && fy <= ty + 28.0 {
+                        return 201 + qi as i32;
+                    }
+                }
             }
-            for mi in 0..3 { let bx = 94.0 + (mi as f32) * 38.0; if fx >= bx && fx <= bx + 32.0 && fy >= 306.0 && fy <= 334.0 { return 20 + mi; } }
-            let qbw = ((pw - 44) as f32) / 3.0;
-            for qi in 0..3 { let qx = 16.0 + (qi as f32) * (qbw + 6.0); if fx >= qx && fx <= qx + qbw && fy >= 360.0 && fy <= 394.0 { return 30 + qi; } }
             -1
         }
         PopupKind::Power => {
@@ -2413,9 +2594,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
             let (pw, _) = popup_dimensions(c.popup, c.wifi_nets.len(), c.bt_devs.len(), 1);
             if c.popup == PopupKind::Volume && mx >= 50 && mx <= pw - 12 && my >= 48 && my <= 78 {
                 c.slider_drag = 1; update_slider_from_mouse(c, mx, 1);
-            } else if c.popup == PopupKind::ControlCenter && mx >= 14 && mx <= pw - 14 {
-                if my >= 168 && my <= 194 { c.slider_drag = 1; update_slider_from_mouse(c, mx, 1); }
-                else if my >= 218 && my <= 246 { c.slider_drag = 2; update_slider_from_mouse(c, mx, 2); }
+            } else if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 && mx >= 14 && mx <= pw - 14 {
+                if my >= 204 && my <= 232 && !(mx >= pw - 36 && mx <= pw - 16) {
+                    c.slider_drag = 1; update_slider_from_mouse(c, mx, 1);
+                } else if my >= 274 && my <= 294 { c.slider_drag = 2; update_slider_from_mouse(c, mx, 2); }
             }
             0
         }
@@ -2596,7 +2778,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         if let Some(dev) = c.bt_devs.get(h as usize).cloned() {
                             // 2-tap confirm for Forget
                             if is_forget_pending() {
-                                if let Some(ForgetKind::Bt { ref addr, ref name }) = c.forget_pending {
+                                if let Some(ForgetKind::Bt { ref addr, .. }) = c.forget_pending {
                                     if *addr == dev.addr {
                                         if forget_confirm() {
                                             c.net_status = format!("Removing {}...", dev.name);
@@ -2640,23 +2822,91 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     }
                 }
                 PopupKind::ControlCenter => {
-                    if h >= 100 && h <= 103 { execute_home_action(h); }
-                    else {
-                        match h {
-                            0 => { let nxt = !c.wifi_radio_on; if wifi_toggle(nxt) { c.wifi_radio_on = nxt; } render_popup(); }
-                            1 => { let nxt = !c.bt_radio_on; if bt_toggle(nxt) { c.bt_radio_on = nxt; } render_popup(); }
-                            2 => { c.high_perf = toggle_power_plan(); render_popup(); render_dock(); }
-                            3 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_popup(); render_dock(); }
-                            4 => { close_popup(); shell_open("ms-settings:display"); }
-                            5 => { close_popup(); trigger_sync_theme(); }
-                            20 => enqueue_media_cmd(3),
-                            21 => enqueue_media_cmd(1),
-                            22 => enqueue_media_cmd(2),
-                            30 => { close_popup(); open_files_app(); }
-                            31 => { close_popup(); shell_open("ms-settings:"); }
-                            32 => { close_popup(); let _ = LockWorkStation(); }
-                            _ => {}
+                    match h {
+                        // Bar position pills (top row; hover ids 110-113).
+                        110 => set_bar_pos(BarPos::Top),
+                        111 => set_bar_pos(BarPos::Bottom),
+                        112 => set_bar_pos(BarPos::Left),
+                        113 => set_bar_pos(BarPos::Right),
+                        // Quick-toggle grid (hover ids 101-108).
+                        101 => { let nxt = !c.wifi_radio_on; if wifi_toggle(nxt) { c.wifi_radio_on = nxt; } render_popup(); }
+                        102 => { let nxt = !c.bt_radio_on; if bt_toggle(nxt) { c.bt_radio_on = nxt; } render_popup(); }
+                        103 => {
+                            if !c.airplane_pending {
+                                let next = !c.airplane_mode;
+                                c.airplane_pending = true;
+                                c.net_status = if next { "Turning Airplane Mode on...".into() } else { "Turning Airplane Mode off...".into() };
+                                render_popup();
+                                let next_c = next;
+                                thread::spawn(move || {
+                                    let (rc, wifi_final, bt_final) = radios::airplane_set(next_c);
+                                    let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+                                    if !mh.is_null() {
+                                        // Pack: bit0 = desired on/off, bit1 = final wifi, bit2 = final bt.
+                                        let packed: u32 = (next_c as u32) | ((wifi_final as u32) << 1) | ((bt_final as u32) << 2);
+                                        unsafe { let _ = PostMessageW(mh, WM_APP_AIRPLANE_DONE, rc as Wparam, packed as Lparam); }
+                                    }
+                                });
+                            }
                         }
+                        104 => {
+                            // Cycle Off / 30m / 1h / 2h / ∞; the persistent keep-awake
+                            // thread owns SetThreadExecutionState from here on.
+                            let nxt = match c.caffeine_state { 0 => 1, 1 => 2, 2 => 3, 3 => 4, _ => 0 };
+                            let now = qpc_now_ms();
+                            let (mode, deadline): (u8, f64) = match nxt {
+                                0 => (0, 0.0),
+                                1 => (1, now + 1_800_000.0), // 30m
+                                2 => (2, now + 3_600_000.0), // 1h
+                                3 => (3, now + 7_200_000.0), // 2h
+                                _ => (4, 0.0),             // ∞
+                            };
+                            c.caffeine_state = nxt;
+                            c.caffeine_deadline_ms = deadline;
+                            {
+                                // Classic condvar protocol: update shared state while
+                                // holding the lock so a toggle-ON can never miss a wakeup.
+                                let g = caffeine_pair().0.lock().unwrap();
+                                CAFFEINE_DEADLINE.store(deadline.to_bits(), Ordering::Release);
+                                CAFFEINE_MODE.store(mode, Ordering::Release);
+                                drop(g);
+                            }
+                            caffeine_pair().1.notify_all();
+                            render_popup();
+                        }
+                        105 => { let nv = !c.dnd_enabled; c.dnd_enabled = nv; render_popup(); }
+                        106 => {
+                            let nv = !c.eye_warm;
+                            if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; }
+                            // Driver rejected the gamma ramp: degrade to the Windows Night Light settings page.
+                            else if nv { c.net_status = "Night light: driver rejected gamma ramp".into(); let _ = shell_open("ms-settings:nightlight"); }
+                            panic_sync_eye_warm(c.eye_warm, &c.saved_gamma);
+                            render_popup(); render_dock();
+                        }
+                        107 => { c.high_perf = toggle_power_plan(); render_popup(); render_dock(); }
+                        108 => { close_popup(); trigger_sync_theme(); }
+                        // Volume chevron -> open inline output device picker.
+                        100 => { c.cc_tab = 1; c.output_devices = list_output_devices(); render_popup(); }
+                        // Picker <- Back header.
+                        149 => { c.cc_tab = 0; render_popup(); }
+                        // Picker device rows -> 1-click default-output switch.
+                        d @ 150..=199 => {
+                            let idx = (d - 150) as usize;
+                            if let Some((dev_id, _, _)) = c.output_devices.get(idx) {
+                                if set_default_output(dev_id) {
+                                    c.output_devices = list_output_devices();
+                                }
+                                render_popup();
+                            }
+                        }
+                        // QoL chips (hover ids 201-206).
+                        201 => { let nv = !c.mic_muted; c.mic_muted = nv; render_popup(); }
+                        202 => { c.high_perf = toggle_power_plan(); render_popup(); render_dock(); }
+                        203 => { let _ = shell_open("ms-settings:display"); }
+                        204 => { shell_open("ms-screenclip:"); }
+                        205 => { open_run_dialog(); }
+                        206 => { close_popup(); trigger_sync_theme(); }
+                        _ => {}
                     }
                 }
                 PopupKind::Power => {
@@ -2755,8 +3005,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     }
                 }
             } else if c.popup == PopupKind::ControlCenter {
-                if h == 0 { open_popup(PopupKind::Wifi, Some(c.popup_anchor)); }
-                else if h == 1 { open_popup(PopupKind::Bluetooth, Some(c.popup_anchor)); }
+                if h == 101 { open_popup(PopupKind::Wifi, Some(c.popup_anchor)); }
+                else if h == 102 { open_popup(PopupKind::Bluetooth, Some(c.popup_anchor)); }
             }
             0
         }
@@ -3037,14 +3287,14 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                             2 => open_files_app(),
                             3 => shell_open("ms-screenclip:"),
                             4 => { c.high_perf = toggle_power_plan(); render_dock(); }
-                            5 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_dock(); }
+                            5 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } panic_sync_eye_warm(c.eye_warm, &c.saved_gamma); render_dock(); }
                             _ => {}
                         }
                     }
                 }
                 4 => match item {
                     0 => { c.high_perf = toggle_power_plan(); render_dock(); }
-                    1 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } render_dock(); }
+                    1 => { let nv = !c.eye_warm; if set_eye_warm(nv, &mut c.saved_gamma) { c.eye_warm = nv; } panic_sync_eye_warm(c.eye_warm, &c.saved_gamma); render_dock(); }
                     2 => dispatch_wm_action(ACT_TOGGLE_MONOCLE),
                     3 => dispatch_wm_action(ACT_RETILE),
                     4 => { let _ = LockWorkStation(); }
@@ -3184,6 +3434,22 @@ fn reg_class(inst: Hinstance, name: &str, proc_fn: unsafe extern "system" fn(Hwn
 }
 
 fn main() {
+    // Panic hook: always drop the keep-awake execution state and restore the
+    // gamma baseline (if Eye Care is active) before the abort. The previous hook
+    // is captured *before* set_hook and invoked last; Eye Care state is read
+    // from a panic-safe snapshot rather than borrowing CTX_PTR.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        unsafe { let _ = SetThreadExecutionState(ES_CONTINUOUS); }
+        if PANIC_EYE_WARM.load(Ordering::Relaxed) {
+            if let Some(gamma) = *PANIC_SAVED_GAMMA.lock().unwrap() {
+                let mut g = Some(gamma);
+                let _ = set_eye_warm(false, &mut g);
+            }
+        }
+        prev_hook(info);
+    }));
+
     unsafe {
         let _ = CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -3317,6 +3583,8 @@ fn main() {
             power_mode: 1,
             mic_muted: false,
             cc_tab: 0,
+            output_devices: Vec::new(),
+            airplane_pending: false,
             net_status: String::new(), last_net_gen: 0, last_drag_end_hwnd: 0, last_drag_end_ms: 0.0, tray_items: Vec::new(),
             tray_menu_items: Vec::new(), tray_menu_target: None,
             popup: PopupKind::None, popup_rect: Rect::default(),
@@ -3353,10 +3621,12 @@ fn main() {
 
         let vsync_jh = spawn_vsync_thread();
         let hook_jh = spawn_hooks_thread(hinst as usize);
+        // Persistent keep-awake thread for Caffeine (lives for the whole session).
+        let _ = std::thread::spawn(caffeine_thread);
         // RegisterHotKey for Win+Alt+R (Run dialog) as primary; hook is fallback.
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() {
-            unsafe { let _ = RegisterHotKey(mh, 1, 0x0001 | 0x0004, 0x52); } // MOD_ALT | MOD_WIN, 'R'
+            let _ = RegisterHotKey(mh, 1, 0x0001 | 0x0004, 0x52); // MOD_ALT | MOD_WIN, 'R'
         }
         let ev_hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let ev_cloak_hook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);

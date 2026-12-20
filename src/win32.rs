@@ -103,6 +103,11 @@ pub const MOD_WIN: u32 = 0x0008;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
+// Thread execution state (SetThreadExecutionState)
+pub const ES_CONTINUOUS: u32 = 0x8000_0000;
+pub const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+pub const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
 pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
 pub const FILE_SHARE_READ: u32 = 0x0001;
 pub const FILE_SHARE_WRITE: u32 = 0x0002;
@@ -173,10 +178,12 @@ pub const WM_APP_WP_TRANS_READY: u32 = 0x8035;
 pub const WM_APP_VSYNC_TICK: u32 = 0x8036;
 pub const WM_APP_LAUNCH_RUN: u32 = 0x8037;
 pub const WM_APP_DRAG_STATE: u32 = 0x8038;
-pub const WM_APP_RESIZE_COALESCED: u32 = 0x8039;
+pub const WM_APP_RESIZE_COALESCED: u32 = 0x803C;
 pub const WM_APP_NET_READY: u32 = 0x8039;
 pub const WM_APP_TITLE_CHANGED: u32 = 0x803A;
 pub const WM_APP_TRAY_MENU_READY: u32 = 0x803B;
+pub const WM_APP_AIRPLANE_DONE: u32 = 0x803D;
+pub const WM_APP_CAFFEINE_EXPIRED: u32 = 0x803E;
 
 // WinEvents
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -620,6 +627,7 @@ extern "system" {
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void, disp: u32, flags: u32, tmpl: Handle) -> Handle;
     pub fn ReadDirectoryChangesW(h_dir: Handle, buf: *mut c_void, len: u32, watch_sub: Bool, filter: u32, ret_len: *mut u32, ov: *mut c_void, cb: *mut c_void) -> Bool;
     pub fn GetSystemPowerStatus(sps: *mut SystemPowerStatus) -> Bool;
+    pub fn SetThreadExecutionState(flags: u32) -> u32;
 }
 
 #[repr(C)]

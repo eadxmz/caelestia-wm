@@ -1,4 +1,4 @@
-#![allow(dead_code, non_snake_case)]
+﻿#![allow(dead_code, non_snake_case)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -362,4 +362,169 @@ pub fn forget_cancel() {
 
 pub fn is_forget_pending() -> bool {
     RADIO_FORGET_PENDING.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Airplane Mode via WinRT Windows.Devices.Radios.Radio
+//   RequestAccessAsync -> GetRadiosAsync -> SetStateAsync
+//   The real projected WinRT API is invoked through a hidden, non-admin
+//   powershell.exe helper (CREATE_NO_WINDOW). No raw COM/vtables, no GUID
+//   guesses, no SDK headers, no HKLM/admin writes.
+// ---------------------------------------------------------------------------
+
+// Projected WinRT Radio API invoked through a hidden, non-admin PowerShell
+// helper. Prints `rc curWifi curBt wifiFinal btFinal` to stdout where rc is
+// the process exit code (0=ok, 1=access denied, 2=failed). curWifi/curBt are
+// -1 (radio absent), 0 (Off), 1 (On); wifiFinal/btFinal are 0/1.
+const PS_AIRPLANE: &str = r#"
+param([bool]$Enable,[int]$PriorWifi=-1,[int]$PriorBt=-1)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$R = [Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType = WindowsRuntime]
+$S = [Windows.Devices.Radios.RadioState]
+$A = [Windows.Devices.Radios.RadioAccessStatus]
+$il = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]
+
+function Await($op, $resultType) {
+    $method = [System.WindowsRuntimeSystemExtensions].GetMethods() |
+        Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
+        Select-Object -First 1
+    $g = $method.MakeGenericMethod($resultType)
+    $task = $g.Invoke($null, @($op))
+    $task.Wait(30000) | Out-Null
+    if (-not $task.IsCompleted) { exit 2 } // timeout
+    if ($task.IsFaulted) { exit 2 }       // faulted
+    $task.Result
+}
+
+function StateOf($rads, $kind) {
+    foreach ($r in $rads) { if ([int]$r.Kind -eq $kind) { return $r.State } }
+    return $null
+}
+
+# 1) RequestAccessAsync -> RadioAccessStatus
+$acc = $R::RequestAccessAsync()
+$access = Await $acc $A
+if ($access -ne $A::Allowed) { exit 1 } // access denied
+
+# 2) GetRadiosAsync -> snapshot current Wi-Fi/Bluetooth states
+$ro = $R::GetRadiosAsync()
+$rads = Await $ro $il
+$cw = -1; $cb = -1
+foreach ($r in $rads) {
+    $k = [int]$r.Kind
+    if ($k -ne 1 -and $k -ne 3) { continue } // 1=Wi-Fi, 3=Bluetooth
+    $on = ($r.State -eq $S::On)
+    if ($k -eq 1) { $cw = if ($on) { 1 } else { 0 } } else { $cb = if ($on) { 1 } else { 0 } }
+}
+
+# 3) Fire SetStateAsync for each present radio (keep ops alive so they are not cancelled)
+$ops = New-Object System.Collections.Generic.List[object]
+foreach ($r in $rads) {
+    $k = [int]$r.Kind
+    if ($k -ne 1 -and $k -ne 3) { continue }
+    $d = if ($Enable) { $S::Off } elseif ($k -eq 1) { if ($PriorWifi -eq 1) { $S::On } else { $S::Off } } else { if ($PriorBt -eq 1) { $S::On } else { $S::Off } }
+    $ops.Add($r.SetStateAsync($d)) | Out-Null
+}
+
+# 4) Poll the readback until every present radio reaches its desired state (~10s timeout)
+$start = Get-Date
+$allMatch = $false
+while (((Get-Date) - $start).TotalMilliseconds -lt 10000) {
+    Start-Sleep -Milliseconds 250
+    $ro2 = $R::GetRadiosAsync()
+    $rads2 = Await $ro2 $il
+    $allMatch = $true
+    foreach ($r in $rads2) {
+        $k = [int]$r.Kind
+        if ($k -ne 1 -and $k -ne 3) { continue }
+        $desiredOn = if ($Enable) { $false } elseif ($k -eq 1) { $PriorWifi -eq 1 } else { $PriorBt -eq 1 }
+        if (($r.State -eq $S::On) -ne $desiredOn) { $allMatch = $false; break }
+    }
+    if ($allMatch) { break }
+}
+
+# 5) Final readback: report verified on/off states of the Wi-Fi and Bluetooth radios
+$ro3 = $R::GetRadiosAsync()
+$rads3 = Await $ro3 $il
+$wf = 0; $bf = 0
+foreach ($r in $rads3) {
+    $k = [int]$r.Kind
+    if ($k -ne 1 -and $k -ne 3) { continue }
+    if ($k -eq 1) { if ($r.State -eq $S::On) { $wf = 1 } }
+    else { if ($r.State -eq $S::On) { $bf = 1 } }
+}
+"$cw $cb $wf $bf"
+"#;
+
+fn opt_i32(v: i32) -> Option<bool> { match v { -1 => None, 0 => Some(false), _ => Some(true) } }
+fn arg_opt(o: Option<bool>) -> i32 { match o { None => -1, Some(false) => 0, Some(true) => 1 } }
+
+/// Runs the PowerShell airplane-mode helper and returns
+/// (rc, cur_wifi, cur_bt, wifi_final, bt_final).
+fn run_airplane_ps(enable: bool, prior_wifi: i32, prior_bt: i32) -> (u32, i32, i32, i32, i32) {
+    let tmp = std::env::temp_dir().join(format!("caelestia_airplane_{}.ps1", std::process::id()));
+    if let Err(_) = std::fs::write(&tmp, PS_AIRPLANE) {
+        return (2, -1, -1, 0, 0);
+    }
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.arg("-NoProfile")
+       .arg("-NonInteractive")
+       .arg("-WindowStyle")
+       .arg("Hidden")
+       .arg("-File")
+       .arg(&tmp)
+       .arg(enable.to_string())
+       .arg(prior_wifi.to_string())
+       .arg(prior_bt.to_string());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output();
+    let _ = std::fs::remove_file(&tmp);
+    let out = match out { Ok(o) => o, Err(_) => return (2, -1, -1, 0, 0) };
+    if !out.status.success() {
+        return (out.status.code().unwrap_or(2) as u32, -1, -1, 0, 0);
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut p = s.split_whitespace();
+    let cw = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+    let cb = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+    let wf = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
+    let bf = p.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0);
+    (0, cw, cb, wf, bf)
+}
+
+/// Returns (rc, wifi_final, bt_final): rc 0 = switched OK, 1 = access denied,
+/// 2 = failed. Runs the WinRT Radio API via a hidden, non-admin PowerShell
+/// helper (CREATE_NO_WINDOW); no raw COM/vtables, no HKLM writes.
+pub fn airplane_set(enable: bool) -> (u32, bool, bool) {
+    if enable {
+        // Entering: PowerShell reads current states and turns present radios Off.
+        // Reported curWifi/curBt become the saved prior states.
+        let (rc, cw, cb, wf, bf) = run_airplane_ps(true, -1, -1);
+        if rc == 0 {
+            let mut g = AIRPLANE_PRIOR.lock().unwrap();
+            if g.0.is_none() { g.0 = opt_i32(cw); }
+            if g.1.is_none() { g.1 = opt_i32(cb); }
+        } else {
+            let mut g = AIRPLANE_PRIOR.lock().unwrap();
+            *g = (None, None);
+        }
+        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false))
+    } else {
+        // Leaving: restore only radios that were previously On, from AIRPLANE_PRIOR.
+        let (pw, pb) = {
+            let g = AIRPLANE_PRIOR.lock().unwrap();
+            (arg_opt(g.0), arg_opt(g.1))
+        };
+        let (rc, _cw, _cb, wf, bf) = run_airplane_ps(false, pw, pb);
+        let mut g = AIRPLANE_PRIOR.lock().unwrap();
+        *g = (None, None); // clear prior on exit (success or failure)
+        (rc, opt_i32(wf).unwrap_or(false), opt_i32(bf).unwrap_or(false))
+    }
+}
+
+static AIRPLANE_PRIOR: Mutex<(Option<bool>, Option<bool>)> = Mutex::new((None, None));
+
+/// Last observed (Wi-Fi, BT) on/off states before airplane mode was turned on.
+pub fn airplane_prior() -> (Option<bool>, Option<bool>) {
+    *AIRPLANE_PRIOR.lock().unwrap()
 }
