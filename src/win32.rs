@@ -839,8 +839,11 @@ pub fn recording_toolbar_rect() -> Option<Rect> {
         unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
             let out = &mut *(lp as *mut Option<Rect>);
             if out.is_some() { return 0; }
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_window_cloaked(hwnd) {
+                return 1;
+            }
             let t = window_title(hwnd).to_ascii_lowercase();
-            if t.contains("recording toolbar") || t.contains("screen clip") {
+            if t.contains("recording toolbar") {
                 let mut r = Rect::default();
                 if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) > 0 && (r.bottom - r.top) > 0 {
                     *out = Some(r);
@@ -850,6 +853,46 @@ pub fn recording_toolbar_rect() -> Option<Rect> {
         }
         let _ = EnumWindows(cb, &mut found as *mut Option<Rect> as Lparam);
         found
+    }
+}
+
+/// Detect a borderless fullscreen window (e.g., browser video player) whose
+/// left/right/bottom cover the monitor rect while its top was shifted down to
+/// work_area.top (leaving a bar_height gap). Returns Some(monitor_rect) if so.
+pub fn is_window_shifted_fullscreen(hwnd: Hwnd) -> Option<Rect> {
+    if hwnd.is_null() { return None; }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || is_caelestia_own_hwnd(hwnd) || is_window_cloaked(hwnd) {
+            return None;
+        }
+        let cls = window_class(hwnd);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow" | "ApplicationManager_DesktopShellWindow"
+        ) {
+            return None;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION) == WS_CAPTION {
+            return None;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() { return None; }
+        let mut mi = MonitorInfo { cb_size: size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+        if GetMonitorInfoW(hmon, &mut mi) == 0 { return None; }
+        let m = mi.rc_monitor;
+        let mut wr = Rect::default();
+        if GetWindowRect(hwnd, &mut wr) == 0 { return None; }
+        let mut er = wr;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut er as *mut Rect as *mut c_void, size_of::<Rect>() as u32);
+        let side_ok = er.left <= m.left + 2 && er.right >= m.right - 2 && er.bottom >= m.bottom - 2;
+        let shifted_top = er.top > m.top + 4 && er.top <= mi.rc_work.top + 12;
+        if side_ok && shifted_top {
+            Some(m)
+        } else {
+            None
+        }
     }
 }
 
@@ -892,17 +935,14 @@ pub fn is_true_fullscreen_hwnd(hwnd: Hwnd) -> bool {
 
 pub fn is_fullscreen_or_snip_active() -> bool {
     unsafe {
+        // Strictly per-HWND: check foreground HWND (never confuse two separate
+        // browser windows of the same PID, and ignore parked/inactive windows).
         let fg = GetForegroundWindow();
-        if is_true_fullscreen_hwnd(fg) {
+        if is_true_fullscreen_hwnd(fg) || is_window_shifted_fullscreen(fg).is_some() {
             return true;
         }
         unsafe extern "system" fn cb(hwnd: Hwnd, lp: Lparam) -> Bool {
             if is_snip_overlay_hwnd(hwnd) {
-                *(lp as *mut bool) = true;
-                return 0;
-            }
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex & WS_EX_TOOLWINDOW) == 0 && (ex & WS_EX_NOACTIVATE) == 0 && is_true_fullscreen_hwnd(hwnd) {
                 *(lp as *mut bool) = true;
                 return 0;
             }
@@ -1090,8 +1130,9 @@ pub fn point_in_window_rect(mx: i32, my: i32, w: i32, h: i32) -> bool {
 }
 
 /// Pure classification helper: true for Win32 dialogs, resizable file pickers
-/// (#32770 / IFileDialog), and owned modal/popup windows that must float above
-/// maximized/tiled parent windows rather than getting tiled behind them.
+/// (#32770 / IFileDialog), owned modal/popup windows, and non-resizable utility
+/// popups that must float above maximized/tiled parent windows rather than
+/// getting tiled behind them.
 pub fn is_dialog_or_picker_window(cls: &str, style: u32, has_owner: bool, title: &str) -> bool {
     if cls == "#32770" {
         return true;
@@ -1101,7 +1142,11 @@ pub fn is_dialog_or_picker_window(cls: &str, style: u32, has_owner: bool, title:
     }
     let tlow = title.to_ascii_lowercase();
     let is_popup = (style & WS_POPUP) != 0;
-    if is_popup && (tlow.contains("open") || tlow.contains("save as") || tlow.contains("select file") || tlow.contains("choose file") || tlow.contains("upload") || tlow.contains("attach")) {
+    let is_fixed_popup = is_popup && (style & WS_THICKFRAME) == 0 && (style & WS_MAXIMIZEBOX) == 0;
+    if is_fixed_popup && !tlow.is_empty() {
+        return true;
+    }
+    if is_popup && (tlow.contains("open") || tlow.contains("save as") || tlow.contains("select file") || tlow.contains("choose file") || tlow.contains("upload") || tlow.contains("attach") || tlow.contains("splash")) {
         return true;
     }
     false
@@ -1385,12 +1430,18 @@ pub fn classify_window(hwnd: Hwnd) -> WindowClassification {
         return out;
     }
 
+    // Desktop shell windows are classified separately from Excluded overlays.
+    if cls_low == "progman" || cls_low == "workerw" {
+        out.kind = WinClassKind::DesktopShell;
+        return out;
+    }
+
     // System shells & desktop infrastructure.
     if matches!(
         cls_low.as_str(),
-        "progman" | "workerw" | "shell_traywnd" | "shell_secondarytraywnd" | "#32768"
+        "shell_traywnd" | "shell_secondarytraywnd" | "#32768"
             | "tooltips_class32" | "notifyiconoverflowwindow"
-            | "toplevelwindowforoverflowxamland" | "tasklistthumbnailwnd"
+            | "toplevelwindowforoverflowxamlisland" | "tasklistthumbnailwnd"
             | "multitaskingviewframe" | "foregroundstaging"
             | "applicationmanager_desktopshellwindow"
             | "xaml_windowedpopupclass" | "chrome_renderwidgethosthwnd"
@@ -1403,10 +1454,6 @@ pub fn classify_window(hwnd: Hwnd) -> WindowClassification {
     {
         out.kind = WinClassKind::Excluded;
         return out;
-    }
-
-    if cls_low == "progman" || cls_low == "workerw" {
-        out.kind = WinClassKind::DesktopShell;
     }
     out
 }
@@ -1760,6 +1807,8 @@ mod tests {
         assert!(is_dialog_or_picker_window("MozillaDialogClass", WS_POPUP | WS_THICKFRAME, true, "Save"));
         // Popup file picker by title -> must float!
         assert!(is_dialog_or_picker_window("CustomPicker", WS_POPUP | WS_THICKFRAME, false, "Select File to Upload"));
+        // Fixed non-resizable popup dialog -> must float!
+        assert!(is_dialog_or_picker_window("DialogClass", WS_POPUP, false, "Properties"));
         // Normal top-level unowned app window -> must NOT be forced to float!
         assert!(!is_dialog_or_picker_window("MozillaWindowClass", 0x00CF_0000, false, "Zen Browser"));
         assert!(!is_dialog_or_picker_window("CabinetWClass", 0x00CF_0000, false, "Open Documents"));

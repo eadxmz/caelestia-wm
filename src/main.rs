@@ -564,7 +564,13 @@ fn unregister_appbar() {
 }
 
 fn check_fullscreen_snip(c: &mut AppCtx) {
-    let fs = is_fullscreen_or_snip_active();
+    // Keep bar & dock hidden while Switcher overlays a fullscreen window so the
+    // bar/dock never pop in or linger ~1s during fullscreen-to-fullscreen switches.
+    let fs = if SWITCHER_OPEN_FLAG.load(Ordering::Relaxed) && c.suppressed_hide {
+        true
+    } else {
+        is_fullscreen_or_snip_active()
+    };
     if c.suppressed_hide == fs { return; }
     c.suppressed_hide = fs;
     c.wm.suppressed_hide = fs;
@@ -632,6 +638,7 @@ fn render_bar() {
         bh,
         BarRenderState {
             cfg: &c.cfg,
+            bar_rect: c.bar_rect,
             pal: c.pal,
             hover: c.hover_pill,
             popup_open_tray: c.popup == PopupKind::Tray,
@@ -1235,8 +1242,8 @@ fn start_wallpaper_transition(new_path: PathBuf, ox: f32, oy: f32) {
     let mi = primary_monitor_info();
     let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(640);
     let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(400);
-    // Pre-decode + LRU-cache the new wallpaper thumbnail at display resolution
-    let _ = wp_get_thumb_lru(c, &new_path, mw, mh);
+    // Avoid synchronous main-thread decode (which stalled the first wallpaper
+    // switch ~1s). Decode once on the worker thread and upload/cache on arrival.
     let gen = WALL_TRANS_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     let transition_id = c.wp_transition_id.wrapping_add(1);
     c.wp_transition_id = transition_id;
@@ -1589,6 +1596,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
             let p = ((now - c.wp_trans_ms) / wp_dur).clamp(0.0, 1.0) as f32;
             render_wp_trans_frame(c, p);
             if p >= 1.0 {
+                // Guarantee a final opaque new-wallpaper frame before handing off
+                // to the OS wallpaper settle phase (no old-image snap-back).
+                render_wp_trans_frame(c, 1.0);
                 c.wp_fade_phase = 1;
             }
         } else if c.wp_fade_phase == 1 {
@@ -1597,7 +1607,7 @@ fn step_vsync_frame(c: &mut AppCtx) {
                     c.wp_os_done_ms = now;
                     hide_native_taskbar_quick();
                 }
-                if (now - c.wp_os_done_ms) >= 300.0 {
+                if (now - c.wp_os_done_ms) >= 450.0 {
                     c.wp_fade_phase = 2;
                     c.wp_fade_ms = now;
                 }
@@ -1616,6 +1626,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
                 c.wp_fade_phase = 0;
                 c.wp_trans_mode = (c.wp_trans_mode + 1) % 5;
                 hide_native_taskbar_quick();
+                let cfg = c.cfg.clone();
+                c.wm.update_border_target(&cfg, false);
+                render_bar();
             }
         }
     }
@@ -1896,6 +1909,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_FG_CHANGED => {
+            let fg0 = GetForegroundWindow();
+            if !fg0.is_null() && !is_caelestia_own_hwnd(fg0) {
+                if let Some(m) = is_window_shifted_fullscreen(fg0) {
+                    WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                    let _ = SetWindowPos(fg0, HWND_TOP, m.left, m.top, (m.right - m.left).max(320), (m.bottom - m.top).max(200), SWP_SHOWWINDOW);
+                    WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                }
+            }
             check_fullscreen_snip(c);
             if c.suppressed_hide {
                 return 0;
@@ -2012,6 +2033,10 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         c.wp_trans_surf.set_transform(1.0, 1.0, p.mw as f32 * 0.5, p.mh as f32 * 0.5, 0.0, 0.0);
                         insert_above_desktop_hwnd(wpt, mi.rc_monitor.left, mi.rc_monitor.top, p.mw, p.mh);
                         render_wp_trans_frame(c, 0.0);
+                        // Start the animation clock ONLY after bitmaps finish uploading
+                        // and the initial frame has rendered, so cold GPU setup never
+                        // jumps the transition forward.
+                        c.wp_trans_ms = qpc_now_ms();
                         // Swap real OS wallpaper asynchronously so blocking SPI_SETDESKWALLPAPER never eats UI frames!
                         let bg_path = p.new_path.clone();
                         WP_OS_DONE.store(false, Ordering::Release);
@@ -2022,7 +2047,6 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                             dwm_flush();
                             WP_OS_DONE.store(true, Ordering::Release);
                         });
-                        c.wp_trans_ms = qpc_now_ms();
                         refresh_hires_timer(c);
                     } else {
                         c.wp_pending_path = None;
@@ -2030,9 +2054,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     }
                 }
             }
-            // Wallpaper switch invalidates the focus cache: re-evaluate the border target.
+            // Wallpaper switch invalidates the focus cache: re-evaluate strictly
+            // against active_ws (hides border and keeps "Desktop" on empty WS).
             let cfg = c.cfg.clone();
             c.wm.update_border_target(&cfg, false);
+            render_bar();
             0
         }
         WM_APP_RESIZE_COALESCED => {
@@ -2122,8 +2148,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     c.wm.focus_or_switch_to(app.hwnd, &cfg, dl);
                     sync_ws_pill_anim(c, old_ws);
                     c.dock_apps = c.wm.collect_dock_apps(false);
-                    render_bar();
-                    render_dock();
+                    check_fullscreen_snip(c);
+                    if !c.suppressed_hide {
+                        render_bar();
+                        render_dock();
+                    }
                 }
             }
             refresh_hires_timer(c);

@@ -852,6 +852,13 @@ void gpu_draw_wallpaper_transition(
     if (!g_d2d_dc || !g_d2d_fac || !new_b || !new_b->bmp) return;
     if (e < 0.0f) e = 0.0f;
     if (e > 1.0f) e = 1.0f;
+    // Once complete, draw ONLY the opaque target wallpaper across full bounds
+    // so the old wallpaper can never ghost or snap back underneath.
+    if (e >= 0.999f) {
+        D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, w, h);
+        g_d2d_dc->DrawBitmap(new_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        return;
+    }
     uint32_t glow_a = (uint32_t)((1.0f - e) * 205.0f);
     uint32_t ring_p = (glow_a << 24) | (primary_rgb & 0x00FFFFFF);
     uint32_t ring_s = ((glow_a / 2) << 24) | (sec_rgb & 0x00FFFFFF);

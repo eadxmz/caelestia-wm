@@ -46,6 +46,7 @@ pub struct HitPill {
 
 pub struct BarRenderState<'a> {
     pub cfg: &'a BarConfig,
+    pub bar_rect: Rect,
     pub pal: Palette,
     pub hover: Option<PillKind>,
     pub popup_open_tray: bool,
@@ -112,7 +113,8 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
         let ws_pad = 6.0f32;
         let ww = ws_pad * 2.0 + (WS_COUNT as f32) * slot_w;
         let grp_ws = RectF { x: lx, y: 0.0, w: ww, h };
-        draw_pill_bg(lx, 0.0, ww, h, rad, matches!(hov, Some(PillKind::Ws(_))), pal);
+        let ws_hov = matches!(hov, Some(PillKind::Ws(_)));
+        draw_pill_bg(lx, 0.0, ww, h, rad, ws_hov, pal);
         let ws_pos = st.ws_anim_pos.clamp(0.0, (WS_COUNT - 1) as f32);
         let motion = (1.0 - ((ws_pos - ws_pos.round()).abs() * 2.0 - 1.0).abs()).max(0.0);
         let stretch = motion * 8.0;
@@ -126,8 +128,20 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
             let sx = lx + ws_pad + (wi as f32) * slot_w;
             let dist = (st.ws_anim_pos - (wi as f32)).abs();
             let act = dist < 0.45;
-            let col = if act { on_primary } else if st.ws_populated[wi] { fg } else { 0xFF7D_8199 };
-            draw_text(11.5, act, Align::Center, col, sx, 0.0, slot_w, h, &format!("{}", wi + 1));
+            let slot_hov = hov == Some(PillKind::Ws(wi));
+            if !act && slot_hov {
+                fill_round(sx + 2.0, 5.0, slot_w - 4.0, h - 10.0, (h - 10.0) * 0.5, 0x22FF_FFFF);
+            }
+            let col = if act {
+                on_primary
+            } else if st.ws_populated[wi] {
+                fg
+            } else if ws_hov {
+                0xFFD0_D5E6
+            } else {
+                0xFFA6_ADC8
+            };
+            draw_text(11.5, act || slot_hov, Align::Center, col, sx, 0.0, slot_w, h, &format!("{}", wi + 1));
             if !act && st.ws_populated[wi] {
                 fill_circle(sx + slot_w * 0.5, h - 5.5, 1.5, primary);
             }
@@ -331,13 +345,17 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
 
         // Active Window & Tiling Mode Pill cleanly filling space between left & clock
         let mut max_aw = (clk_x - lx - 8.0).min(176.0);
-        // Non-invasive capture-toolbar yield: if the Snipping Tool recording
-        // toolbar overlaps the bar, compact the pill away from it instead of
-        // mutating the toolbar's styles. Last valid title is kept by the WM.
+        // Non-invasive capture-toolbar yield: compare in bar-local coords relative
+        // to st.bar_rect so a visible Recording toolbar compacts only the Active pill
+        // without corrupting the Home/WS pills or collapsing on hidden windows.
         if !st.cfg.position.is_vert() {
             if let Some(tr) = crate::win32::recording_toolbar_rect() {
-                if tr.bottom > 0 && tr.top < bh && tr.right > lx as i32 + 10 && tr.left < clk_x as i32 - 8 {
-                    let cap = (tr.left - lx as i32).max(0) as f32;
+                let tl_x = tr.left - st.bar_rect.left;
+                let tr_x = tr.right - st.bar_rect.left;
+                let tl_y = tr.top - st.bar_rect.top;
+                let tb_y = tr.bottom - st.bar_rect.top;
+                if tb_y > 0 && tl_y < bh && tr_x > lx as i32 + 10 && tl_x < clk_x as i32 - 8 {
+                    let cap = (tl_x - lx as i32 - 6).max(0) as f32;
                     max_aw = max_aw.min(cap);
                 }
             }
@@ -362,7 +380,8 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
         let slot = 24.0f32;
         let wh = 10.0 + (WS_COUNT as f32) * slot;
         let grp_ws = RectF { x: 0.0, y: ty, w, h: wh };
-        draw_pill_bg(0.0, ty, w, wh, rad, matches!(hov, Some(PillKind::Ws(_))), pal);
+        let ws_hov = matches!(hov, Some(PillKind::Ws(_)));
+        draw_pill_bg(0.0, ty, w, wh, rad, ws_hov, pal);
         let ws_pos = st.ws_anim_pos.clamp(0.0, (WS_COUNT - 1) as f32);
         let motion = (1.0 - ((ws_pos - ws_pos.round()).abs() * 2.0 - 1.0).abs()).max(0.0);
         let stretch = motion * 7.0;
@@ -375,8 +394,20 @@ pub fn render_bar_gpu(surf: &GpuSurface, bw: i32, bh: i32, st: BarRenderState<'_
         for wi in 0..WS_COUNT {
             let sy = ty + 5.0 + (wi as f32) * slot;
             let act = (st.ws_anim_pos - (wi as f32)).abs() < 0.45;
-            let col = if act { on_primary } else if st.ws_populated[wi] { fg } else { 0xFF7D_8199 };
-            draw_text(11.0, act, Align::Center, col, 0.0, sy, w, slot, &format!("{}", wi + 1));
+            let slot_hov = hov == Some(PillKind::Ws(wi));
+            if !act && slot_hov {
+                fill_round(6.0, sy + 1.0, w - 12.0, slot - 2.0, (rad - 3.0).max(6.0), 0x22FF_FFFF);
+            }
+            let col = if act {
+                on_primary
+            } else if st.ws_populated[wi] {
+                fg
+            } else if ws_hov {
+                0xFFD0_D5E6
+            } else {
+                0xFFA6_ADC8
+            };
+            draw_text(11.0, act || slot_hov, Align::Center, col, 0.0, sy, w, slot, &format!("{}", wi + 1));
             pills.push(HitPill { kind: PillKind::Ws(wi), rect: RectF { x: 0.0, y: sy, w, h: slot }, group: grp_ws });
         }
         ty += wh + gap;

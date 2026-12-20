@@ -1735,7 +1735,11 @@ impl WmEngine {
         } else if let Some(t) = &self.workspaces[active_ws].tree {
             t.compute_rects(bounds, &self.min_sizes, &mut targets);
         }
-        targets.retain(|&(hi, _)| !self.uipi_blocked.contains(&hi));
+        targets.retain(|&(hi, _)| {
+            !self.uipi_blocked.contains(&hi)
+                && !is_true_fullscreen_hwnd(hi as Hwnd)
+                && is_window_shifted_fullscreen(hi as Hwnd).is_none()
+        });
 
         // min_pane readability guardrail: float panes that would collapse below min_pane.
         let min_pane = get_config_snapshot().general.min_pane;
@@ -1765,7 +1769,11 @@ impl WmEngine {
             if let Some(t) = &self.workspaces[active_ws].tree {
                 t.compute_rects(bounds, &self.min_sizes, &mut targets);
             }
-            targets.retain(|&(hi, _)| !self.uipi_blocked.contains(&hi));
+            targets.retain(|&(hi, _)| {
+            !self.uipi_blocked.contains(&hi)
+                && !is_true_fullscreen_hwnd(hi as Hwnd)
+                && is_window_shifted_fullscreen(hi as Hwnd).is_none()
+        });
         }
 
         if targets.is_empty() {
@@ -2300,7 +2308,7 @@ impl WmEngine {
             WM_SELF_MOVING.store(true, Ordering::Relaxed);
             for &(hi, _, _) in batch {
                 let h = hi as Hwnd;
-                if IsWindow(h) != 0 && IsZoomed(h) != 0 {
+                if IsWindow(h) != 0 && IsZoomed(h) != 0 && !is_true_fullscreen_hwnd(h) && is_window_shifted_fullscreen(h).is_none() {
                     let _ = ShowWindow(h, SW_RESTORE);
                 }
             }
@@ -2309,7 +2317,7 @@ impl WmEngine {
                 let mut cur = hdwp;
                 for &(hi, r, no_size) in batch {
                     let h = hi as Hwnd;
-                    if IsWindow(h) == 0 { continue; }
+                    if IsWindow(h) == 0 || is_true_fullscreen_hwnd(h) || is_window_shifted_fullscreen(h).is_some() { continue; }
                     let mut fl = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
                     if no_size { fl |= SWP_NOSIZE; }
                     if async_pos { fl |= SWP_ASYNCWINDOWPOS; }
@@ -2351,25 +2359,78 @@ impl WmEngine {
         (layout.bar_rect, layout.dock_rect)
     }
 
+    /// Check whether `wi` has at least one visible, uncloaked, non-minimized
+    /// managed window.
+    pub fn ws_has_visible_managed(&self, wi: usize) -> bool {
+        if wi >= WS_COUNT { return false; }
+        let ws = &self.workspaces[wi];
+        let mut hs = Vec::new();
+        if let Some(ref t) = ws.tree { t.collect_leaves(&mut hs); }
+        hs.extend_from_slice(&ws.floating);
+        hs.extend_from_slice(&ws.tab_parked);
+        let vright = virtual_screen_right();
+        for hi in hs {
+            let h = hi as Hwnd;
+            if unsafe { IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 } {
+                continue;
+            }
+            if is_window_cloaked(h) || self.hidden_by_ws.contains(&hi) || self.monocle_parked.contains(&hi) {
+                continue;
+            }
+            let mut r = Rect::default();
+            if unsafe { GetWindowRect(h, &mut r) != 0 } && r.left < vright + 200 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ws_visible_title_for(&mut self, hi: isize) -> Option<(String, String)> {
+        let hwnd = hi as Hwnd;
+        if hi == 0 || unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+            return None;
+        }
+        if is_window_cloaked(hwnd) || is_caelestia_own_hwnd(hwnd) {
+            return None;
+        }
+        if self.find_ws_for(hi) != Some(self.active_ws) {
+            return None;
+        }
+        if classify_window(hwnd).kind != WinClassKind::Managed {
+            return None;
+        }
+        let raw_t = window_title(hwnd);
+        if raw_t.trim().is_empty() { return None; }
+        let p = process_image_path(hwnd);
+        let proc_n = clean_proc_label(&p, &raw_t);
+        let full = clean_window_title(&raw_t, &p);
+        self.last_managed_title = full.clone();
+        Some((full, proc_n))
+    }
+
     /// Canonical focus-border resolution. Returns None (border hidden, cache
     /// cleared) when the foreground HWND is null, dead, invisible, iconic,
     /// cloaked, a Caelestia overlay, an excluded capture/shell window, the
     /// desktop, or not on the active workspace.
     pub fn resolve_focus_border_target(&self, cfg: &BarConfig, bar_rect: Rect, dock_rect: Rect) -> Option<BorderTarget> {
         if self.suppressed_hide { return None; }
+        if !self.ws_has_visible_managed(self.active_ws) { return None; }
         let fg = unsafe { GetForegroundWindow() as isize };
-        if fg == 0 { return None; }
         let hwnd = fg as Hwnd;
-        if unsafe { IsWindow(hwnd) == 0 } { return None; }
-        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } { return None; }
-        if is_window_cloaked(hwnd) { return None; }
-        if is_caelestia_own_hwnd(hwnd) { return None; }
-        match classify_window(hwnd).kind {
-            WinClassKind::Excluded | WinClassKind::DesktopShell => return None,
-            WinClassKind::Managed => {}
+        let is_valid = fg != 0 && unsafe { IsWindow(hwnd) != 0 };
+        let is_visible = is_valid && unsafe { IsWindowVisible(hwnd) != 0 };
+        let is_iconic = is_valid && unsafe { IsIconic(hwnd) != 0 };
+        let is_cloaked = is_valid && is_window_cloaked(hwnd);
+        let is_own = is_valid && is_caelestia_own_hwnd(hwnd);
+        let is_managed = is_valid && matches!(classify_window(hwnd).kind, WinClassKind::Managed);
+        let on_active_ws = is_valid && self.find_ws_for(fg) == Some(self.active_ws);
+        let ws_nonempty = self.workspaces[self.active_ws].tree.is_some()
+            || !self.workspaces[self.active_ws].floating.is_empty()
+            || !self.workspaces[self.active_ws].tab_parked.is_empty();
+        if !focus_target_allowed(is_valid, is_visible, is_iconic, is_cloaked, is_own, is_managed, on_active_ws, ws_nonempty) {
+            return None;
         }
-        if self.find_ws_for(fg) != Some(self.active_ws) { return None; }
-        if self.workspaces[self.active_ws].tree.is_none() && self.workspaces[self.active_ws].floating.is_empty() && self.workspaces[self.active_ws].tab_parked.is_empty() {
+        if is_true_fullscreen_hwnd(hwnd) || is_window_shifted_fullscreen(hwnd).is_some() {
             return None;
         }
         let mut r = Rect::default();
@@ -2551,6 +2612,7 @@ impl WmEngine {
                 let old_ws = self.active_ws;
                 let dir: i32 = if wi > old_ws { 1 } else { -1 };
                 self.active_ws = wi;
+                self.last_managed_title.clear();
                 self.pending_swipe_dx = if cfg.enable_animations { dir * 56 } else { 0 };
                 self.apply_cloak_state();
                 self.apply_layout(cfg, dock_reserve_left, true);
@@ -3030,70 +3092,120 @@ impl WmEngine {
     pub fn focus_or_switch_to(&mut self, hwnd: Hwnd, cfg: &BarConfig, dock_reserve_left: i32) {
         let hi = hwnd as isize;
         let ws_target = self.find_ws_for(hi).or_else(|| self.minimized_ws.remove(&hi));
-        let mut need_layout = false;
+        // Strictly per-HWND fullscreen detection: never confuse two windows of the same PID
+        // and never clamp a fullscreen or shifted-fullscreen window to work_area.top.
+        let shifted_mon = is_window_shifted_fullscreen(hwnd);
+        let target_is_fs = is_true_fullscreen_hwnd(hwnd) || shifted_mon.is_some();
+        let mut need_layout;
         if let Some(wi) = ws_target {
-            if wi != self.active_ws && (self.suppressed_hide || is_fullscreen_or_snip_active()) {
+            if wi != self.active_ws && !target_is_fs && (self.suppressed_hide || is_fullscreen_or_snip_active()) {
                 return;
             }
             if wi != self.active_ws {
-                self.execute_action(WmAction::FocusWs(wi), cfg, dock_reserve_left);
-            } else {
-                need_layout = true;
-            }
-            if self.workspaces[wi].tab_parked.contains(&hi) {
-                self.workspaces[wi].tab_parked.retain(|&h| h != hi);
-                self.monocle_parked.remove(&hi);
-                self.unhide_grace_until.insert(hi, qpc_now_ms() + 900.0);
-                let bounds = self.workspace_bounds(cfg, dock_reserve_left);
-                self.insert_window_into_ws(wi, hi, bounds, false, true);
+                self.active_ws = wi;
+                self.last_managed_title.clear();
                 self.apply_cloak_state();
-                need_layout = true;
-            } else if self.find_ws_for(hi).is_none() {
-                let bounds = self.workspace_bounds(cfg, dock_reserve_left);
-                self.insert_window_into_ws(wi, hi, bounds, false, true);
-                need_layout = true;
+                need_layout = !target_is_fs;
+            } else {
+                need_layout = !target_is_fs;
+            }
+            if !target_is_fs {
+                if self.workspaces[wi].tab_parked.contains(&hi) {
+                    self.workspaces[wi].tab_parked.retain(|&h| h != hi);
+                    self.monocle_parked.remove(&hi);
+                    self.unhide_grace_until.insert(hi, qpc_now_ms() + 900.0);
+                    let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                    self.insert_window_into_ws(wi, hi, bounds, false, true);
+                    self.apply_cloak_state();
+                    need_layout = true;
+                } else if self.find_ws_for(hi).is_none() {
+                    let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                    self.insert_window_into_ws(wi, hi, bounds, false, true);
+                    need_layout = true;
+                }
             }
             self.workspaces[wi].focused = Some(hi);
         } else {
-            need_layout = true;
+            need_layout = !target_is_fs;
+        }
+        // Raise & show target BEFORE hiding/focus-changing away from prior fullscreen window
+        // so fullscreen-to-fullscreen switches do not flash solid black.
+        if target_is_fs {
+            let m = shifted_mon.unwrap_or_else(|| {
+                let mut mi = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+                unsafe {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi); }
+                }
+                mi.rc_monitor
+            });
+            unsafe {
+                WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                let _ = SetWindowPos(hwnd, HWND_TOP, m.left, m.top, (m.right - m.left).max(320), (m.bottom - m.top).max(200), SWP_SHOWWINDOW);
+                WM_SELF_MOVING.store(false, Ordering::Relaxed);
+            }
         }
         focus_hwnd_clean(hwnd);
         if need_layout {
             self.apply_layout(cfg, dock_reserve_left, true);
         }
-        self.update_border_target(cfg, true);
-        self.enforce_z_order();
+        if !target_is_fs {
+            self.update_border_target(cfg, true);
+            self.enforce_z_order();
+        } else {
+            self.border_fg = 0;
+            self.border_opacity = 0.0;
+            if !self.border_hwnd.is_null() {
+                unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
+            }
+        }
     }
 
     pub fn focus_title_hint(&mut self) -> (String, String) {
-        let ws = &self.workspaces[self.active_ws];
-        let mode = if ws.monocle {
-            "MONOCLE".to_string()
-        } else if ws.tab_parked.is_empty() {
-            "BSP".to_string()
-        } else {
-            format!("BSP +{}", ws.tab_parked.len())
+        let mode = {
+            let ws = &self.workspaces[self.active_ws];
+            if ws.monocle {
+                "MONOCLE".to_string()
+            } else if ws.tab_parked.is_empty() {
+                "BSP".to_string()
+            } else {
+                format!("BSP +{}", ws.tab_parked.len())
+            }
         };
+        // Empty workspace guard: never leak a title from another workspace onto
+        // an empty desktop.
+        if !self.ws_has_visible_managed(self.active_ws) {
+            self.last_managed_title.clear();
+            return ("Desktop".to_string(), mode);
+        }
         let fg = unsafe { GetForegroundWindow() };
         if !fg.is_null() && !is_caelestia_own_hwnd(fg) {
             match classify_window(fg).kind {
                 WinClassKind::Managed => {
-                    let raw_t = window_title(fg);
-                    let p = process_image_path(fg);
-                    let proc_n = clean_proc_label(&p, &raw_t);
-                    let full = clean_window_title(&raw_t, &p);
-                    self.last_managed_title = full.clone();
-                    return (full, format!("{} • {}", proc_n, mode));
-                }
-                // Excluded overlays (Snipping Tool, recording toolbar, ...)
-                // keep the last valid managed title so the pill does not jitter.
-                WinClassKind::Excluded => {
-                    if !self.last_managed_title.is_empty() {
-                        return (self.last_managed_title.clone(), mode.clone());
+                    // Only show fg's title when fg belongs to active_ws.
+                    if let Some((full, proc_n)) = self.ws_visible_title_for(fg as isize) {
+                        return (full, format!("{} • {}", proc_n, mode));
                     }
+                    // Otherwise fall through to active_ws's focused visible window.
                 }
-                WinClassKind::DesktopShell => {}
+                WinClassKind::DesktopShell => {
+                    self.last_managed_title.clear();
+                    return ("Desktop".to_string(), mode);
+                }
+                WinClassKind::Excluded => {
+                    // Keep active_ws title when Snipping Tool / Recording toolbar has focus.
+                }
             }
+        }
+        // Popup/launcher/excluded overlay holds focus: preserve active_ws's real
+        // focused visible managed window title instead of flipping to "Desktop".
+        if let Some(fh) = self.workspaces[self.active_ws].focused {
+            if let Some((full, proc_n)) = self.ws_visible_title_for(fh) {
+                return (full, format!("{} • {}", proc_n, mode));
+            }
+        }
+        if !self.last_managed_title.is_empty() {
+            return (self.last_managed_title.clone(), mode);
         }
         ("Desktop".to_string(), mode)
     }
@@ -3211,6 +3323,22 @@ fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
     (a as f32 + (b - a) as f32 * t).round() as i32
 }
 
+/// Pure focus-border eligibility predicate: rejects dead, hidden, minimized,
+/// cloaked, own-shell, excluded/desktop, off-workspace, and empty-WS targets.
+#[inline]
+pub fn focus_target_allowed(
+    is_valid: bool,
+    is_visible: bool,
+    is_iconic: bool,
+    is_cloaked: bool,
+    is_own: bool,
+    is_managed: bool,
+    on_active_ws: bool,
+    ws_nonempty: bool,
+) -> bool {
+    is_valid && is_visible && !is_iconic && !is_cloaked && !is_own && is_managed && on_active_ws && ws_nonempty
+}
+
 // ========================================================================
 // Unit tests for pure title/window-label logic
 // ========================================================================
@@ -3270,5 +3398,22 @@ mod tests {
         assert_eq!(lerp_i32(0, 100, 1.0), 100);
         assert_eq!(lerp_i32(0, 100, 0.5), 50);
         assert_eq!(lerp_i32(10, 20, 0.25), 13);
+    }
+
+    #[test]
+    fn focus_target_allowed_tests() {
+        // Normal visible managed window on active non-empty WS -> allowed
+        assert!(focus_target_allowed(true, true, false, false, false, true, true, true));
+        // Off-workspace window -> rejected (prevents WS 1 border/title leak on WS 2)
+        assert!(!focus_target_allowed(true, true, false, false, false, true, false, true));
+        // Empty workspace -> rejected (prevents desktop peach border)
+        assert!(!focus_target_allowed(true, true, false, false, false, true, true, false));
+        // Cloaked / minimized / own / excluded / invisible / dead -> rejected
+        assert!(!focus_target_allowed(true, true, false, true, false, true, true, true));
+        assert!(!focus_target_allowed(true, true, true, false, false, true, true, true));
+        assert!(!focus_target_allowed(true, true, false, false, true, true, true, true));
+        assert!(!focus_target_allowed(true, true, false, false, false, false, true, true));
+        assert!(!focus_target_allowed(true, false, false, false, false, true, true, true));
+        assert!(!focus_target_allowed(false, true, false, false, false, true, true, true));
     }
 }
