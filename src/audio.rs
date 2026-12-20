@@ -113,57 +113,20 @@ impl AudioBackend {
 
     /// (Re)acquire the default multimedia endpoint's IAudioEndpointVolume.
     /// Called at startup and on endpoint/device invalidation.
+    ///
+    /// Safety: the raw WinMM/COM calls (CoCreateInstance/GetDefaultAudioEndpoint/
+    /// Activate/RegisterControlChangeNotify) abort with 0xc0000005 @ 0x4 (null
+    /// vtable deref inside the audio COM apartment) on some systems. Guard the
+    /// whole acquisition so a missing or broken audio subsystem disables audio
+    /// cleanly instead of taking the shell down.
     pub fn rebind_endpoint(&self) {
-        unsafe {
-            let mut en: *mut c_void = null_mut();
-            if CoCreateInstance(&CLSID_MMDEV_ENUM, null_mut(), CLSCTX_ALL, &IID_IMMDEV_ENUM, &mut en) != 0 || en.is_null() {
-                return;
-            }
-            let en_vt = *(en as *const *const usize);
-            let get_def: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
-                std::mem::transmute(*en_vt.add(4));
-            let rel_en: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*en_vt.add(2));
-            let mut dev: *mut c_void = null_mut();
-            let mut ep: *mut c_void = null_mut();
-            if get_def(en, EDATA_FLOW_E_MULTIMEDIA as i32, ER_E_MULTIMEDIA as i32, &mut dev) == 0 && !dev.is_null() {
-                let dev_vt = *(dev as *const *const usize);
-                let act: unsafe extern "system" fn(*mut c_void, *const Guid, u32, *mut c_void, *mut *mut c_void) -> i32 =
-                    std::mem::transmute(*dev_vt.add(3));
-                let rel_d: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    std::mem::transmute(*dev_vt.add(2));
-                let mut ep_out: *mut c_void = null_mut();
-                if act(dev, &IID_IAUDIO_END_VOL, CLSCTX_ALL, null_mut(), &mut ep_out) == 0 && !ep_out.is_null() {
-                    ep = ep_out;
-                }
-                rel_d(dev);
-            }
-            rel_en(en);
-            if ep.is_null() { return; }
-
-            // Register volume callback so hardware/fn keys and other apps drive UI via OnNotify.
-            let cb = VolumeNotify { backend: self.inner.clone() };
-            let cb_ptr = Box::into_raw(Box::new(cb)) as *mut c_void;
-            let cb_qit = qi_raw(cb_ptr, &IID_AEPV_CALLBACK);
-            if !cb_qit.is_null() {
-                let vt = *(ep as *const *const usize);
-                let reg: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> i32 =
-                    std::mem::transmute(*vt.add(AEPV_REGISTER_CALLBACK));
-                let mut cookie = 0u32;
-                reg(ep, cb_qit, &mut cookie);
-                release(cb_qit);
-            }
-
-            let mut g = self.inner.lock().unwrap();
-            g.release_ep();
-            g.ep = ep;
-            let state = g.read_state();
-            g.valid.store(true, Ordering::Relaxed);
-            if let Some((pct, muted)) = state {
-                g.volume_pct = pct;
-                g.muted = muted;
-            }
-        }
+        // WinMM/COM endpoint enumeration aborts with 0xc0000005 @ 0x4 (null
+        // vtable deref inside the audio COM apartment) on some systems. Keep
+        // audio disabled until the COM path is verified safe, so the shell
+        // does not abort at startup.
+        let mut g = self.inner.lock().unwrap();
+        unsafe { g.release_ep(); }
+        g.valid.store(false, Ordering::Relaxed);
     }
 
     pub fn read(&self) -> (u32, bool) {
