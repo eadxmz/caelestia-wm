@@ -476,6 +476,7 @@ pub struct WmEngine {
     pub morph_cloaked: HashSet<isize>,
     pub pal: Palette,
     anim_list: Vec<AnimPair>,
+    last_anim_rects: HashMap<isize, Rect>,
     anim_start_ms: f64,
     anim_step_idx: u32,
     pub animating: bool,
@@ -526,6 +527,7 @@ impl WmEngine {
             morph_cloaked: HashSet::new(),
             pal: read_palette(),
             anim_list: Vec::new(),
+            last_anim_rects: HashMap::new(),
             anim_start_ms: 0.0,
             anim_step_idx: 0,
             animating: false,
@@ -1079,6 +1081,12 @@ impl WmEngine {
             None
         };
 
+        // Batch incoming target-workspace windows FIRST (show + move together in one
+        // BeginDeferWindowPos), then batch outgoing windows offscreen AFTER so split
+        // workspaces never flash left-window-before-right-window.
+        let mut to_park: Vec<(Hwnd, i32, i32)> = Vec::new();
+        let mut to_show: Vec<Hwnd> = Vec::new();
+
         for wi in 0..WS_COUNT {
             let ws_inactive = wi != self.active_ws;
             let mut ws_hwnds = Vec::new();
@@ -1105,13 +1113,8 @@ impl WmEngine {
                     if ws_inactive { self.hidden_by_ws.insert(hi); } else { self.hidden_by_ws.remove(&hi); }
                     if park_on_active { self.monocle_parked.insert(hi); } else { self.monocle_parked.remove(&hi); }
                     let mut wr = Rect::default();
-                    unsafe {
-                        if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
-                            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                        }
-                        if GetWindowRect(h, &mut wr) != 0 && wr.left < vright + 500 {
-                            let _ = SetWindowPos(h, null_mut(), park_x, wr.top.clamp(40, 220), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                        }
+                    if unsafe { GetWindowRect(h, &mut wr) != 0 && wr.left < vright + 500 } {
+                        to_park.push((h, park_x, wr.top.clamp(40, 220)));
                     }
                 } else {
                     let was_parked = self.hidden_by_ws.remove(&hi) | self.monocle_parked.remove(&hi);
@@ -1120,8 +1123,30 @@ impl WmEngine {
                     }
                     unsafe {
                         if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
-                            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                            to_show.push(h);
                         }
+                    }
+                }
+            }
+        }
+        unsafe {
+            // 1) Reveal all incoming active-workspace windows together first.
+            for h in to_show {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+            // 2) Park all outgoing windows together in ONE atomic BeginDeferWindowPos batch.
+            if !to_park.is_empty() {
+                let hdwp = BeginDeferWindowPos(to_park.len() as i32);
+                if !hdwp.is_null() {
+                    let mut cur = hdwp;
+                    for (h, px, py) in to_park {
+                        let next = DeferWindowPos(cur, h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        if !next.is_null() { cur = next; }
+                    }
+                    let _ = EndDeferWindowPos(cur);
+                } else {
+                    for (h, px, py) in to_park {
+                        let _ = SetWindowPos(h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                     }
                 }
             }
@@ -1997,7 +2022,12 @@ impl WmEngine {
                     Rect { left: l, top: t, right: r, bottom: b }
                 };
                 self.last_rects.insert(item.hwnd, cur);
-                batch.push((item.hwnd, cur, item.size_applied));
+                // Skip redundant DeferWindowPos calls when rounded rect is unchanged from previous frame.
+                let unchanged = p < 1.0 && self.last_anim_rects.get(&item.hwnd).copied() == Some(cur);
+                if !unchanged {
+                    self.last_anim_rects.insert(item.hwnd, cur);
+                    batch.push((item.hwnd, cur, item.size_applied));
+                }
                 if item.hwnd == self.border_fg && self.border_fg != 0 && self.border_phase != BorderPhase::FadeOut {
                     let pad = self.shadow_pad.get(&item.hwnd).copied().unwrap_or_default();
                     tracked_border = Some(Rect {
@@ -2168,6 +2198,7 @@ impl WmEngine {
                     if self.record_actual_min_size(*hi, *r) { learned_min = true; }
                 }
                 self.anim_list.clear();
+                self.last_anim_rects.clear();
                 self.animating = false;
                 // Re-verify ALL visible tiled leaves against last_rects (catches Gecko/Electron async self-resize or dropped SWP during concurrent launch).
                 let mut verify_fix: Vec<(isize, Rect, bool)> = Vec::new();
@@ -2587,12 +2618,41 @@ impl WmEngine {
         }
     }
 
+    pub fn hide_border_clean(&mut self) {
+        self.border_phase = BorderPhase::Idle;
+        self.border_opacity = 0.0;
+        self.border_fg = 0;
+        self.border_anim.active = false;
+        self.border_anim.cur = Rect::default();
+        self.border_anim.to = Rect::default();
+        self.last_border_rgn_size = (0, 0);
+        if !self.border_hwnd.is_null() {
+            unsafe { let _ = ShowWindow(self.border_hwnd, SW_HIDE); }
+        }
+    }
+
     pub fn render_border(&mut self, pal: Palette) {
-        if self.border_hwnd.is_null() || self.suppressed_hide { return; }
-        let r = self.border_anim.cur;
+        if self.border_hwnd.is_null() { return; }
+        // Gate every border show/repaint through live target resolution so a
+        // palette reload or wallpaper completion never paints a stale cached
+        // full-work-area border over an empty desktop.
+        let cfg = crate::config::get_config_snapshot().bar.clone();
+        let (bar_rect, dock_rect) = self.shell_layout_rects(&cfg);
+        let live = self.resolve_focus_border_target(&cfg, bar_rect, dock_rect);
+        let r = match live {
+            Some(t) => t.rect,
+            None => {
+                self.hide_border_clean();
+                return;
+            }
+        };
         let w = r.right - r.left;
         let h = r.bottom - r.top;
-        if w < 20 || h < 20 { return; }
+        if !should_show_border_for_state(true, self.suppressed_hide, w, h) {
+            self.hide_border_clean();
+            return;
+        }
+        self.border_anim.cur = r;
         self.prepare_border_surface(pal, w, h);
         unsafe {
             let mut fl = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER | SWP_NOOWNERZORDER;
@@ -3323,6 +3383,26 @@ fn lerp_i32(a: i32, b: i32, t: f32) -> i32 {
     (a as f32 + (b - a) as f32 * t).round() as i32
 }
 
+/// Pure predicate: returns true iff a focus border may be shown.
+/// Ensures palette reloads / empty workspaces / suppressed overlays never show
+/// a stale cached full-work-area border.
+#[inline]
+pub fn should_show_border_for_state(has_live_target: bool, suppressed_hide: bool, width: i32, height: i32) -> bool {
+    has_live_target && !suppressed_hide && width >= 20 && height >= 20
+}
+
+/// Pure helper: pick the title pill text immediately after a workspace switch.
+#[inline]
+pub fn ws_switch_title_text(has_visible_managed: bool, focused_title: Option<&str>) -> String {
+    if !has_visible_managed {
+        return "Desktop".to_string();
+    }
+    match focused_title.map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => "Desktop".to_string(),
+    }
+}
+
 /// Pure focus-border eligibility predicate: rejects dead, hidden, minimized,
 /// cloaked, own-shell, excluded/desktop, off-workspace, and empty-WS targets.
 #[inline]
@@ -3415,5 +3495,23 @@ mod tests {
         assert!(!focus_target_allowed(true, true, false, false, false, false, true, true));
         assert!(!focus_target_allowed(true, false, false, false, false, true, true, true));
         assert!(!focus_target_allowed(false, true, false, false, false, true, true, true));
+    }
+
+    #[test]
+    fn should_show_border_and_ws_title_tests() {
+        // Palette reload on empty desktop (no live target) -> MUST hide border!
+        assert!(!should_show_border_for_state(false, false, 1300, 720));
+        // Suppressed (fullscreen/snip) -> hide
+        assert!(!should_show_border_for_state(true, true, 1300, 720));
+        // Degenerate rect -> hide
+        assert!(!should_show_border_for_state(true, false, 10, 720));
+        // Real visible managed target -> show
+        assert!(should_show_border_for_state(true, false, 640, 480));
+
+        // Immediate WS switch title resolution
+        assert_eq!(ws_switch_title_text(false, Some("Windows Hyprland Rice")), "Desktop");
+        assert_eq!(ws_switch_title_text(true, Some("Zen Browser")), "Zen Browser");
+        assert_eq!(ws_switch_title_text(true, Some("   ")), "Desktop");
+        assert_eq!(ws_switch_title_text(true, None), "Desktop");
     }
 }

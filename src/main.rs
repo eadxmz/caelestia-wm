@@ -387,9 +387,13 @@ struct AppCtx {
     wp_old_bmp: Option<GpuBmp>,
     wp_new_bmp: Option<GpuBmp>,
     wp_trans_ms: f64,
+    wp_last_step_ms: f64,
+    wp_progress: f32,
     wp_os_done_ms: f64,
     wp_fade_ms: f64,
     wp_fade_phase: u8,
+    wp_os_confirmed: bool,
+    wp_pending_palette: bool,
     wp_trans_origin: (f32, f32),
     wp_pending_path: Option<PathBuf>,
     wp_trans_mode: i32,
@@ -1405,7 +1409,7 @@ fn step_vsync_frame(c: &mut AppCtx) {
     let cfg = c.cfg.clone();
     gpu::begin_batch();
 
-    if c.pal_animating {
+    if c.pal_animating && c.wp_pending_path.is_none() {
         let dur = config::get_config_snapshot().animations.theme_transition_ms.clamp(40.0, 1200.0);
         let p = ((now - c.pal_anim_ms) / dur).clamp(0.0, 1.0) as f32;
         c.pal = lerp_palette(c.pal_from, c.pal_to, ease_out_cubic(p));
@@ -1415,11 +1419,14 @@ fn step_vsync_frame(c: &mut AppCtx) {
             c.wm.pal = c.pal;
             c.pal_animating = false;
         }
-        render_bar();
-        render_dock();
-        if c.popup != PopupKind::None { render_popup(); }
-        if !c.wm.animating && !c.wm.border_anim.active {
-            c.wm.render_border(c.pal);
+        // Avoid competing with active tiling animations on HD 4400.
+        if !c.wm.animating {
+            render_bar();
+            render_dock();
+            if c.popup != PopupKind::None { render_popup(); }
+            if !c.wm.border_anim.active {
+                c.wm.render_border(c.pal);
+            }
         }
     }
 
@@ -1598,29 +1605,47 @@ fn step_vsync_frame(c: &mut AppCtx) {
         let mi = primary_monitor_info();
         let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(640) as f32;
         let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(400) as f32;
-        let wp_dur = config::get_config_snapshot().animations.wallpaper_duration_ms.clamp(120.0, 1500.0);
+        let wp_dur = config::get_config_snapshot().animations.wallpaper_duration_ms.clamp(380.0, 1500.0) as f32;
         if c.wp_fade_phase == 0 {
-            let p = ((now - c.wp_trans_ms) / wp_dur).clamp(0.0, 1.0) as f32;
-            render_wp_trans_frame(c, p);
-            if p >= 1.0 {
+            // Clamp per-frame dt to max 1/30s (33.33ms) so a slow first frame on
+            // Intel HD 4400 never jumps straight from 0% -> 55% -> 98%.
+            let dt = (now - c.wp_last_step_ms).clamp(0.0, 33.33) as f32;
+            c.wp_last_step_ms = now;
+            c.wp_progress = (c.wp_progress + dt / wp_dur).clamp(0.0, 1.0);
+            render_wp_trans_frame(c, c.wp_progress);
+            if c.wp_progress >= 1.0 {
                 // Guarantee a final opaque new-wallpaper frame before handing off
-                // to the OS wallpaper settle phase (no old-image snap-back).
+                // to the OS wallpaper settle phase (zero old-image snap-back).
                 render_wp_trans_frame(c, 1.0);
                 c.wp_fade_phase = 1;
             }
         } else if c.wp_fade_phase == 1 {
+            // Keep WP_TRANS_HWND 100% opaque showing to_image until Windows
+            // actually confirms the wallpaper update (+ 200ms settle), with a
+            // generous 3500ms fallback ceiling that snaps off cleanly.
+            let waited = now - c.wp_trans_ms;
             if WP_OS_DONE.load(Ordering::Acquire) {
-                if c.wp_os_done_ms == 0.0 {
-                    c.wp_os_done_ms = now;
-                    hide_native_taskbar_quick();
-                }
-                if (now - c.wp_os_done_ms) >= 450.0 {
+                if !c.wp_os_confirmed {
+                    let cur_os = resolve_wallpaper_path(None);
+                    let target_match = cur_os.as_ref().zip(c.wp_pending_path.as_ref())
+                        .map(|(a, b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
+                        .unwrap_or(false);
+                    if target_match || waited > 2200.0 {
+                        c.wp_os_confirmed = true;
+                        c.wp_os_done_ms = now;
+                        hide_native_taskbar_quick();
+                    }
+                } else if (now - c.wp_os_done_ms) >= 200.0 {
                     c.wp_fade_phase = 2;
                     c.wp_fade_ms = now;
                 }
+            } else if waited >= 3500.0 {
+                // Fallback ceiling: snap off cleanly without cross-fading over stale buffer.
+                c.wp_fade_phase = 2;
+                c.wp_fade_ms = now - 200.0;
             }
         } else {
-            let f = ((now - c.wp_fade_ms) / 165.0).clamp(0.0, 1.0) as f32;
+            let f = ((now - c.wp_fade_ms) / 90.0).clamp(0.0, 1.0) as f32;
             c.wp_trans_surf.set_transform(1.0 - ease_out_cubic(f), 1.0, mw * 0.5, mh * 0.5, 0.0, 0.0);
             if f >= 1.0 {
                 let wpt = WP_TRANS_HWND.load(Ordering::Relaxed) as Hwnd;
@@ -1631,11 +1656,21 @@ fn step_vsync_frame(c: &mut AppCtx) {
                 c.wp_new_bmp = None;
                 c.wp_pending_path = None;
                 c.wp_fade_phase = 0;
+                c.wp_progress = 0.0;
+                c.wp_os_confirmed = false;
                 c.wp_trans_mode = (c.wp_trans_mode + 1) % 5;
                 hide_native_taskbar_quick();
                 let cfg = c.cfg.clone();
                 c.wm.update_border_target(&cfg, false);
                 render_bar();
+                // Apply any deferred palette update strictly after the wipe finishes.
+                if c.wp_pending_palette {
+                    c.wp_pending_palette = false;
+                    let mh_hwnd = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+                    if !mh_hwnd.is_null() {
+                        unsafe { let _ = PostMessageW(mh_hwnd, WM_APP_SYNC_THEME, 0, 0); }
+                    }
+                }
             }
         }
     }
@@ -1725,10 +1760,15 @@ fn dispatch_wm_action(code: usize) {
     let cfg = c.cfg.clone();
     let dl = dock_reserve_left(c);
     c.wm.execute_action(act, &cfg, dl);
+    // Update the bar title pill synchronously on the exact same turn as WS switch
+    // so the pill never lags 200-600ms showing the outgoing workspace's window.
+    let (title, mode) = c.wm.focus_title_hint();
+    c.active_title = title;
+    c.active_mode = mode;
     sync_ws_pill_anim(c, old_ws);
+    render_bar();
     refresh_hires_timer(c);
     c.dock_apps = c.wm.collect_dock_apps(false);
-    render_bar();
     render_dock();
 }
 
@@ -1878,8 +1918,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_SYNC_THEME => {
+            // Defer palette reload until an active wallpaper transition finishes so
+            // theme repaints never compete with the wipe on HD 4400.
+            if c.wp_pending_path.is_some() {
+                c.wp_pending_palette = true;
+                return 0;
+            }
             let target = read_palette();
             let anim_cfg = config::get_config_snapshot().animations;
+            let cfg = c.cfg.clone();
             if c.cfg.enable_animations && anim_cfg.enabled && anim_cfg.theme_transition_ms > 20.0 {
                 c.pal_from = c.pal;
                 c.pal_to = target;
@@ -1892,14 +1939,20 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 c.wm.pal = target;
                 render_bar();
                 render_dock();
-                let cfg = c.cfg.clone();
                 c.wm.update_border_target(&cfg, false);
                 if c.popup != PopupKind::None { render_popup(); }
             }
+            // Always re-gate border target immediately on palette reload so an
+            // empty desktop never pops in a stale full-work-area border.
+            c.wm.update_border_target(&cfg, false);
             refresh_hires_timer(c);
             0
         }
         WM_APP_TITLE_CHANGED => {
+            // Ignore stale title-change events from windows not on active_ws.
+            if w_param != 0 && c.wm.find_ws_for(w_param as isize).is_some_and(|wi| wi != c.wm.active_ws) {
+                return 0;
+            }
             let (title, mode) = c.wm.focus_title_hint();
             if title != c.active_title || mode != c.active_mode {
                 c.active_title = title;
@@ -2038,12 +2091,18 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     if !wpt.is_null() && c.wp_new_bmp.is_some() {
                         let mi = primary_monitor_info();
                         c.wp_trans_surf.set_transform(1.0, 1.0, p.mw as f32 * 0.5, p.mh as f32 * 0.5, 0.0, 0.0);
+                        // Hide any stale border before placing the wallpaper overlay.
+                        c.wm.hide_border_clean();
                         insert_above_desktop_hwnd(wpt, mi.rc_monitor.left, mi.rc_monitor.top, p.mw, p.mh);
                         render_wp_trans_frame(c, 0.0);
-                        // Start the animation clock ONLY after bitmaps finish uploading
-                        // and the initial frame has rendered, so cold GPU setup never
+                        // Start the animation clock and progress ONLY after bitmaps finish
+                        // uploading and the initial frame renders, so cold GPU setup never
                         // jumps the transition forward.
-                        c.wp_trans_ms = qpc_now_ms();
+                        let t0 = qpc_now_ms();
+                        c.wp_trans_ms = t0;
+                        c.wp_last_step_ms = t0;
+                        c.wp_progress = 0.0;
+                        c.wp_os_confirmed = false;
                         // Swap real OS wallpaper asynchronously so blocking SPI_SETDESKWALLPAPER never eats UI frames!
                         let bg_path = p.new_path.clone();
                         WP_OS_DONE.store(false, Ordering::Release);
@@ -3823,7 +3882,7 @@ fn main() {
             sw_items: Vec::new(), sw_sel: 0, sw_sel_cur: 0.0, sw_sel_start: 0.0, sw_sel_ms: 0.0, sw_visible: false, sw_anim_ms: 0.0, sw_animating: false,
             osd_is_vol: true, osd_pct: vp, osd_pct_cur: vp as f32, osd_pct_start: vp as f32, osd_fill_ms: 0.0, osd_muted: vm, osd_anim_ms: 0.0, osd_phase: 0, osd_animating: false,
             wp_trans_surf: GpuSurface::create(h_wp_trans, mw0, mh0),
-            wp_old_bmp: None, wp_new_bmp: None, wp_trans_ms: 0.0, wp_os_done_ms: 0.0, wp_fade_ms: 0.0, wp_fade_phase: 0,
+            wp_old_bmp: None, wp_new_bmp: None, wp_trans_ms: 0.0, wp_last_step_ms: 0.0, wp_progress: 0.0, wp_os_done_ms: 0.0, wp_fade_ms: 0.0, wp_fade_phase: 0, wp_os_confirmed: false, wp_pending_palette: false,
             wp_trans_origin: (mw0 as f32 * 0.5, mh0 as f32 * 0.5), wp_pending_path: None, wp_trans_mode: 0,
             wp_transition_id: 0,
             wp_thumb_lru: Vec::new(),

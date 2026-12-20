@@ -913,10 +913,12 @@ void gpu_draw_wallpaper_transition(
             }
         }
     } else if (mode == 1) {
-        // Mode 1: Staggered Diagonal Blades Wipe
+        // Mode 1: Staggered Diagonal Blades Wipe (aliased shared edges + wide overlap = zero hairline slits)
+        D2D1_ANTIALIAS_MODE prev_aa = g_d2d_dc->GetAntialiasMode();
+        g_d2d_dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         float skew = h * 0.24f;
         const int slices = 7;
-        float sw_slice = (w + skew + 24.0f) / (float)slices;
+        float sw_slice = (w + skew + 32.0f) / (float)slices;
         for (int i = 0; i < slices; i++) {
             float delay = (float)i * 0.045f;
             float span = 1.0f - (float)(slices - 1) * 0.045f;
@@ -924,10 +926,12 @@ void gpu_draw_wallpaper_transition(
             if (t <= 0.0f) continue;
             if (t > 1.0f) t = 1.0f;
             float se = 1.0f - powf(1.0f - t, 3.0f);
-            // Add ~2px overlap on each side to prevent hairline gaps between diagonal blades
-            float ov = 2.0f;
+            float ov = 5.0f;
             float x0 = -skew + (float)i * sw_slice - ov;
-            float cw = (sw_slice + ov * 4.0f) * se;
+            float cw = (sw_slice + ov * 3.0f) * se;
+            if (i == slices - 1 && se > 0.99f) {
+                cw = w + skew + 64.0f;
+            }
             D2D1_POINT_2F pts[4] = {
                 D2D1::Point2F(x0 + skew, 0.0f),
                 D2D1::Point2F(x0 + skew + cw, 0.0f),
@@ -936,6 +940,7 @@ void gpu_draw_wallpaper_transition(
             };
             draw_poly_path(pts, 4, bb, se < 0.99f ? ring_p : 0, 1.8f);
         }
+        g_d2d_dc->SetAntialiasMode(prev_aa);
     } else if (mode == 2) {
         // Mode 2: Center Aperture Curtain Reveal
         float half = (w * 0.52f) * e;
