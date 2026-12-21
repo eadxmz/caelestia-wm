@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code, non_snake_case)]
 
+mod animation;
 mod bar_ui;
 mod config;
 mod dock_ui;
@@ -264,8 +265,8 @@ struct AppCtx {
     hover_pill: Option<PillKind>,
     tracking_bar: bool,
     ws_anim_pos: f32,
-    ws_anim_start: f32,
-    ws_anim_ms: f64,
+    ws_pill_anim: animation::AnimatedValue<f32>,
+    last_frame_inst: Option<std::time::Instant>,
     active_title: String,
     active_mode: String,
     active_alt: bool,
@@ -444,6 +445,7 @@ pub enum DockState {
 
 fn any_anim_active(c: &AppCtx) -> bool {
     c.wm.animating
+        || c.wm.anim.has_active()
         || c.wm.has_gpu_thumbs()
         || c.wm.border_anim.active
         || c.wp_pending_path.is_some() && c.wp_fade_phase == 0
@@ -453,7 +455,7 @@ fn any_anim_active(c: &AppCtx) -> bool {
         || c.sw_animating
         || c.osd_animating
         || c.user_drag_hwnd != 0
-        || (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004
+        || c.ws_pill_anim.is_active()
         || (c.popup == PopupKind::Wallpapers && (c.wp_scroll_cur - c.wp_scroll_target).abs() > 0.002)
 }
 
@@ -473,8 +475,8 @@ fn refresh_hires_timer(c: &AppCtx) {
 
 fn sync_ws_pill_anim(c: &mut AppCtx, old_ws: usize) {
     if c.wm.active_ws != old_ws {
-        c.ws_anim_start = c.ws_anim_pos;
-        c.ws_anim_ms = qpc_now_ms();
+        let dur = if c.cfg.enable_animations { 0.24 } else { 0.0 };
+        c.ws_pill_anim.retarget(c.wm.active_ws as f32, dur, animation::BezierCurve::HYPR_DEFAULT);
         refresh_hires_timer(c);
     }
 }
@@ -1582,10 +1584,14 @@ fn lerp_palette(a: Palette, b: Palette, t: f32) -> Palette {
 
 fn step_vsync_frame(c: &mut AppCtx) {
     let now = qpc_now_ms();
-    // Clamp QPC dt <= 0.05s to prevent spiral-of-death on slow frames
-    let dt = (now - c.last_frame_dt).clamp(0.0, 50.0);
+    let now_inst = std::time::Instant::now();
+    // Clamp Instant/QPC dt <= 0.05s to prevent spiral-of-death after idle sleep.
+    let dt_secs = c
+        .last_frame_inst
+        .map_or(0.0, |prev| now_inst.saturating_duration_since(prev).as_secs_f32())
+        .clamp(0.0, 0.05);
+    c.last_frame_inst = Some(now_inst);
     c.last_frame_dt = now;
-    let _ = dt; // used by animation progress calculations below
     let cfg = c.cfg.clone();
     gpu::begin_batch();
 
@@ -1611,7 +1617,7 @@ fn step_vsync_frame(c: &mut AppCtx) {
         }
     }
 
-    if c.user_drag_hwnd == 0 && (c.wm.animating || c.wm.border_anim.active) {
+    if c.user_drag_hwnd == 0 && (c.wm.animating || c.wm.border_anim.active || c.wm.anim.has_active()) {
         let _ = c.wm.step_animations(&cfg, c.pal);
     }
 
@@ -1626,12 +1632,11 @@ fn step_vsync_frame(c: &mut AppCtx) {
         }
     }
 
-    if (c.ws_anim_pos - (c.wm.active_ws as f32)).abs() > 0.004 {
+    if c.ws_pill_anim.is_active() {
         let prev = c.ws_anim_pos;
-        let p = ((now - c.ws_anim_ms) / 240.0).clamp(0.0, 1.0) as f32;
-        c.ws_anim_pos = c.ws_anim_start + ((c.wm.active_ws as f32) - c.ws_anim_start) * ease_m3_emphasized(p);
-        if p >= 1.0 { c.ws_anim_pos = c.wm.active_ws as f32; }
-        if (c.ws_anim_pos - prev).abs() > 0.008 || p >= 1.0 {
+        c.ws_pill_anim.tick(dt_secs);
+        c.ws_anim_pos = c.ws_pill_anim.current;
+        if (c.ws_anim_pos - prev).abs() > 0.008 || !c.ws_pill_anim.is_active() {
             render_bar();
         }
     }
@@ -1793,6 +1798,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
     }
 
     gpu::end_batch();
+    if !any_anim_active(c) {
+        c.last_frame_inst = None;
+    }
     refresh_hires_timer(c);
 }
 
@@ -4267,8 +4275,8 @@ fn main() {
             hover_pill: None,
             tracking_bar: false,
             ws_anim_pos: 0.0,
-            ws_anim_start: 0.0,
-            ws_anim_ms: 0.0,
+            ws_pill_anim: animation::AnimatedValue::settled(0.0),
+            last_frame_inst: None,
             active_title: String::from("Desktop"),
             active_mode: String::from("BSP"),
             active_alt: false,

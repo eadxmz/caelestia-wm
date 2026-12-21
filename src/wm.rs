@@ -6,6 +6,7 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::animation::{AnimRect, AnimationConfig, AnimationEngine, BezierCurve, DamageRect, Vec2, WindowAnimId};
 use crate::config::get_config_snapshot;
 use crate::dock_ui::RAIL_W;
 use crate::gpu::{stroke_round, GpuSurface};
@@ -70,8 +71,7 @@ pub enum GpuThumbKind {
 
 pub struct GpuThumbItem {
     pub thumb: Handle,
-    pub from: Rect,
-    pub to: Rect,
+    pub anim_id: WindowAnimId,
     pub start_opacity: u8,
     pub last_rect: Rect,
     pub last_op: u8,
@@ -577,11 +577,18 @@ pub struct WmEngine {
     pub animating: bool,
     pub border_hwnd: Hwnd,
     pub gpu_anim_hwnd: Hwnd,
+    pub anim: AnimationEngine,
+    pub anim_damage: Vec<DamageRect>,
+    anim_ids: HashMap<isize, WindowAnimId>,
+    anim_batch: Vec<(isize, Rect, bool)>,
+    anim_verify_buf: Vec<(isize, Rect, bool)>,
+    anim_verify_leaves: Vec<isize>,
     gpu_thumbs: Vec<GpuThumbItem>,
     gpu_anim_kind: GpuThumbKind,
     gpu_anim_start_ms: f64,
     gpu_anim_delay_ms: f64,
     gpu_anim_dur_ms: f64,
+    gpu_anim_settled: bool,
     pub border_surf: Option<GpuSurface>,
     pub border_anim: BorderAnim,
     pub border_fg: isize,
@@ -638,11 +645,18 @@ impl WmEngine {
             animating: false,
             border_hwnd: null_mut(),
             gpu_anim_hwnd: null_mut(),
+            anim: AnimationEngine::with_capacity(64, WS_COUNT, 0, AnimationConfig::default()),
+            anim_damage: Vec::with_capacity(64),
+            anim_ids: HashMap::with_capacity(64),
+            anim_batch: Vec::with_capacity(32),
+            anim_verify_buf: Vec::with_capacity(16),
+            anim_verify_leaves: Vec::with_capacity(16),
             gpu_thumbs: Vec::new(),
             gpu_anim_kind: GpuThumbKind::Tile,
             gpu_anim_start_ms: 0.0,
             gpu_anim_delay_ms: TILE_ANIM_DELAY_MS,
             gpu_anim_dur_ms: TILE_ANIM_DUR_MS,
+            gpu_anim_settled: false,
             border_surf: None,
             border_anim: BorderAnim { from: Rect::default(), cur: Rect::default(), to: Rect::default(), start_ms: 0.0, active: false },
             border_fg: 0,
@@ -1334,7 +1348,21 @@ impl WmEngine {
         WM_SELF_MOVING.store(false, Ordering::Relaxed);
     }
 
+    fn ensure_anim_id(&mut self, hi: isize, ws_idx: usize, init: Rect, now: std::time::Instant) -> WindowAnimId {
+        if let Some(&id) = self.anim_ids.get(&hi) {
+            if self.anim.window_visual(id).is_some() {
+                return id;
+            }
+        }
+        let id = self.anim.insert_window(ws_idx, AnimRect::from(init), false, now);
+        self.anim_ids.insert(hi, id);
+        id
+    }
+
     fn forget_hwnd_state(&mut self, dh: isize) {
+        if let Some(id) = self.anim_ids.remove(&dh) {
+            self.anim.remove_window(id);
+        }
         self.last_rects.remove(&dh);
         self.min_sizes.remove(&dh);
         self.alacritty_wins.remove(&dh);
@@ -2152,7 +2180,7 @@ impl WmEngine {
             self.last_rects.insert(hi, req);
         }
         if !thumb_specs.is_empty() && !self.gpu_anim_hwnd.is_null() {
-            self.start_gpu_thumb_anim(GpuThumbKind::Tile, &thumb_specs);
+            self.start_gpu_thumb_anim(GpuThumbKind::Tile, self.active_ws, &thumb_specs);
         } else {
             self.animating = false;
         }
@@ -2181,12 +2209,14 @@ impl WmEngine {
                 }
             }
         }
+        self.anim.cancel_windows();
+        self.gpu_anim_settled = false;
         if !self.gpu_anim_hwnd.is_null() {
             unsafe { let _ = ShowWindow(self.gpu_anim_hwnd, SW_HIDE); }
         }
     }
 
-    fn start_gpu_thumb_anim(&mut self, kind: GpuThumbKind, specs: &[(isize, Rect, Rect)]) {
+    fn start_gpu_thumb_anim(&mut self, kind: GpuThumbKind, ws_idx: usize, specs: &[(isize, Rect, Rect)]) {
         self.clear_gpu_thumbs();
         if self.gpu_anim_hwnd.is_null() || specs.is_empty() {
             self.animating = false;
@@ -2200,6 +2230,7 @@ impl WmEngine {
             GpuThumbKind::WsSwitch => (WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS, 255u8),
             GpuThumbKind::Tile => (TILE_ANIM_DELAY_MS, TILE_ANIM_DUR_MS, 225u8),
         };
+        let now_inst = std::time::Instant::now();
         let mut created: Vec<GpuThumbItem> = Vec::with_capacity(specs.len().min(8));
         for &(hi, from, to) in specs.iter().take(8) {
             let src = hi as Hwnd;
@@ -2207,27 +2238,35 @@ impl WmEngine {
             let mut thumb: Handle = null_mut();
             let hr = unsafe { DwmRegisterThumbnail(self.gpu_anim_hwnd, src, &mut thumb) };
             if hr == 0 && !thumb.is_null() {
-                let props = DwmThumbnailProperties {
-                    dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-                    rc_destination: Rect {
-                        left: from.left - m.left,
-                        top: from.top - m.top,
-                        right: from.right - m.left,
-                        bottom: from.bottom - m.top,
-                    },
-                    rc_source: Rect::default(),
-                    opacity: start_op,
-                    f_visible: 1,
-                    f_source_client_area_only: 0,
-                };
-                unsafe { let _ = DwmUpdateThumbnailProperties(thumb, &props); }
+                let anim_id = self.ensure_anim_id(hi, ws_idx, from, now_inst);
+                self.anim.set_window_workspace(anim_id, ws_idx);
+                match kind {
+                    GpuThumbKind::WsSwitch => {
+                        // Outgoing WS windows stay fixed locally while `ws_idx` slides/fades them.
+                        self.anim.snap_window_silent(anim_id, AnimRect::from(from), 1.0);
+                    }
+                    GpuThumbKind::Tile => {
+                        let dur_s = (dur_ms / 1000.0) as f32;
+                        self.anim.set_window_move_from(anim_id, AnimRect::from(from), AnimRect::from(to), dur_s, BezierCurve::HYPR_SNAPPY, now_inst);
+                        self.anim.set_window_opacity_from(anim_id, 1.0, 0.0, dur_s, BezierCurve::HYPR_SNAPPY, now_inst);
+                    }
+                }
                 let dest = Rect {
                     left: from.left - m.left,
                     top: from.top - m.top,
                     right: from.right - m.left,
                     bottom: from.bottom - m.top,
                 };
-                created.push(GpuThumbItem { thumb, from, to, start_opacity: start_op, last_rect: dest, last_op: start_op });
+                let props = DwmThumbnailProperties {
+                    dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                    rc_destination: dest,
+                    rc_source: Rect::default(),
+                    opacity: start_op,
+                    f_visible: 1,
+                    f_source_client_area_only: 0,
+                };
+                unsafe { let _ = DwmUpdateThumbnailProperties(thumb, &props); }
+                created.push(GpuThumbItem { thumb, anim_id, start_opacity: start_op, last_rect: dest, last_op: start_op });
             }
         }
         if created.is_empty() {
@@ -2239,6 +2278,7 @@ impl WmEngine {
         self.gpu_anim_delay_ms = delay_ms;
         self.gpu_anim_dur_ms = dur_ms;
         self.gpu_anim_start_ms = qpc_now_ms();
+        self.gpu_anim_settled = false;
         self.animating = true;
         unsafe {
             // Keep overlay above normal app windows and strictly below bar/dock/border (TOPMOST).
@@ -2321,9 +2361,13 @@ impl WmEngine {
             self.cancel_all_morphs();
         }
 
-        // Pure GPU-composited DWM thumbnail animation tick (0 cross-process SetWindowPos calls!).
-        // Never gate on `self.animating` so an interrupted animation can NEVER leave a ghost
-        // thumbnail stranded on CaelestiaGpuAnimWnd underneath translucent windows.
+        // Pure GPU-composited DWM thumbnail animation tick driven by zero-alloc
+        // `AnimationEngine` (0 cross-process SetWindowPos calls, exact damage dedup).
+        let now_inst = std::time::Instant::now();
+        let mi = primary_monitor_info();
+        let m = mi.rc_monitor;
+        let mon_anim = AnimRect::from(m);
+
         if !self.gpu_thumbs.is_empty() {
             let elapsed = now - self.gpu_anim_start_ms;
             if !self.animating {
@@ -2331,37 +2375,41 @@ impl WmEngine {
             } else {
                 match delayed_gpu_progress(elapsed, self.gpu_anim_delay_ms, self.gpu_anim_dur_ms) {
                     None => {
-                        // Silent Windows-style settle delay before frame 1 moves (0% CPU).
+                        // Silent settle delay before frame 1 moves (0% CPU).
                         need_more = true;
                     }
                     Some(p) if p >= 1.0 => {
+                        let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
                         self.clear_gpu_thumbs();
                         self.animating = false;
+                        if self.anim.has_active() {
+                            need_more = true;
+                        }
                     }
-                    Some(p) => {
-                        // Signature Caelestia Material 3 emphasized decel (fast launch, silky glide, zero bounce).
-                        let e = ease_m3_emphasized(p);
-                        let op_e = ease_out_cubic((p * 1.15).clamp(0.0, 1.0));
-                        let mi = primary_monitor_info();
-                        let m = mi.rc_monitor;
+                    Some(_) => {
+                        if !self.gpu_anim_settled {
+                            self.gpu_anim_settled = true;
+                            self.anim.reset_clock(now_inst);
+                        }
+                        let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
+                        let is_ws = self.gpu_anim_kind == GpuThumbKind::WsSwitch;
+                        let mut any_visible_thumb = false;
                         for item in &mut self.gpu_thumbs {
-                            let l0 = lerp_i32(item.from.left, item.to.left, e);
-                            let t0 = lerp_i32(item.from.top, item.to.top, e);
-                            let r0 = lerp_i32(item.from.right, item.to.right, e);
-                            let b0 = lerp_i32(item.from.bottom, item.to.bottom, e);
-                            // Subtle Hyprland-style depth shrink (1.0 -> 0.965) on outgoing WS thumbnails.
-                            let (l, t, r, b) = if self.gpu_anim_kind == GpuThumbKind::WsSwitch {
-                                let w = (r0 - l0) as f32;
-                                let h = (b0 - t0) as f32;
-                                let ix = (w * 0.0175 * e).round() as i32;
-                                let iy = (h * 0.0175 * e).round() as i32;
-                                (l0 + ix - m.left, t0 + iy - m.top, r0 - ix - m.left, b0 - iy - m.top)
+                            let Some(vis) = self.anim.window_visual(item.anim_id) else { continue };
+                            let sr = vis.screen_rect.to_snapped_physical(1.0);
+                            let (l, t, r, b) = if is_ws {
+                                let e_shrink = (1.0 - vis.opacity).clamp(0.0, 1.0);
+                                let w = (sr.right - sr.left) as f32;
+                                let h = (sr.bottom - sr.top) as f32;
+                                let ix = (w * 0.0175 * e_shrink).round() as i32;
+                                let iy = (h * 0.0175 * e_shrink).round() as i32;
+                                (sr.left + ix - m.left, sr.top + iy - m.top, sr.right - ix - m.left, sr.bottom - iy - m.top)
                             } else {
-                                (l0 - m.left, t0 - m.top, r0 - m.left, b0 - m.top)
+                                (sr.left - m.left, sr.top - m.top, sr.right - m.left, sr.bottom - m.top)
                             };
-                            let op = ((item.start_opacity as f32) * (1.0 - op_e)).round().clamp(0.0, 255.0) as u8;
-                            let cur_r = Rect { left: l, top: t, right: r, bottom: b };
-                            // Skip redundant DWM IPC calls when quantized rect & opacity haven't changed.
+                            let op = ((item.start_opacity as f32) * vis.opacity).round().clamp(0.0, 255.0) as u8;
+                            if op > 2 { any_visible_thumb = true; }
+                            let cur_r = Rect { left: l, top: t, right: r.max(l), bottom: b.max(t) };
                             if cur_r != item.last_rect || op != item.last_op {
                                 item.last_rect = cur_r;
                                 item.last_op = op;
@@ -2376,9 +2424,20 @@ impl WmEngine {
                                 unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
                             }
                         }
-                        need_more = true;
+                        if !self.anim.has_active() && !any_visible_thumb {
+                            self.clear_gpu_thumbs();
+                            self.animating = false;
+                        } else {
+                            need_more = true;
+                        }
                     }
                 }
+            }
+        } else if self.anim.has_active() {
+            // Drain any rapid-burst workspace offsets cleanly to idle (0% CPU).
+            let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
+            if self.anim.has_active() {
+                need_more = true;
             }
         }
 
@@ -2392,8 +2451,9 @@ impl WmEngine {
             } else {
                 ((now - self.anim_start_ms) / dur).clamp(0.0, 1.0) as f32
             };
-            let e = ease_out_quint(p);
-            let mut batch = Vec::with_capacity(self.anim_list.len() + 1);
+            let e = BezierCurve::HYPR_SNAPPY.sample(p);
+            let mut batch = std::mem::take(&mut self.anim_batch);
+            batch.clear();
             let mut tracked_border: Option<Rect> = None;
 
             for item in &self.anim_list {
@@ -2530,6 +2590,8 @@ impl WmEngine {
                 }
                 now = t_c1;
             }
+            batch.clear();
+            self.anim_batch = batch;
             self.anim_step_idx += 1;
             if tracked_border.is_some() && !self.border_hwnd.is_null() && !self.suppressed_hide {
                 unsafe {
@@ -2575,27 +2637,32 @@ impl WmEngine {
                     }
                     WM_SELF_MOVING.store(false, Ordering::Relaxed);
                 }
-                let done: Vec<(isize, Rect, bool)> = self.anim_list.iter().map(|i| (i.hwnd, i.to, i.size_applied)).collect();
-                for (hi, r, was_pure_slide) in &done {
-                    if !*was_pure_slide {
+                let mut done = std::mem::take(&mut self.anim_verify_buf);
+                done.clear();
+                for i in &self.anim_list {
+                    done.push((i.hwnd, i.to, i.size_applied));
+                }
+                for &(hi, r, was_pure_slide) in &done {
+                    if !was_pure_slide {
                         unsafe {
-                            let h = *hi as Hwnd;
+                            let h = hi as Hwnd;
                             let _ = PostMessageW(h, WM_EXITSIZEMOVE, 0, 0);
                         }
                     }
-                    let _ = self.refresh_shadow_pad(*hi as Hwnd);
-                    if self.record_actual_min_size(*hi, *r) { learned_min = true; }
+                    let _ = self.refresh_shadow_pad(hi as Hwnd);
+                    if self.record_actual_min_size(hi, r) { learned_min = true; }
                 }
+                done.clear();
                 self.anim_list.clear();
                 self.last_anim_rects.clear();
                 self.animating = false;
                 // Re-verify ALL visible tiled leaves against last_rects (catches Gecko/Electron async self-resize or dropped SWP during concurrent launch).
-                let mut verify_fix: Vec<(isize, Rect, bool)> = Vec::new();
-                let mut verify_leaves = Vec::new();
+                let mut verify_leaves = std::mem::take(&mut self.anim_verify_leaves);
+                verify_leaves.clear();
                 if let Some(ref t) = self.workspaces[self.active_ws].tree {
                     t.collect_leaves(&mut verify_leaves);
                 }
-                for hi in verify_leaves {
+                for &hi in &verify_leaves {
                     if let Some(exp) = self.last_rects.get(&hi).copied() {
                         let mut os_r = Rect::default();
                         if unsafe { IsWindow(hi as Hwnd) != 0 && IsWindowVisible(hi as Hwnd) != 0 && IsZoomed(hi as Hwnd) == 0 && GetWindowRect(hi as Hwnd, &mut os_r) != 0 } {
@@ -2604,18 +2671,22 @@ impl WmEngine {
                                 || ((os_r.right - os_r.left) - (exp.right - exp.left)).abs() > 2
                                 || ((os_r.bottom - os_r.top) - (exp.bottom - exp.top)).abs() > 2
                             {
-                                verify_fix.push((hi, exp, false));
+                                done.push((hi, exp, false));
                             }
                         }
                     }
                 }
-                if !verify_fix.is_empty() {
-                    self.commit_window_rects_mode(&verify_fix, false);
-                    for &(hi, req, _) in &verify_fix {
+                if !done.is_empty() {
+                    self.commit_window_rects_mode(&done, false);
+                    for &(hi, req, _) in &done {
                         let _ = self.refresh_shadow_pad(hi as Hwnd);
                         if self.record_actual_min_size(hi, req) { learned_min = true; }
                     }
                 }
+                done.clear();
+                self.anim_verify_buf = done;
+                verify_leaves.clear();
+                self.anim_verify_leaves = verify_leaves;
                 if learned_min {
                     let dl = if !self.suppressed_hide && cfg.position != BarPos::Left { 46 } else { 0 };
                     self.apply_layout(cfg, dl, false);
@@ -2697,13 +2768,12 @@ impl WmEngine {
             }
         } else if self.border_anim.active {
             let bp = ((now - self.border_anim.start_ms) / anim_ms().max(1.0)).clamp(0.0, 1.0) as f32;
-            let be = ease_out_expo(bp);
-            let r = Rect {
-                left: lerp_i32(self.border_anim.from.left, self.border_anim.to.left, be),
-                top: lerp_i32(self.border_anim.from.top, self.border_anim.to.top, be),
-                right: lerp_i32(self.border_anim.from.right, self.border_anim.to.right, be),
-                bottom: lerp_i32(self.border_anim.from.bottom, self.border_anim.to.bottom, be),
-            };
+            let be = BezierCurve::HYPR_SNAPPY.sample(bp);
+            let r = crate::animation::Lerp::lerp(
+                AnimRect::from(self.border_anim.from),
+                AnimRect::from(self.border_anim.to),
+                be,
+            ).to_snapped_physical(1.0);
             self.border_anim.cur = r;
             self.place_border_fast(pal, r);
             if bp >= 1.0 {
@@ -3169,8 +3239,11 @@ impl WmEngine {
                 }
                 self.update_border_target(cfg, false);
                 self.enforce_z_order();
+                let now_inst = std::time::Instant::now();
+                self.anim.config.enabled = cfg.enable_animations;
+                self.anim.switch_workspace(wi, Vec2::new((dir as f32).abs() * 84.0, 0.0), now_inst);
                 if !outgoing_specs.is_empty() {
-                    self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, &outgoing_specs);
+                    self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, old_ws, &outgoing_specs);
                 }
             }
             WmAction::CycleWs(delta) => {
@@ -3385,6 +3458,7 @@ impl WmEngine {
             WmAction::Retile => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 self.workspaces[self.active_ws].monocle = false;
+                self.anim.cancel_windows();
                 self.last_rects.clear();
                 self.scan_and_reconcile(cfg, dock_reserve_left, true);
             }
