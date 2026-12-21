@@ -31,7 +31,8 @@ use bar_ui::{render_bar_gpu, BarRenderState, HitPill, PillKind};
 use dock_ui::{drawer_target_height, hit_test_dock, rail_target_height, render_dock_gpu, render_osd_gpu, render_switcher_gpu, DOCK_MARGIN_LEFT, DRAWER_W, RAIL_W};
 use gpu::{desktop_surface_sig, draw_wallpaper_transition, init_gpu, shutdown_gpu, GpuBmp, GpuSurface, IconCache};
 use hooks::{
-    disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
+    clear_alt_tab_active, disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, should_allow_alttab_switcher,
+    spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
     ACT_BRIGHT_DOWN, ACT_BRIGHT_UP, ACT_CLOSE, ACT_CYCLE_NEXT, ACT_CYCLE_PREV, ACT_FLIP_H,
     ACT_FLIP_V, ACT_FOCUS_DOWN, ACT_FOCUS_LEFT, ACT_FOCUS_RIGHT, ACT_FOCUS_UP, ACT_FOCUS_WS_BASE,
     ACT_MEDIA_NEXT, ACT_MEDIA_PLAY, ACT_MEDIA_PREV, ACT_MINIMIZE, ACT_MOVE_DOWN, ACT_MOVE_LEFT,
@@ -605,24 +606,45 @@ fn unregister_appbar() {
     }
 }
 
+fn cancel_switcher(c: &mut AppCtx) {
+    disarm_ffm();
+    clear_alt_tab_active();
+    let sw = SWITCHER_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !sw.is_null() {
+        unsafe {
+            let _ = KillTimer(sw, TIMER_SW_ALT_GUARD);
+            let _ = ShowWindow(sw, SW_HIDE);
+        }
+    }
+    c.sw_visible = false;
+    c.sw_animating = false;
+    c.sw_items.clear();
+    SWITCHER_OPEN_FLAG.store(false, Ordering::Relaxed);
+}
+
 fn check_fullscreen_snip(c: &mut AppCtx) {
-    // Keep bar & dock hidden while Switcher overlays a fullscreen window so the
-    // bar/dock never pop in or linger ~1s during fullscreen-to-fullscreen switches.
+    // Disable/cancel Switcher while fullscreen (e.g. YouTube) so Alt+Tab never
+    // bugs out or overlays fullscreen video.
     let manual_fs = c.wm.fullscreen_state.as_ref().is_some_and(|fs| fs.ws_idx == c.wm.active_ws);
     let fs = if manual_fs {
-        true
-    } else if SWITCHER_OPEN_FLAG.load(Ordering::Relaxed) && c.suppressed_hide {
         true
     } else {
         is_fullscreen_or_snip_active()
     };
-    if c.suppressed_hide == fs { return; }
+    if c.suppressed_hide == fs {
+        SUPPRESSED_HIDE_FLAG.store(fs, Ordering::Relaxed);
+        return;
+    }
     c.suppressed_hide = fs;
     c.wm.suppressed_hide = fs;
+    SUPPRESSED_HIDE_FLAG.store(fs, Ordering::Relaxed);
     let bar = BAR_HWND.load(Ordering::Relaxed) as Hwnd;
     let dock = DOCK_HWND.load(Ordering::Relaxed) as Hwnd;
     let border = BORDER_HWND.load(Ordering::Relaxed) as Hwnd;
-    if fs { close_popup(); }
+    if fs {
+        close_popup();
+        cancel_switcher(c);
+    }
     unsafe {
         let cmd = if fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
         if !bar.is_null() { let _ = ShowWindow(bar, cmd); }
@@ -2408,6 +2430,11 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_ALTTAB_STEP => {
+            check_fullscreen_snip(c);
+            if !should_allow_alttab_switcher(c.suppressed_hide, is_fullscreen_or_snip_active()) {
+                cancel_switcher(c);
+                return 0;
+            }
             let items = c.wm.collect_dock_apps(true);
             let forward = w_param != 0;
             let was_vis = c.sw_visible;
@@ -2454,28 +2481,24 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => {
-            disarm_ffm();
-            let sw = SWITCHER_HWND.load(Ordering::Relaxed) as Hwnd;
-            if !sw.is_null() {
-                let _ = KillTimer(sw, TIMER_SW_ALT_GUARD);
-                let _ = ShowWindow(sw, SW_HIDE);
-            }
-            c.sw_visible = false;
-            c.sw_animating = false;
-            SWITCHER_OPEN_FLAG.store(false, Ordering::Relaxed);
-            if msg == WM_APP_ALTTAB_COMMIT {
-                if let Some(app) = c.sw_items.get(c.sw_sel).cloned() {
-                    let old_ws = c.wm.active_ws;
-                    let cfg = c.cfg.clone();
-                    let dl = dock_reserve_left(c);
-                    c.wm.focus_or_switch_to(app.hwnd, &cfg, dl);
-                    sync_ws_pill_anim(c, old_ws);
-                    c.dock_apps = c.wm.collect_dock_apps(false);
-                    check_fullscreen_snip(c);
-                    if !c.suppressed_hide {
-                        render_bar();
-                        render_dock();
-                    }
+            let was_vis = c.sw_visible;
+            let sel_app = if msg == WM_APP_ALTTAB_COMMIT && was_vis && should_allow_alttab_switcher(c.suppressed_hide, is_fullscreen_or_snip_active()) {
+                c.sw_items.get(c.sw_sel).cloned()
+            } else {
+                None
+            };
+            cancel_switcher(c);
+            if let Some(app) = sel_app {
+                let old_ws = c.wm.active_ws;
+                let cfg = c.cfg.clone();
+                let dl = dock_reserve_left(c);
+                c.wm.focus_or_switch_to(app.hwnd, &cfg, dl);
+                sync_ws_pill_anim(c, old_ws);
+                c.dock_apps = c.wm.collect_dock_apps(false);
+                check_fullscreen_snip(c);
+                if !c.suppressed_hide {
+                    render_bar();
+                    render_dock();
                 }
             }
             refresh_hires_timer(c);
@@ -4335,8 +4358,16 @@ fn main() {
         c.dock_cur_h = rail_target_height(c.dock_apps.len());
         c.dock_target_h = c.dock_cur_h;
 
-        let _ = ShowWindow(h_bar, SW_SHOWNOACTIVATE);
-        render_bar();
+        let init_fs = is_fullscreen_or_snip_active();
+        c.suppressed_hide = init_fs;
+        c.wm.suppressed_hide = init_fs;
+        SUPPRESSED_HIDE_FLAG.store(init_fs, Ordering::Relaxed);
+        if init_fs {
+            let _ = ShowWindow(h_bar, SW_HIDE);
+        } else {
+            let _ = ShowWindow(h_bar, SW_SHOWNOACTIVATE);
+            render_bar();
+        }
         reveal_dock_startup(c);
 
         let _ = SetTimer(h_main, TIMER_FAST_CLOCK, 1000, null_mut());

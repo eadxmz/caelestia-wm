@@ -294,6 +294,7 @@ pub static QPC_FREQ: AtomicIsize = AtomicIsize::new(1);
 pub static DRAWER_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
 pub static SWITCHER_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
 pub static POPUP_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
+pub static SUPPRESSED_HIDE_FLAG: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]

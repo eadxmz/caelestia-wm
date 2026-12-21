@@ -102,6 +102,17 @@ pub fn classify_alt_hotkey(vk: u32, alt: bool, ctrl: bool, shift: bool, win: boo
         AltHotkeyAction::PassThrough
     }
 }
+
+/// Pure guard: block the custom Alt+Tab switcher while true fullscreen or snip
+/// suppression is active so fullscreen video (e.g. YouTube) never bugs out.
+#[inline]
+pub fn should_allow_alttab_switcher(suppressed_hide: bool, is_fullscreen: bool) -> bool {
+    !suppressed_hide && !is_fullscreen
+}
+
+pub fn clear_alt_tab_active() {
+    ALT_TAB_ACTIVE.store(false, Ordering::Relaxed);
+}
 static LAST_MOUSE_X: AtomicIsize = AtomicIsize::new(-9999);
 static LAST_MOUSE_Y: AtomicIsize = AtomicIsize::new(-9999);
 static KB_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -281,10 +292,18 @@ fn dispatch_action(action: KeyAction, vk: u32) {
         KeyAction::ScreenSnip => post_main(WM_APP_WM_ACTION, ACT_SNIP, 0),
         KeyAction::RunDialog => post_main(WM_APP_LAUNCH_RUN, 0, 0),
         KeyAction::AltTabNext => {
+            if !should_allow_alttab_switcher(SUPPRESSED_HIDE_FLAG.load(Ordering::Relaxed), false) {
+                ALT_TAB_ACTIVE.store(false, Ordering::Relaxed);
+                return;
+            }
             ALT_TAB_ACTIVE.store(true, Ordering::Relaxed);
             post_main(WM_APP_ALTTAB_STEP, 1, 0);
         }
         KeyAction::AltTabPrev => {
+            if !should_allow_alttab_switcher(SUPPRESSED_HIDE_FLAG.load(Ordering::Relaxed), false) {
+                ALT_TAB_ACTIVE.store(false, Ordering::Relaxed);
+                return;
+            }
             ALT_TAB_ACTIVE.store(true, Ordering::Relaxed);
             post_main(WM_APP_ALTTAB_STEP, 0, 0);
         }
@@ -758,5 +777,13 @@ mod tests {
         assert_eq!(classify_alt_hotkey(0x0D, true, false, false, false, true), AltHotkeyAction::PassThrough);
         // Win+S (VK_S = 0x53) does not conflict with Alt+Space classifier
         assert_eq!(classify_alt_hotkey(0x53, false, false, false, true, false), AltHotkeyAction::PassThrough);
+    }
+
+    #[test]
+    fn should_allow_alttab_switcher_tests() {
+        assert!(should_allow_alttab_switcher(false, false));
+        assert!(!should_allow_alttab_switcher(true, false));
+        assert!(!should_allow_alttab_switcher(false, true));
+        assert!(!should_allow_alttab_switcher(true, true));
     }
 }
