@@ -91,7 +91,9 @@ pub struct PopupRenderState<'a> {
     pub bt_devs: &'a [BtItem],
     pub bt_nearby: &'a [BtItem],
     pub bt_scanning: bool,
-    pub net_status: &'a str,
+    pub wifi_status: &'a str,
+    pub bt_status: &'a str,
+    pub airplane_status: &'a str,
     pub forget_key: Option<&'a str>,
     pub tray_items: &'a [TrayItem],
     pub cpu_pct: u32,
@@ -123,6 +125,70 @@ pub fn output_picker_header_rects(pw: i32) -> ((f32, f32, f32, f32), (f32, f32, 
     (back, (title_x, 12.0, title_w, 24.0), refresh)
 }
 
+/// Shared vertical layout geometry for Control Center tab 0 so rendering,
+/// hover hit-testing, and slider drag rects stay strictly synchronized with
+/// a dedicated status banner row above `Brightness` (zero overlap).
+#[derive(Copy, Clone, Debug)]
+pub struct CcTab0Layout {
+    pub vol_hdr_y: f32,
+    pub vol_dev_y: f32,
+    pub vol_ctrl_y: f32,
+    pub status_y: f32,
+    pub status_h: f32,
+    pub bright_y: f32,
+    pub bright_slider_y: f32,
+    pub qol_y: f32,
+    pub smtc_y: f32,
+    pub smtc_btn_y: f32,
+    pub stats_y: f32,
+    pub bottom_y: f32,
+    pub popup_h: i32,
+}
+
+pub fn cc_tab0_layout() -> CcTab0Layout {
+    let vol_hdr_y = 184.0;
+    let vol_dev_y = 202.0;
+    let vol_ctrl_y = 222.0;
+    let status_y = 250.0;
+    let status_h = 20.0;
+    let bright_y = 278.0; // dedicated 8px gap below status banner
+    let bright_slider_y = 302.0;
+    let qol_y = 326.0;
+    let smtc_y = 368.0;
+    let smtc_btn_y = 430.0;
+    let stats_y = 474.0;
+    let bottom_y = 518.0;
+    CcTab0Layout {
+        vol_hdr_y,
+        vol_dev_y,
+        vol_ctrl_y,
+        status_y,
+        status_h,
+        bright_y,
+        bright_slider_y,
+        qol_y,
+        smtc_y,
+        smtc_btn_y,
+        stats_y,
+        bottom_y,
+        popup_h: 562,
+    }
+}
+
+/// Clear full action label for Wi-Fi and Bluetooth submenu row hover badges
+/// (never abbreviates to `Disc` / `Conn`).
+pub fn submenu_action_label(connected: bool, hovered: bool, direct_connect: bool, signal: u32, is_bt: bool) -> String {
+    if connected {
+        if hovered { "Disconnect".to_string() } else if is_bt { "On".to_string() } else { format!("{}%", signal) }
+    } else if hovered {
+        if is_bt || direct_connect { "Connect".to_string() } else { "Password".to_string() }
+    } else if is_bt {
+        "Paired".to_string()
+    } else {
+        format!("{}%", signal)
+    }
+}
+
 /// Tight popup height for Output Device Picker (`cc_tab == 1`) so no giant
 /// blank block sits below the last audio device row.
 pub fn output_picker_height(dev_count: usize, bt_mismatch: bool) -> i32 {
@@ -151,18 +217,18 @@ pub fn popup_dimensions_ext(
         PopupKind::Volume => (280, 108),
         PopupKind::Wifi => {
             if wifi_auth {
-                (336, 198)
+                (368, 198)
             } else {
-                (336, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380))
+                (368, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380))
             }
         }
         PopupKind::Bluetooth => {
             let p_rows = bt_len.clamp(1, 6) as i32;
             let nb_rows = bt_nearby_len.min(4) as i32;
             let extra = if nb_rows > 0 { 26 + nb_rows * 34 } else { 0 };
-            (336, (72 + p_rows * 36 + extra + 42).min(468))
+            (368, (72 + p_rows * 36 + extra + 42).min(468))
         }
-        PopupKind::ControlCenter => (390, 580),
+        PopupKind::ControlCenter => (390, cc_tab0_layout().popup_h),
         PopupKind::Power => (340, 224),
         PopupKind::Tray => (288, 60 + tray_len.clamp(1, 10) as i32 * 38),
         PopupKind::Run => (420, 200),
@@ -449,8 +515,8 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             fill_round((pw - 80) as f32, 11.0, 64.0, 24.0, 7.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
             draw_text(10.5, false, Align::Center, fg, (pw - 80) as f32, 11.0, 64.0, 24.0, "Scan");
 
-            let (status, st_col) = if !st.net_status.is_empty() {
-                (st.net_status.to_string(), 0xFFF9_E2AF)
+            let (status, st_col) = if !st.wifi_status.is_empty() {
+                (st.wifi_status.to_string(), 0xFFF9_E2AF)
             } else if !st.wifi_radio_on {
                 ("Wi-Fi radio is off".to_string(), 0xFFF3_8BA8)
             } else if st.wifi_connected {
@@ -494,23 +560,24 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         let ry = 66.0 + (ni as f32) * 34.0;
                         let hov = st.hover == ni as i32;
                         let can_forget = net.saved || net.connected;
-                        let row_w = if can_forget { (pw - 80) as f32 } else { (pw - 24) as f32 };
+                        let row_w = if can_forget { (pw - 84) as f32 } else { (pw - 24) as f32 };
                         if net.connected || hov {
                             fill_round(12.0, ry, row_w, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
                         }
                         draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 18.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
-                        let name_w = if can_forget { (pw - 166) as f32 } else { (pw - 144) as f32 };
+                        let name_w = if can_forget { (pw - 190) as f32 } else { (pw - 134) as f32 };
                         draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, name_w, 30.0, &net.ssid);
-                        let (badge, bcol) = if net.connected {
-                            if hov { ("Disc.".to_string(), 0xFFF3_8BA8) } else { (format!("{}%", net.signal), accent) }
+                        let badge = submenu_action_label(net.connected, hov, net.saved || !net.secured, net.signal, false);
+                        let bcol = if net.connected {
+                            if hov { 0xFFF3_8BA8 } else { accent }
                         } else if hov {
-                            if net.saved || !net.secured { ("Conn".to_string(), 0xFFA6_E3A1) } else { ("Pass".to_string(), accent) }
+                            if net.saved || !net.secured { 0xFFA6_E3A1 } else { accent }
                         } else {
-                            (format!("{}%", net.signal), 0xFFA6_ADC8)
+                            0xFFA6_ADC8
                         };
-                        let badge_x = if can_forget { (pw - 122) as f32 } else { (pw - 102) as f32 };
-                        let badge_w = if can_forget { 50.0 } else { 82.0 };
-                        draw_text(10.0, hov, Align::Right, bcol, badge_x, ry, badge_w, 30.0, &badge);
+                        let badge_x = if can_forget { (pw - 140) as f32 } else { (pw - 94) as f32 };
+                        let badge_w = if can_forget { 68.0 } else { 74.0 };
+                        draw_text(9.8, hov, Align::Right, bcol, badge_x, ry, badge_w, 30.0, &badge);
                         if can_forget {
                             let fkey = format!("wifi:{}", net.ssid);
                             let armed = st.forget_key == Some(fkey.as_str());
@@ -538,8 +605,8 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             fill_round((pw - 94) as f32, 11.0, 78.0, 24.0, 7.0, if st.hover == 91 { accent_soft } else { 0x18FF_FFFF });
             draw_text(10.5, false, Align::Center, fg, (pw - 94) as f32, 11.0, 78.0, 24.0, if st.bt_scanning { "Scanning..." } else { "Scan New" });
 
-            let (status, st_col) = if !st.net_status.is_empty() {
-                (st.net_status.to_string(), 0xFFF9_E2AF)
+            let (status, st_col) = if !st.bt_status.is_empty() {
+                (st.bt_status.to_string(), 0xFFF9_E2AF)
             } else if !st.bt_radio_on {
                 ("Bluetooth radio is off".to_string(), 0xFFF3_8BA8)
             } else {
@@ -564,21 +631,22 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     for (bi, dev) in st.bt_devs.iter().take(6).enumerate() {
                         let ry = 66.0 + (bi as f32) * 36.0;
                         let hov = st.hover == bi as i32;
-                        let row_w = (pw - 80) as f32;
+                        let row_w = (pw - 84) as f32;
                         if dev.connected || hov {
                             fill_round(12.0, ry, row_w, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
                         }
                         draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 18.0, ry, 22.0, 32.0, "\u{E702}");
                         let label = if dev.is_ble { format!("{} [BLE]", dev.name) } else { dev.name.clone() };
-                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 178) as f32, 32.0, &label);
-                        let (badge, bcol) = if dev.connected {
-                            if hov { ("Disc.", 0xFFF3_8BA8) } else { ("On", 0xFFA6_E3A1) }
+                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 192) as f32, 32.0, &label);
+                        let badge = submenu_action_label(dev.connected, hov, true, 0, true);
+                        let bcol = if dev.connected {
+                            if hov { 0xFFF3_8BA8 } else { 0xFFA6_E3A1 }
                         } else if hov {
-                            ("Conn", 0xFFA6_E3A1)
+                            0xFFA6_E3A1
                         } else {
-                            ("Paired", 0xFF8C_92AA)
+                            0xFF8C_92AA
                         };
-                        draw_text(9.5, hov, Align::Right, bcol, (pw - 128) as f32, ry, 54.0, 32.0, badge);
+                        draw_text(9.8, hov, Align::Right, bcol, (pw - 140) as f32, ry, 68.0, 32.0, &badge);
                         let fkey = format!("bt:{}", dev.addr);
                         let armed = st.forget_key == Some(fkey.as_str());
                         let fhov = st.hover == 400 + bi as i32;
@@ -696,6 +764,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             // Volume slider (cc_tab 0) / Output Device Picker (cc_tab 1)
             let sw = (pw - 32) as f32;
             let pwf = pw as f32;
+            let lay = cc_tab0_layout();
             if st.cc_tab == 1 {
                 // Non-overlapping <- Back button, Output Device title, and Refresh button.
                 let (back_r, title_r, ref_r) = output_picker_header_rects(pw);
@@ -729,49 +798,51 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                     }
                 }
             } else {
-                let vy = qt_start_y + 2.0 * (qt_h + 8.0);
-                let def_name = st.output_devices.iter().find(|(_, _, d)| *d).map(|(_, n, _)| n.as_str()).unwrap_or("");
-                let audio_hdr = if def_name.is_empty() {
-                    "Audio Output".to_string()
-                } else {
-                    format!("Audio Output · {}", def_name)
-                };
-                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, vy, (pw - 86) as f32, 18.0, &audio_hdr);
-                draw_text(10.5, true, Align::Right, accent, pwf - 66.0, vy, 50.0, 18.0, &if st.vol_muted { "muted".to_string() } else { format!("{}%", st.vol_pct) });
+                let def_name = st.output_devices
+                    .iter()
+                    .find(|(_, _, d)| *d)
+                    .or_else(|| st.output_devices.first())
+                    .map(|(_, n, _)| n.as_str())
+                    .unwrap_or("No output device");
+                draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, lay.vol_hdr_y, 120.0, 18.0, "Audio Output");
+                draw_text(10.5, true, Align::Right, accent, pwf - 66.0, lay.vol_hdr_y, 50.0, 18.0, &if st.vol_muted { "muted".to_string() } else { format!("{}%", st.vol_pct) });
+                // Dedicated friendly output device name line (auto-elided with ellipsis via DWrite).
+                draw_text(10.5, true, Align::Left, fg, 16.0, lay.vol_dev_y, (pw - 32) as f32, 16.0, def_name);
                 // Clickable volume/mute icon (hover id 109)
                 let mute_hov = st.hover == 109;
-                fill_round(16.0, vy + 18.0, 22.0, 20.0, 6.0, if st.vol_muted { 0x3AF3_8BA8 } else if mute_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                fill_round(16.0, lay.vol_ctrl_y, 22.0, 20.0, 6.0, if st.vol_muted { 0x3AF3_8BA8 } else if mute_hov { 0x2AFF_FFFF } else { 0x18FF_FFFF });
                 let vol_ico = if st.vol_muted { "\u{E74F}" } else if st.vol_pct >= 66 { "\u{E995}" } else if st.vol_pct >= 25 { "\u{E994}" } else { "\u{E993}" };
-                draw_icon(11.5, Align::Center, if st.vol_muted { 0xFFF3_8BA8 } else { fg }, 16.0, vy + 18.0, 22.0, 20.0, vol_ico);
+                draw_icon(11.5, Align::Center, if st.vol_muted { 0xFFF3_8BA8 } else { fg }, 16.0, lay.vol_ctrl_y, 22.0, 20.0, vol_ico);
                 let sl_x = 44.0;
                 let sl_w = (pw - 88) as f32;
-                fill_round(sl_x, vy + 24.0, sl_w, 8.0, 4.0, 0x30FF_FFFF);
+                fill_round(sl_x, lay.vol_ctrl_y + 6.0, sl_w, 8.0, 4.0, 0x30FF_FFFF);
                 let vw = (sl_w * (st.vol_pct as f32 / 100.0)).max(6.0);
-                fill_round(sl_x, vy + 24.0, vw, 8.0, 4.0, if st.vol_muted { 0xFFF3_8BA8 } else { accent });
-                fill_circle(sl_x + vw, vy + 28.0, 7.0, fg);
+                fill_round(sl_x, lay.vol_ctrl_y + 6.0, vw, 8.0, 4.0, if st.vol_muted { 0xFFF3_8BA8 } else { accent });
+                fill_circle(sl_x + vw, lay.vol_ctrl_y + 10.0, 7.0, fg);
                 let vol_chevron = "\u{E72A}";
-                fill_round(pwf - 36.0, vy + 18.0, 20.0, 20.0, 10.0, if st.hover == 100 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
-                draw_icon(10.5, Align::Center, fg, pwf - 36.0, vy + 18.0, 20.0, 20.0, vol_chevron);
-                if !st.net_status.is_empty() {
+                fill_round(pwf - 36.0, lay.vol_ctrl_y, 20.0, 20.0, 10.0, if st.hover == 100 { 0x2AFF_FFFF } else { 0x18FF_FFFF });
+                draw_icon(10.5, Align::Center, fg, pwf - 36.0, lay.vol_ctrl_y, 20.0, 20.0, vol_chevron);
+                // Dedicated Airplane / radio status row with vertical gap above Brightness.
+                if !st.airplane_status.is_empty() {
                     let sh = st.hover == 125;
-                    fill_round(16.0, vy + 45.0, (pw - 32) as f32, 18.0, 5.0, if sh { 0x33F9_E2AF } else { 0x0000_0000 });
-                    draw_text(10.0, sh, Align::Left, 0xFFF9_E2AF, 18.0, vy + 45.0, (pw - 36) as f32, 18.0, st.net_status);
+                    fill_round(16.0, lay.status_y, (pw - 32) as f32, lay.status_h, 6.0, if sh { 0x3AF9_E2AF } else { 0x1CF9_E2AF });
+                    draw_text(9.8, sh, Align::Left, 0xFFF9_E2AF, 22.0, lay.status_y, (pw - 44) as f32, lay.status_h, st.airplane_status);
                 }
             }
 
             // Brightness slider (cc_tab 0)
             if st.cc_tab == 0 {
-                let by = qt_start_y + 2.0 * (qt_h + 8.0) + 56.0;
+                let by = lay.bright_y;
                 let br = st.bright_pct.unwrap_or(100);
                 draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 16.0, by, 120.0, 18.0, "Brightness");
                 draw_text(10.5, true, Align::Right, tert, pwf - 66.0, by, 50.0, 18.0, &format!("{}%", br));
-                fill_round(16.0, by + 24.0, sw, 8.0, 4.0, 0x30FF_FFFF);
+                fill_round(16.0, lay.bright_slider_y, sw, 8.0, 4.0, 0x30FF_FFFF);
                 let bw_f = (sw * (br as f32 / 100.0)).max(6.0);
-                fill_round(16.0, by + 24.0, bw_f, 8.0, 4.0, tert);
-                fill_circle(16.0 + bw_f, by + 28.0, 7.0, fg);
+                fill_round(16.0, lay.bright_slider_y, bw_f, 8.0, 4.0, tert);
+                fill_circle(16.0 + bw_f, lay.bright_slider_y + 4.0, 7.0, fg);
             }
 
-            let qol_y = qt_start_y + 2.0 * (qt_h + 8.0) + 120.0;
+            let qol_y = lay.qol_y;
             // QoL chips row (1x4, no duplicates with the 2x4 toggle grid) — hidden on picker tab
             if st.cc_tab == 0 {
                 let qol_w = ((pw - 44) as f32) / 4.0;
@@ -793,7 +864,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
 
             // SMTC Media Card (cc_tab 0)
-            let smtc_y = qol_y + 44.0;
+            let smtc_y = lay.smtc_y;
             if st.cc_tab == 0 {
                 fill_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x18FF_FFFF);
                 stroke_round(16.0, smtc_y, (pw - 32) as f32, 96.0, 12.0, 0x26FF_FFFF, 0.8);
@@ -817,7 +888,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 draw_text(10.5, false, Align::Left, 0xFFA6_ADC8, 90.0, smtc_y + 42.0, (pw - 130) as f32, 18.0, martist);
 
                 let play_ico = if st.media.playing { "\u{E769}" } else { "\u{E768}" };
-                let smtc_btn_y = smtc_y + 62.0;
+                let smtc_btn_y = lay.smtc_btn_y;
                 for (mi, ico) in ["\u{E892}", play_ico, "\u{E893}"].iter().enumerate() {
                     let bx = 90.0 + (mi as f32) * 38.0;
                     let hov = st.hover == (220 + mi as i32);
@@ -828,7 +899,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
 
             // Stats row (CPU, RAM, Battery) — tab 0 only (keeps tab 1 compact).
             if st.cc_tab == 0 {
-                let stats_y = smtc_y + 106.0;
+                let stats_y = lay.stats_y;
                 let sw3 = ((pw - 48) as f32) / 3.0;
                 let cpu = st.cpu_pct;
                 let ram = st.ram_pct;
@@ -848,7 +919,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                 }
 
                 // Bottom row: quick actions — tab 0 only.
-                let bottom_y = stats_y + 46.0;
+                let bottom_y = lay.bottom_y;
                 let qb_w = ((pw - 48) as f32) / 3.0;
                 for (qi, (ico, lbl, hov_base)) in [
                     ("\u{EC50}", "Files", 310),
@@ -957,7 +1028,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{output_picker_header_rects, output_picker_height};
+    use super::{cc_tab0_layout, output_picker_header_rects, output_picker_height, submenu_action_label};
 
     #[test]
     fn output_picker_header_and_height_tests() {
@@ -972,5 +1043,19 @@ mod tests {
         assert!(h2 < 200, "expected tight height for 2 devices, got {}", h2);
         assert!(h2_bt > h2, "BT mismatch banner should add vertical room");
         assert!(output_picker_height(0, false) >= 112);
+
+        // Control Center tab 0 status row sits strictly above Brightness with vertical gap.
+        let lay = cc_tab0_layout();
+        assert!(lay.vol_dev_y >= lay.vol_hdr_y + 16.0);
+        assert!(lay.vol_ctrl_y >= lay.vol_dev_y + 16.0);
+        assert!(lay.status_y >= lay.vol_ctrl_y + 24.0);
+        assert!(lay.status_y + lay.status_h + 6.0 <= lay.bright_y);
+        assert!(lay.bottom_y + 32.0 <= lay.popup_h as f32);
+
+        // Hover labels are full words, never abbreviated to Disc / Conn.
+        assert_eq!(submenu_action_label(true, true, true, 99, false), "Disconnect");
+        assert_eq!(submenu_action_label(false, true, true, 0, true), "Connect");
+        assert_eq!(submenu_action_label(true, false, true, 88, false), "88%");
+        assert_eq!(submenu_action_label(false, false, true, 0, true), "Paired");
     }
 }

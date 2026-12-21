@@ -508,6 +508,23 @@ pub struct BorderTarget {
     pub rect: Rect,    // outer border rect (with offset, clipped from bar/dock edges)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullscreenState {
+    pub hwnd: isize,
+    pub ws_idx: usize,
+    pub was_floating: bool,
+    pub prev_rect: Rect,
+    pub prev_style: u32,
+    pub prev_ex_style: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchSnapshot {
+    pub active_ws: usize,
+    pub title: String,
+    pub mode: String,
+}
+
 pub struct ActiveMorph {
     pub hwnd: isize,
     pub from_er: Rect,
@@ -537,7 +554,10 @@ pub struct WmEngine {
     pub shadow_pad: HashMap<isize, Rect>,
     pub min_sizes: HashMap<isize, (i32, i32)>,
     pub hidden_by_ws: HashSet<isize>,
+    pub cloaked_by_us: HashSet<isize>,
     pub monocle_parked: HashSet<isize>,
+    pub fullscreen_state: Option<FullscreenState>,
+    pub last_ws_switch_ms: f64,
     pub uipi_blocked: HashSet<isize>,
     pub fixed_sizes: HashMap<isize, (i32, i32)>,
     pub auto_floated: HashSet<isize>,
@@ -595,7 +615,10 @@ impl WmEngine {
             shadow_pad: HashMap::new(),
             min_sizes: HashMap::new(),
             hidden_by_ws: HashSet::new(),
+            cloaked_by_us: HashSet::new(),
             monocle_parked: HashSet::new(),
+            fullscreen_state: None,
+            last_ws_switch_ms: 0.0,
             uipi_blocked: HashSet::new(),
             fixed_sizes: HashMap::new(),
             auto_floated: HashSet::new(),
@@ -691,7 +714,10 @@ impl WmEngine {
             }
             let hi = hwnd as isize;
             let saved_ws = get_ws_prop(hwnd);
-            let ws_hidden = self.hidden_by_ws.contains(&hi) || self.monocle_parked.contains(&hi) || self.morph_cloaked.contains(&hi);
+            let ws_hidden = self.hidden_by_ws.contains(&hi)
+                || self.cloaked_by_us.contains(&hi)
+                || self.monocle_parked.contains(&hi)
+                || self.morph_cloaked.contains(&hi);
             if !ws_hidden && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0) {
                 // Never force-re-show hidden-to-tray frames (Metrolist, Cloudflare WARP, dialogs):
                 // clear CaelestiaWs property cleanly if non-iconic so sibling panes immediately extend!
@@ -854,6 +880,11 @@ impl WmEngine {
     pub fn ensure_chrome_if_stripped(&self, hwnd: Hwnd) {
         let hi = hwnd as isize;
         if self.known_titlebar_stripped.get(&hi).copied() != Some(true) || self.uipi_blocked.contains(&hi) {
+            return;
+        }
+        // Skip redundant non-client SWP_FRAMECHANGED invalidations during rapid WS switches
+        // (eliminates brief white horizontal strip flash on stripped terminals).
+        if self.last_ws_switch_ms > 0.0 && (qpc_now_ms() - self.last_ws_switch_ms) < 250.0 {
             return;
         }
         unsafe {
@@ -1203,14 +1234,15 @@ impl WmEngine {
             None
         };
 
-        // Batch incoming target-workspace windows FIRST (show + move together),
-        // then park outgoing windows together WITHOUT SWP_ASYNCWINDOWPOS inside
-        // DeferWindowPos (Win32 silently drops cross-thread async DeferWindowPos
-        // batches!). Fall back cleanly to individual SetWindowPos calls if any
-        // DeferWindowPos / EndDeferWindowPos fails.
-        let mut to_park: Vec<(Hwnd, i32, i32)> = Vec::new();
-        let mut to_show: Vec<Hwnd> = Vec::new();
-        let mut tracked_set: HashSet<isize> = HashSet::new();
+        // Deterministic TWO-PHASE cloak ordering (zero EnumWindows in hot path):
+        //   Phase 1: CLOAK/HIDE ALL outgoing windows (`ws != active_ws` or monocle/tab-parked) FIRST
+        //            via DWMWA_CLOAK=1 (checking HRESULT; falling back to offscreen parking only if
+        //            DWMWA_CLOAK fails). Guarantees UWP `ApplicationFrameWindow` (Settings) never
+        //            bleeds through translucent Alacritty terminals on WS 1.
+        //   Phase 2: UNCLOAK/SHOW ALL target windows (`ws == active_ws`) SECOND.
+        // Skips DwmSetWindowAttribute calls whenever a window's cloak state hasn't changed.
+        let mut to_cloak: Vec<(Hwnd, isize, usize)> = Vec::new();
+        let mut to_show: Vec<(Hwnd, isize)> = Vec::new();
 
         for wi in 0..WS_COUNT {
             let ws_inactive = wi != self.active_ws;
@@ -1221,107 +1253,81 @@ impl WmEngine {
             ws_hwnds.extend_from_slice(&self.workspaces[wi].floating);
             ws_hwnds.extend_from_slice(&self.workspaces[wi].tab_parked);
             for hi in ws_hwnds {
-                tracked_set.insert(hi);
                 let h = hi as Hwnd;
                 if unsafe { IsWindow(h) == 0 } {
                     self.hidden_by_ws.remove(&hi);
+                    self.cloaked_by_us.remove(&hi);
                     self.monocle_parked.remove(&hi);
                     continue;
                 }
-                set_ws_prop(h, wi);
                 if self.uipi_blocked.contains(&hi) {
                     continue;
                 }
                 let is_tab_parked = self.workspaces[wi].tab_parked.contains(&hi);
                 let park_on_active = !ws_inactive && ((monocle_focus.is_some() && monocle_focus != Some(hi)) || is_tab_parked);
                 if should_cloak_for_ws(wi, self.active_ws, park_on_active) {
-                    let park_x = vright + 2200 + (wi as i32) * 1800;
                     if ws_inactive { self.hidden_by_ws.insert(hi); } else { self.hidden_by_ws.remove(&hi); }
                     if park_on_active { self.monocle_parked.insert(hi); } else { self.monocle_parked.remove(&hi); }
-                    let mut wr = Rect::default();
-                    if unsafe { GetWindowRect(h, &mut wr) != 0 && wr.left < vright + 500 } {
-                        to_park.push((h, park_x, wr.top.clamp(40, 220)));
-                    }
+                    to_cloak.push((h, hi, wi));
                 } else {
                     let was_parked = self.hidden_by_ws.remove(&hi) | self.monocle_parked.remove(&hi);
                     if was_parked {
                         self.unhide_grace_until.insert(hi, qpc_now_ms() + 900.0);
                     }
-                    unsafe {
-                        if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
-                            to_show.push(h);
-                        }
+                    to_show.push((h, hi));
+                }
+            }
+        }
+
+        // Phase 1: Cloak all outgoing windows FIRST.
+        let mut fallback_park: Vec<(Hwnd, i32, i32)> = Vec::new();
+        for (h, hi, wi) in to_cloak {
+            let already_cloaked = self.cloaked_by_us.contains(&hi);
+            if already_cloaked && is_window_cloaked(h) {
+                continue;
+            }
+            if set_window_cloaked(h, true) && is_window_cloaked(h) {
+                self.cloaked_by_us.insert(hi);
+            } else {
+                // Fallback for non-cloakable/legacy windows: park offscreen.
+                let mut wr = Rect::default();
+                if unsafe { GetWindowRect(h, &mut wr) != 0 && wr.left < vright + 500 } {
+                    let park_x = vright + 2200 + (wi as i32) * 1800;
+                    fallback_park.push((h, park_x, wr.top.clamp(40, 220)));
+                }
+            }
+        }
+        if !fallback_park.is_empty() {
+            unsafe {
+                let mut batch_ok = false;
+                let hdwp = BeginDeferWindowPos(fallback_park.len() as i32);
+                if !hdwp.is_null() {
+                    let mut cur = hdwp;
+                    let mut ok = true;
+                    for &(h, px, py) in &fallback_park {
+                        let next = DeferWindowPos(cur, h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        if next.is_null() { ok = false; break; }
+                        cur = next;
+                    }
+                    if ok && EndDeferWindowPos(cur) != 0 { batch_ok = true; }
+                }
+                if !batch_ok {
+                    for &(h, px, py) in &fallback_park {
+                        let _ = SetWindowPos(h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                 }
             }
         }
-        // Also park any untracked top-level window (e.g. a fullscreen YouTube
-        // Zen window) that already carries a CaelestiaWs property != active_ws,
-        // so it can never linger visible across empty workspaces or behind agy.
-        unsafe {
-            struct ExtraCtx<'a> {
-                active_ws: usize,
-                vright: i32,
-                tracked: &'a HashSet<isize>,
-                to_park: &'a mut Vec<(Hwnd, i32, i32)>,
-                to_show: &'a mut Vec<Hwnd>,
-            }
-            unsafe extern "system" fn cb(h: Hwnd, lp: Lparam) -> Bool {
-                let ctx = &mut *(lp as *mut ExtraCtx<'_>);
-                let hi = h as isize;
-                if ctx.tracked.contains(&hi) || is_caelestia_own_hwnd(h) || IsWindow(h) == 0 {
-                    return 1;
-                }
-                if let Some(wi) = get_ws_prop(h) {
-                    if wi != ctx.active_ws {
-                        let mut wr = Rect::default();
-                        if GetWindowRect(h, &mut wr) != 0 && wr.left < ctx.vright + 500 {
-                            ctx.to_park.push((h, ctx.vright + 2200 + (wi as i32) * 1800, wr.top.clamp(40, 220)));
-                        }
-                    } else if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
-                        ctx.to_show.push(h);
-                    }
-                }
-                1
-            }
-            let mut extra = ExtraCtx {
-                active_ws: self.active_ws,
-                vright,
-                tracked: &tracked_set,
-                to_park: &mut to_park,
-                to_show: &mut to_show,
-            };
-            let _ = EnumWindows(cb, &mut extra as *mut ExtraCtx<'_> as Lparam);
 
-            // 1) Reveal all incoming active-workspace windows together first.
-            for h in to_show {
+        // Phase 2: Uncloak/show all incoming active-workspace windows SECOND.
+        for (h, hi) in to_show {
+            let need_uncloak = self.cloaked_by_us.remove(&hi) || is_window_cloaked(h);
+            if need_uncloak {
                 let _ = set_window_cloaked(h, false);
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             }
-            // 2) Park all outgoing windows together; fall back to individual
-            //    SetWindowPos if BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos fails.
-            if !to_park.is_empty() {
-                let mut batch_ok = false;
-                let hdwp = BeginDeferWindowPos(to_park.len() as i32);
-                if !hdwp.is_null() {
-                    let mut cur = hdwp;
-                    let mut ok = true;
-                    for &(h, px, py) in &to_park {
-                        let next = DeferWindowPos(cur, h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                        if next.is_null() {
-                            ok = false;
-                            break;
-                        }
-                        cur = next;
-                    }
-                    if ok && EndDeferWindowPos(cur) != 0 {
-                        batch_ok = true;
-                    }
-                }
-                if !batch_ok {
-                    for &(h, px, py) in &to_park {
-                        let _ = SetWindowPos(h, null_mut(), px, py, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
+            unsafe {
+                if IsWindowVisible(h) == 0 && IsIconic(h) == 0 {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                 }
             }
         }
@@ -1337,7 +1343,11 @@ impl WmEngine {
         self.shadow_pad.remove(&dh);
         self.unhide_grace_until.remove(&dh);
         self.hidden_by_ws.remove(&dh);
+        self.cloaked_by_us.remove(&dh);
         self.monocle_parked.remove(&dh);
+        if self.fullscreen_state.as_ref().is_some_and(|fs| fs.hwnd == dh) {
+            self.fullscreen_state = None;
+        }
         self.uipi_blocked.remove(&dh);
         self.fixed_sizes.remove(&dh);
         self.auto_floated.remove(&dh);
@@ -1593,13 +1603,18 @@ impl WmEngine {
 
     pub fn restore_all_hidden(&mut self) {
         self.cancel_all_morphs();
+        if let Some(fs) = self.fullscreen_state.take() {
+            self.restore_fullscreen_hwnd(&fs);
+        }
         let mut hs: Vec<isize> = self.hidden_by_ws.drain().collect();
         hs.extend(self.monocle_parked.drain());
+        hs.extend(self.cloaked_by_us.drain());
         let vright = virtual_screen_right();
         unsafe {
             for hi in hs {
                 let h = hi as Hwnd;
                 if IsWindow(h) != 0 {
+                    let _ = set_window_cloaked(h, false);
                     clear_ws_prop(h);
                     let mut wr = Rect::default();
                     if GetWindowRect(h, &mut wr) != 0 && wr.left >= vright {
@@ -1710,6 +1725,17 @@ impl WmEngine {
 
     pub fn enforce_z_order(&self) {
         if self.suppressed_hide { return; }
+        // Keep an active Win+F fullscreen HWND strictly raised above all peers.
+        if let Some(ref fs) = self.fullscreen_state {
+            if fs.ws_idx == self.active_ws && unsafe { IsWindow(fs.hwnd as Hwnd) != 0 && IsWindowVisible(fs.hwnd as Hwnd) != 0 } {
+                unsafe {
+                    WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                    let _ = SetWindowPos(fs.hwnd as Hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
         let ws = &self.workspaces[self.active_ws];
         let mut floats: Vec<isize> = ws.floating.iter().copied()
             .filter(|&hi| !self.uipi_blocked.contains(&hi) && unsafe { IsWindow(hi as Hwnd) != 0 && IsWindowVisible(hi as Hwnd) != 0 && IsIconic(hi as Hwnd) == 0 })
@@ -1794,6 +1820,32 @@ impl WmEngine {
     }
 
     fn apply_layout_inner(&mut self, cfg: &BarConfig, dock_reserve_left: i32, animate: bool, finalize_z: bool) {
+        // Clear dead fullscreen state automatically; while an active Win+F fullscreen
+        // window covers this workspace, skip re-tiling peers so it can never be buried
+        // or displaced behind side-by-side tiled windows.
+        if let Some(ref fs) = self.fullscreen_state {
+            if unsafe { IsWindow(fs.hwnd as Hwnd) == 0 } {
+                self.fullscreen_state = None;
+            } else if fs.ws_idx == self.active_ws {
+                let h = fs.hwnd as Hwnd;
+                let mut mi = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+                unsafe {
+                    let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                    if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi); }
+                }
+                let m = mi.rc_monitor;
+                if m.right > m.left && m.bottom > m.top {
+                    unsafe {
+                        WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                        let _ = SetWindowPos(h, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                        WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                    }
+                }
+                self.hide_border_clean();
+                self.animating = false;
+                return;
+            }
+        }
         self.cancel_all_morphs();
         let bounds = self.workspace_bounds(cfg, dock_reserve_left);
         // Prune dead or orphaned invisible leaves from the active WS tree BEFORE
@@ -2688,8 +2740,20 @@ impl WmEngine {
                 for &(hi, r, no_size) in batch {
                     let h = hi as Hwnd;
                     if IsWindow(h) == 0 || is_true_fullscreen_hwnd(h) || is_window_shifted_fullscreen(h).is_some() { continue; }
+                    let req_w = (r.right - r.left).max(100);
+                    let req_h = (r.bottom - r.top).max(80);
+                    // Skip redundant SetWindowPos/DeferWindowPos calls when the window's
+                    // rect is already exact (cuts rapid WS 1 <-> WS 2 CPU spikes massively).
+                    let mut cur_r = Rect::default();
+                    if GetWindowRect(h, &mut cur_r) != 0
+                        && (cur_r.left - r.left).abs() <= 1
+                        && (cur_r.top - r.top).abs() <= 1
+                        && (no_size || ((cur_r.right - cur_r.left) - req_w).abs() <= 1 && ((cur_r.bottom - cur_r.top) - req_h).abs() <= 1)
+                    {
+                        continue;
+                    }
                     let fl = commit_swp_flags(no_size, async_pos);
-                    let next = DeferWindowPos(cur, h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
+                    let next = DeferWindowPos(cur, h, null_mut(), r.left, r.top, req_w, req_h, fl);
                     if next.is_null() {
                         ok = false;
                         break;
@@ -2704,8 +2768,18 @@ impl WmEngine {
                 for &(hi, r, no_size) in batch {
                     let h = hi as Hwnd;
                     if IsWindow(h) == 0 || is_true_fullscreen_hwnd(h) || is_window_shifted_fullscreen(h).is_some() { continue; }
+                    let req_w = (r.right - r.left).max(100);
+                    let req_h = (r.bottom - r.top).max(80);
+                    let mut cur_r = Rect::default();
+                    if GetWindowRect(h, &mut cur_r) != 0
+                        && (cur_r.left - r.left).abs() <= 1
+                        && (cur_r.top - r.top).abs() <= 1
+                        && (no_size || ((cur_r.right - cur_r.left) - req_w).abs() <= 1 && ((cur_r.bottom - cur_r.top) - req_h).abs() <= 1)
+                    {
+                        continue;
+                    }
                     let fl = commit_swp_flags(no_size, async_pos);
-                    let _ = SetWindowPos(h, null_mut(), r.left, r.top, (r.right - r.left).max(100), (r.bottom - r.top).max(80), fl);
+                    let _ = SetWindowPos(h, null_mut(), r.left, r.top, req_w, req_h, fl);
                 }
             }
             // DeferWindowPos rejects SWP_NOSENDCHANGING (0x0400, err 87), so apply it via SetWindowPos for tiled Gecko windows
@@ -2795,9 +2869,12 @@ impl WmEngine {
     /// cloaked, a Caelestia overlay, an excluded capture/shell window, the
     /// desktop, or not on the active workspace.
     pub fn resolve_focus_border_target(&self, cfg: &BarConfig, bar_rect: Rect, dock_rect: Rect) -> Option<BorderTarget> {
-        if self.suppressed_hide { return None; }
+        if self.suppressed_hide || self.fullscreen_state.is_some() { return None; }
         if !self.ws_has_visible_managed(self.active_ws) { return None; }
         let fg = unsafe { GetForegroundWindow() as isize };
+        if self.hidden_by_ws.contains(&fg) || self.cloaked_by_us.contains(&fg) || self.monocle_parked.contains(&fg) {
+            return None;
+        }
         let hwnd = fg as Hwnd;
         let is_valid = fg != 0 && unsafe { IsWindow(hwnd) != 0 };
         let is_visible = is_valid && unsafe { IsWindowVisible(hwnd) != 0 };
@@ -2821,7 +2898,14 @@ impl WmEngine {
                 let _ = GetWindowRect(hwnd, &mut r);
             }
         }
+        let mi = primary_monitor_info();
+        let mon = mi.rc_monitor;
+        let vright = virtual_screen_right();
         if r.right - r.left < 60 || r.bottom - r.top < 60 { return None; }
+        // Reject parked/offscreen rects so a border can never float over bare wallpaper.
+        if r.left >= vright - 50 || r.right <= mon.left + 10 || r.bottom <= mon.top + 10 {
+            return None;
+        }
         let off = crate::config::get_config_snapshot().border.offset.clamp(0, 12);
         let mut target = Rect { left: r.left - off, top: r.top - off, right: r.right + off, bottom: r.bottom + off };
         // Clip away from the active bar edge.
@@ -3036,12 +3120,21 @@ impl WmEngine {
             WmAction::FocusWs(wi) if wi < WS_COUNT => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 if self.active_ws == wi { return; }
+                if let Some(fs) = self.fullscreen_state.take() {
+                    self.restore_fullscreen_hwnd(&fs);
+                }
+                let now_sw = qpc_now_ms();
+                let rapid_burst = self.last_ws_switch_ms > 0.0 && (now_sw - self.last_ws_switch_ms) < 260.0;
+                self.last_ws_switch_ms = now_sw;
+                // Hide border IMMEDIATELY before cloaking/uncloaking so an outgoing
+                // window's border can never stamp onto the incoming workspace or bare wallpaper.
+                self.hide_border_clean();
                 let old_ws = self.active_ws;
                 let dir: i32 = if wi > old_ws { 1 } else { -1 };
                 // Snapshot outgoing visible windows BEFORE switching/parking for zero-copy
-                // DWM GPU thumbnail slide-out (40ms settle + 220ms GPU slide/fade).
+                // DWM GPU thumbnail slide-out (skip during rapid WS bursts to cut HD 4400 CPU spikes).
                 let mut outgoing_specs: Vec<(isize, Rect, Rect)> = Vec::new();
-                if cfg.enable_animations && !self.gpu_anim_hwnd.is_null() {
+                if cfg.enable_animations && !rapid_burst && !self.gpu_anim_hwnd.is_null() {
                     let vright = virtual_screen_right();
                     let ws_old = &self.workspaces[old_ws];
                     let mut out_hwnds = Vec::new();
@@ -3063,9 +3156,9 @@ impl WmEngine {
                 self.active_ws = wi;
                 self.last_managed_title.clear();
                 self.pending_swipe_dx = 0;
-                // Place incoming windows ONCE at their exact final rects (0 SetWindowPos loop!),
-                // focus target FIRST, then start outgoing DWM thumbnail slide-out strictly above
-                // incoming windows (so it can never get trapped underneath translucent agy!).
+                // Two-phase cloak (outgoing cloaked FIRST -> incoming uncloaked SECOND),
+                // then place incoming windows without redundant resizes, focus target,
+                // and only THEN verify/show the new workspace's focus border.
                 self.apply_cloak_state();
                 self.apply_layout_inner(cfg, dock_reserve_left, false, false);
                 if let Some(fh) = self.valid_ws_focus(wi) {
@@ -3074,7 +3167,7 @@ impl WmEngine {
                 } else {
                     focus_desktop_clean();
                 }
-                self.update_border_target(cfg, cfg.enable_animations);
+                self.update_border_target(cfg, false);
                 self.enforce_z_order();
                 if !outgoing_specs.is_empty() {
                     self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, &outgoing_specs);
@@ -3210,18 +3303,84 @@ impl WmEngine {
                 }
             }
             WmAction::ToggleMonocle => {
-                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
-                if let Some(fh) = self.focused_managed_hwnd() {
-                    self.workspaces[self.active_ws].focused = Some(fh);
+                // Real per-HWND Win+F fullscreen toggle:
+                // - Exit runs BEFORE suppressed_hide so pressing Win+F again always restores.
+                // - Target resolves from the live foreground managed window, flushing/registering
+                //   a newly spawned terminal immediately instead of acting on a stale cached HWND.
+                // - Peers stay untouched underneath (no side-by-side retile displacing fullscreen).
+                let fg_hwnd = unsafe { GetForegroundWindow() };
+                let fg_is = fg_hwnd as isize;
+                if fg_is != 0
+                    && !is_caelestia_own_hwnd(fg_hwnd)
+                    && self.find_ws_for(fg_is).is_none()
+                    && self.is_manageable_hwnd(fg_hwnd).is_some()
+                {
+                    let bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                    set_ws_prop(fg_hwnd, self.active_ws);
+                    let _ = self.insert_window_into_ws(self.active_ws, fg_is, bounds, false, true);
+                    self.workspaces[self.active_ws].focused = Some(fg_is);
                 }
-                self.workspaces[self.active_ws].monocle = !self.workspaces[self.active_ws].monocle;
-                self.apply_cloak_state();
-                self.apply_layout(cfg, dock_reserve_left, true);
-                if let Some(fh) = self.workspaces[self.active_ws].focused {
-                    focus_hwnd_clean(fh as Hwnd);
+                let target_opt = if fg_is != 0 && self.find_ws_for(fg_is) == Some(self.active_ws) {
+                    Some(fg_is)
+                } else if let Some(ref fs) = self.fullscreen_state {
+                    Some(fs.hwnd)
+                } else {
+                    self.focused_managed_hwnd()
+                };
+                let Some(target) = target_opt else { return; };
+                let th = target as Hwnd;
+                if unsafe { IsWindow(th) == 0 } {
+                    self.fullscreen_state = None;
+                    return;
                 }
-                self.update_border_target(cfg, cfg.enable_animations);
-                self.enforce_z_order();
+                let was_floating = self.workspaces[self.active_ws].floating.contains(&target);
+                let mut prev_rect = Rect::default();
+                unsafe { let _ = GetWindowRect(th, &mut prev_rect); }
+                let prev_style = unsafe { GetWindowLongW(th, GWL_STYLE) as u32 };
+                let prev_ex_style = unsafe { GetWindowLongW(th, GWL_EXSTYLE) as u32 };
+                let (next_fs, exited_fs) = toggle_fullscreen_state(
+                    self.fullscreen_state.as_ref(),
+                    target,
+                    self.active_ws,
+                    was_floating,
+                    prev_rect,
+                    prev_style,
+                    prev_ex_style,
+                );
+                if let Some(ex) = exited_fs {
+                    self.restore_fullscreen_hwnd(&ex);
+                }
+                self.fullscreen_state = next_fs.clone();
+                if let Some(ref enter) = next_fs {
+                    self.workspaces[self.active_ws].focused = Some(enter.hwnd);
+                    self.hide_border_clean();
+                    let eh = enter.hwnd as Hwnd;
+                    let mut mi = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+                    unsafe {
+                        let hmon = MonitorFromWindow(eh, MONITOR_DEFAULTTONEAREST);
+                        if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi); }
+                        WM_SELF_MOVING.store(true, Ordering::Relaxed);
+                        if IsZoomed(eh) != 0 { let _ = ShowWindow(eh, SW_RESTORE); }
+                        let fs_style = stripped_style_bits(enter.prev_style);
+                        if fs_style != enter.prev_style {
+                            let _ = SetWindowLongW(eh, GWL_STYLE, fs_style as i32);
+                        }
+                        let m = mi.rc_monitor;
+                        let _ = SetWindowPos(eh, HWND_TOP, m.left, m.top, (m.right - m.left).max(320), (m.bottom - m.top).max(200), SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+                        WM_SELF_MOVING.store(false, Ordering::Relaxed);
+                    }
+                    focus_hwnd_clean(eh);
+                } else {
+                    // Clean exit: reflow work area, re-show bar/dock/border with zero stuck flags.
+                    self.workspaces[self.active_ws].monocle = false;
+                    self.apply_cloak_state();
+                    self.apply_layout(cfg, dock_reserve_left, false);
+                    if let Some(fh) = self.workspaces[self.active_ws].focused {
+                        focus_hwnd_clean(fh as Hwnd);
+                    }
+                    self.update_border_target(cfg, false);
+                    self.enforce_z_order();
+                }
             }
             WmAction::Retile => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
@@ -3614,10 +3773,46 @@ impl WmEngine {
         }
     }
 
+    fn restore_fullscreen_hwnd(&mut self, fs: &FullscreenState) {
+        let h = fs.hwnd as Hwnd;
+        if unsafe { IsWindow(h) == 0 } {
+            return;
+        }
+        unsafe {
+            WM_SELF_MOVING.store(true, Ordering::Relaxed);
+            let cur_style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let style_changed = cur_style != fs.prev_style;
+            if style_changed {
+                let _ = SetWindowLongW(h, GWL_STYLE, fs.prev_style as i32);
+            }
+            let r = fs.prev_rect;
+            let w = (r.right - r.left).max(200);
+            let ht = (r.bottom - r.top).max(120);
+            let mut fl = SWP_SHOWWINDOW | SWP_NOACTIVATE;
+            if style_changed { fl |= SWP_FRAMECHANGED; }
+            let _ = SetWindowPos(h, HWND_TOP, r.left, r.top, w, ht, fl);
+            WM_SELF_MOVING.store(false, Ordering::Relaxed);
+        }
+        if fs.was_floating && !self.workspaces[fs.ws_idx].floating.contains(&fs.hwnd) {
+            if let Some(t) = self.workspaces[fs.ws_idx].tree.take() {
+                self.workspaces[fs.ws_idx].tree = t.remove(fs.hwnd);
+            }
+            self.workspaces[fs.ws_idx].floating.push(fs.hwnd);
+        }
+    }
+
+    /// Canonical atomic workspace-switch snapshot (`active_ws`, `title`, `mode`).
+    pub fn switch_snapshot(&mut self) -> SwitchSnapshot {
+        let (title, mode) = self.focus_title_hint();
+        SwitchSnapshot { active_ws: self.active_ws, title, mode }
+    }
+
     pub fn focus_title_hint(&mut self) -> (String, String) {
         let mode = {
             let ws = &self.workspaces[self.active_ws];
-            if ws.monocle {
+            if self.fullscreen_state.as_ref().is_some_and(|fs| fs.ws_idx == self.active_ws) {
+                "FULL".to_string()
+            } else if ws.monocle {
                 "MONOCLE".to_string()
             } else if ws.tab_parked.is_empty() {
                 "BSP".to_string()
@@ -3668,6 +3863,10 @@ impl WmEngine {
             if let Some((full, proc_n)) = self.ws_visible_title_for(fh) {
                 return (full, format!("{} • {}", proc_n, mode));
             }
+        }
+        // During/right after a workspace switch, never leak a previous workspace's cached title.
+        if self.last_ws_switch_ms > 0.0 && (qpc_now_ms() - self.last_ws_switch_ms) < 400.0 {
+            return ("Desktop".to_string(), mode);
         }
         if !self.last_managed_title.is_empty() {
             return (self.last_managed_title.clone(), mode);
@@ -3819,6 +4018,67 @@ pub fn ws_switch_title_text(has_visible_managed: bool, focused_title: Option<&st
         Some(t) if !t.is_empty() => t.to_string(),
         _ => "Desktop".to_string(),
     }
+}
+
+/// Pure predicate rejecting stale foreground/namechange callbacks from
+/// cloaked or outgoing-workspace HWNDs during rapid workspace switching.
+#[inline]
+pub fn should_reject_stale_ws_event(
+    event_ws: Option<usize>,
+    active_ws: usize,
+    is_cloaked: bool,
+    is_hidden_by_ws: bool,
+    ms_since_switch: f64,
+) -> bool {
+    if is_cloaked || is_hidden_by_ws {
+        return true;
+    }
+    if let Some(wi) = event_ws {
+        if wi != active_ws && ms_since_switch >= 0.0 && ms_since_switch < 240.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure `Win+F` per-HWND fullscreen toggle state transition.
+/// Returns `(next_state, exited_state)`.
+/// - Pressing `Win+F` on a non-fullscreen window enters fullscreen for that HWND
+///   (cleanly restoring any previously fullscreen HWND instead of toggling off
+///   and tiling peers side by side).
+/// - Pressing `Win+F` again on the same fullscreen HWND exits and restores it.
+pub fn toggle_fullscreen_state(
+    cur: Option<&FullscreenState>,
+    target_hwnd: isize,
+    active_ws: usize,
+    was_floating: bool,
+    prev_rect: Rect,
+    prev_style: u32,
+    prev_ex_style: u32,
+) -> (Option<FullscreenState>, Option<FullscreenState>) {
+    if let Some(existing) = cur {
+        if existing.hwnd == target_hwnd {
+            return (None, Some(existing.clone()));
+        }
+        let next = FullscreenState {
+            hwnd: target_hwnd,
+            ws_idx: active_ws,
+            was_floating,
+            prev_rect,
+            prev_style,
+            prev_ex_style,
+        };
+        return (Some(next), Some(existing.clone()));
+    }
+    let next = FullscreenState {
+        hwnd: target_hwnd,
+        ws_idx: active_ws,
+        was_floating,
+        prev_rect,
+        prev_style,
+        prev_ex_style,
+    };
+    (Some(next), None)
 }
 
 /// Pure focus-border eligibility predicate: rejects dead, hidden, minimized,
@@ -4033,5 +4293,36 @@ mod tests {
         assert!(!is_truly_fixed_size(0x1600_0000, true, false));
         assert!(!is_truly_fixed_size(0x1600_0000, false, true));
         assert!(is_truly_fixed_size(0x1600_0000, false, false));
+    }
+
+    #[test]
+    fn stale_ws_event_and_fullscreen_toggle_tests() {
+        // Cloaked or hidden outgoing HWND events are always rejected
+        assert!(should_reject_stale_ws_event(Some(0), 1, true, false, 500.0));
+        assert!(should_reject_stale_ws_event(Some(0), 1, false, true, 500.0));
+        // Outgoing workspace event during switch settle window is rejected
+        assert!(should_reject_stale_ws_event(Some(0), 1, false, false, 80.0));
+        // After settle window, legitimate uncloaked focus switch to another WS is allowed
+        assert!(!should_reject_stale_ws_event(Some(0), 1, false, false, 400.0));
+        // Active workspace uncloaked event is allowed immediately
+        assert!(!should_reject_stale_ws_event(Some(1), 1, false, false, 10.0));
+
+        // Win+F fullscreen toggle: enter -> switch target -> restore cleanly
+        let r1 = Rect { left: 40, top: 50, right: 680, bottom: 750 };
+        let (fs1, ex1) = toggle_fullscreen_state(None, 1001, 0, false, r1, 0x1000_0000, 0);
+        assert!(ex1.is_none());
+        assert_eq!(fs1.as_ref().map(|s| s.hwnd), Some(1001));
+
+        // Opening a new terminal (1002) while 1001 was fullscreen and pressing Win+F
+        // MUST fullscreen 1002 and cleanly restore 1001 (NOT turn fullscreen off and tile peers).
+        let r2 = Rect { left: 688, top: 50, right: 1358, bottom: 750 };
+        let (fs2, ex2) = toggle_fullscreen_state(fs1.as_ref(), 1002, 0, false, r2, 0x1000_0000, 0);
+        assert_eq!(ex2.as_ref().map(|s| s.hwnd), Some(1001));
+        assert_eq!(fs2.as_ref().map(|s| s.hwnd), Some(1002));
+
+        // Second Win+F on 1002 cleanly exits fullscreen and returns saved bounds/state.
+        let (fs3, ex3) = toggle_fullscreen_state(fs2.as_ref(), 1002, 0, false, r2, 0x1000_0000, 0);
+        assert!(fs3.is_none());
+        assert_eq!(ex3.as_ref().map(|s| s.prev_rect), Some(r2));
     }
 }

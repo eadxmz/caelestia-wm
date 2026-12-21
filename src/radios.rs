@@ -149,6 +149,10 @@ pub fn wifi_disconnect() -> bool {
 }
 
 pub fn wifi_forget(ssid: &str, profile: &str) -> bool {
+    let prof = if profile.trim().is_empty() { ssid.trim() } else { profile.trim() };
+    if prof.is_empty() {
+        return false;
+    }
     let (connected, cur_ssid, _, _) = wifi_refresh();
     if connected && cur_ssid == ssid {
         if !wifi_disconnect() {
@@ -168,17 +172,17 @@ pub fn wifi_forget(ssid: &str, profile: &str) -> bool {
             let n = (*if_list).num_items as usize;
             if n > 0 {
                 let guid = (*if_list).items[0].guid;
-                let pw = wide(profile);
+                let pw = wide(prof);
                 ok = WlanDeleteProfile(h, &guid, pw.as_ptr(), null_mut()) == 0;
             }
             WlanFreeMemory(if_list as *mut c_void);
         }
     }
     wifi_close_handle(h);
-    if !ok && !profile.trim().is_empty() {
+    if !ok {
         // Fallback: hidden netsh profile delete if WlanDeleteProfile failed.
         ok = std::process::Command::new("netsh")
-            .args(["wlan", "delete", "profile", &format!("name={}", profile)])
+            .args(["wlan", "delete", "profile", &format!("name={}", prof)])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map(|o| o.status.success())
@@ -223,9 +227,9 @@ pub fn wifi_connect_saved(profile: &str) -> bool {
     }
     wifi_close_handle(h);
     if !ok && !profile.trim().is_empty() {
-        // Fallback: hidden netsh profile delete if WlanDeleteProfile failed.
+        // Fallback: hidden netsh connect if WlanConnect failed (never delete the profile!).
         ok = std::process::Command::new("netsh")
-            .args(["wlan", "delete", "profile", &format!("name={}", profile)])
+            .args(["wlan", "connect", &format!("name={}", profile)])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map(|o| o.status.success())
@@ -321,19 +325,29 @@ pub enum BtForgetResult {
     Failed,
 }
 
-pub fn bt_forget_ex(addr: u64) -> BtForgetResult {
+pub fn bt_forget_ex(addr: u64, dev_id: &str) -> BtForgetResult {
     let rc = unsafe { BluetoothRemoveDevice(&addr as *const u64) };
     if rc == 0 {
-        BtForgetResult::Removed
-    } else if rc == 1168 /* ERROR_NOT_FOUND — common for BLE-only devices */ {
-        BtForgetResult::NeedsSettings
-    } else {
-        BtForgetResult::Failed
+        return BtForgetResult::Removed;
     }
+    if rc == 1168 /* ERROR_NOT_FOUND — common for BLE-only devices */ {
+        if !dev_id.trim().is_empty() {
+            let wid = wide(dev_id);
+            let urc = unsafe { crate::gpu::gpu_bt_unpair_device(wid.as_ptr()) };
+            if urc == 0 {
+                return BtForgetResult::Removed;
+            }
+            if urc == 3 /* AccessDenied */ {
+                return BtForgetResult::NeedsSettings;
+            }
+        }
+        return BtForgetResult::NeedsSettings;
+    }
+    BtForgetResult::Failed
 }
 
 pub fn bt_forget(addr: u64) -> bool {
-    bt_forget_ex(addr) == BtForgetResult::Removed
+    bt_forget_ex(addr, "") == BtForgetResult::Removed
 }
 
 pub fn bt_toggle_device(addr: u64, connect: bool) -> bool {
@@ -434,19 +448,145 @@ pub fn forget_step(cur_key: Option<&str>, target_key: &str, armed_ms: f64, now_m
     }
 }
 
+/// Scoped transient status banners so Wi-Fi scan text never leaks into
+/// Bluetooth or Control Center, with independent auto-clear timestamps.
+#[derive(Default, Clone, Debug)]
+pub struct ScopedStatuses {
+    pub wifi: String,
+    pub wifi_until_ms: f64,
+    pub bt: String,
+    pub bt_until_ms: f64,
+    pub airplane: String,
+    pub airplane_until_ms: f64,
+    pub airplane_uri: String,
+}
+
+pub const STATUS_TTL_MS: f64 = 4000.0;
+
+impl ScopedStatuses {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_wifi(&mut self, msg: impl Into<String>, now_ms: f64, ttl_ms: f64) {
+        self.wifi = msg.into();
+        self.wifi_until_ms = if ttl_ms > 0.0 { now_ms + ttl_ms } else { 0.0 };
+    }
+
+    pub fn set_bt(&mut self, msg: impl Into<String>, now_ms: f64, ttl_ms: f64) {
+        self.bt = msg.into();
+        self.bt_until_ms = if ttl_ms > 0.0 { now_ms + ttl_ms } else { 0.0 };
+    }
+
+    pub fn set_airplane(&mut self, msg: impl Into<String>, uri: impl Into<String>, now_ms: f64, ttl_ms: f64) {
+        self.airplane = msg.into();
+        self.airplane_uri = uri.into();
+        self.airplane_until_ms = if ttl_ms > 0.0 { now_ms + ttl_ms } else { 0.0 };
+    }
+
+    pub fn wifi_text(&self, now_ms: f64) -> &str {
+        if self.wifi_until_ms > 0.0 && now_ms >= self.wifi_until_ms { "" } else { &self.wifi }
+    }
+
+    pub fn bt_text(&self, now_ms: f64) -> &str {
+        if self.bt_until_ms > 0.0 && now_ms >= self.bt_until_ms { "" } else { &self.bt }
+    }
+
+    pub fn airplane_text(&self, now_ms: f64) -> &str {
+        if self.airplane_until_ms > 0.0 && now_ms >= self.airplane_until_ms { "" } else { &self.airplane }
+    }
+
+    pub fn airplane_link(&self, now_ms: f64) -> &str {
+        if self.airplane_until_ms > 0.0 && now_ms >= self.airplane_until_ms { "" } else { &self.airplane_uri }
+    }
+
+    /// Expires any elapsed status messages. Returns true if anything changed.
+    pub fn expire(&mut self, now_ms: f64) -> bool {
+        let mut changed = false;
+        if !self.wifi.is_empty() && self.wifi_until_ms > 0.0 && now_ms >= self.wifi_until_ms {
+            self.wifi.clear();
+            self.wifi_until_ms = 0.0;
+            changed = true;
+        }
+        if !self.bt.is_empty() && self.bt_until_ms > 0.0 && now_ms >= self.bt_until_ms {
+            self.bt.clear();
+            self.bt_until_ms = 0.0;
+            changed = true;
+        }
+        if !self.airplane.is_empty() && self.airplane_until_ms > 0.0 && now_ms >= self.airplane_until_ms {
+            self.airplane.clear();
+            self.airplane_uri.clear();
+            self.airplane_until_ms = 0.0;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Clears completed/stale banners on popup close/reopen while preserving
+    /// any actively pending operation message.
+    pub fn clear_stale(&mut self, wifi_busy: bool, bt_busy: bool, airplane_busy: bool) {
+        if !wifi_busy {
+            self.wifi.clear();
+            self.wifi_until_ms = 0.0;
+        }
+        if !bt_busy {
+            self.bt.clear();
+            self.bt_until_ms = 0.0;
+        }
+        if !airplane_busy {
+            self.airplane.clear();
+            self.airplane_uri.clear();
+            self.airplane_until_ms = 0.0;
+        }
+    }
+}
+
 /// Pure Airplane denial classifier returning (short_status_msg, settings_uri).
-pub fn classify_airplane_denial(rc: u32, detail: &str) -> (&'static str, &'static str) {
-    let d = detail.to_ascii_lowercase();
-    if rc == 1 || d.contains("deniedbyuser") {
-        ("Airplane access denied — click to open Radio Privacy", "ms-settings:privacy-radios")
+/// Never maps bare PowerShell exit code `1` to `DeniedByUser` (PowerShell `-File`
+/// parameter errors also exit `1`!). Only an explicit `RequestAccessAsync`
+/// `DeniedByUser` maps to Radio Privacy; all OS/SetState/helper errors surface
+/// the real reason category and route to `ms-settings:network-airplanemode`.
+pub fn classify_airplane_denial(_rc: u32, detail: &str) -> (&'static str, &'static str) {
+    let d = detail.trim().to_ascii_lowercase();
+    if d == "deniedbyuser" || d.starts_with("access:deniedbyuser") {
+        ("Airplane access denied — open Radio Privacy", "ms-settings:privacy-radios")
+    } else if d.starts_with("setstate:") && d.contains("deniedbyuser") {
+        ("Windows blocked Airplane set — open Settings", "ms-settings:network-airplanemode")
     } else if d.contains("deniedbysystem") {
-        ("Airplane blocked by system — click to open Settings", "ms-settings:network-airplanemode")
+        ("Airplane blocked by system — open Settings", "ms-settings:network-airplanemode")
+    } else if d.contains("unspecified") {
+        ("Radio access unspecified — open Settings", "ms-settings:network-airplanemode")
     } else if d.contains("rmsvc") {
-        ("Radio service unavailable — click to open Settings", "ms-settings:network-airplanemode")
+        ("Radio service unavailable — open Settings", "ms-settings:network-airplanemode")
     } else if d.contains("noradio") {
         ("No toggleable radios found", "ms-settings:network-airplanemode")
+    } else if d.contains("timeout") {
+        ("Airplane switch timed out — open Settings", "ms-settings:network-airplanemode")
     } else {
-        ("Airplane Mode switch failed — click to open Settings", "ms-settings:network-airplanemode")
+        ("Airplane switch failed — open Settings", "ms-settings:network-airplanemode")
+    }
+}
+
+/// Formats a concise user-facing Airplane failure message including the real OS
+/// reason detail when available, clipped to fit the Control Center banner cleanly.
+pub fn format_airplane_failure(rc: u32, detail: &str) -> (String, &'static str) {
+    let (base, uri) = classify_airplane_denial(rc, detail);
+    let trimmed = detail.trim();
+    let d_low = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || d_low == "deniedbyuser"
+        || d_low.starts_with("access:deniedbyuser")
+        || d_low == "noradio"
+        || d_low == "timeout"
+        || d_low.contains("rmsvc")
+    {
+        return (base.to_string(), uri);
+    }
+    let short: String = trimmed.chars().take(34).collect();
+    if d_low.starts_with("setstate:") || d_low.starts_with("access:") {
+        (format!("Airplane blocked ({})", short), "ms-settings:network-airplanemode")
+    } else {
+        (format!("Airplane failed ({})", short), uri)
     }
 }
 
@@ -458,6 +598,28 @@ pub enum ForgetKind {
 
 static RADIO_FORGET_PENDING: AtomicBool = AtomicBool::new(false);
 static RADIO_FORGET_KIND: Mutex<Option<ForgetKind>> = Mutex::new(None);
+
+/// RAII guard ensuring RADIO_FORGET_PENDING clears on every exit/panic path.
+pub struct ForgetPendingGuard;
+
+impl ForgetPendingGuard {
+    pub fn acquire() -> Option<Self> {
+        if RADIO_FORGET_PENDING.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for ForgetPendingGuard {
+    fn drop(&mut self) {
+        RADIO_FORGET_PENDING.store(false, Ordering::Release);
+        if let Ok(mut g) = RADIO_FORGET_KIND.lock() {
+            *g = None;
+        }
+    }
+}
 
 pub fn forget_begin(kind: ForgetKind) {
     RADIO_FORGET_PENDING.store(true, Ordering::Relaxed);
@@ -495,87 +657,86 @@ pub fn is_forget_pending() -> bool {
 // ---------------------------------------------------------------------------
 
 // Projected WinRT Radio API invoked through a hidden, non-admin PowerShell
-// helper. Prints `rc curWifi curBt wifiFinal btFinal` to stdout where rc is
-// the process exit code (0=ok, 1=access denied, 2=failed). curWifi/curBt are
-// -1 (radio absent), 0 (Off), 1 (On); wifiFinal/btFinal are 0/1.
+// helper (`-MTA`, integer `$Enable` 0/1 so `-File` binding never throws
+// ParameterArgumentTransformationError). Prints `cw cb wf bf` to stdout on rc 0.
 const PS_AIRPLANE: &str = r#"
-param([bool]$Enable,[int]$PriorWifi=-1,[int]$PriorBt=-1)
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$R = [Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType = WindowsRuntime]
-$S = [Windows.Devices.Radios.RadioState]
-$A = [Windows.Devices.Radios.RadioAccessStatus]
-$il = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]
+param([int]$Enable=0,[int]$PriorWifi=-1,[int]$PriorBt=-1)
+$ErrorActionPreference = 'Stop'
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $R = [Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType = WindowsRuntime]
+    $S = [Windows.Devices.Radios.RadioState]
+    $A = [Windows.Devices.Radios.RadioAccessStatus]
+    $il = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]
+    $wantOn = ($Enable -eq 0)
 
-function Await($op, $resultType) {
-    $method = [System.WindowsRuntimeSystemExtensions].GetMethods() |
-        Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
-        Select-Object -First 1
-    $g = $method.MakeGenericMethod($resultType)
-    $task = $g.Invoke($null, @($op))
-    $task.Wait(30000) | Out-Null
-    if (-not $task.IsCompleted) { Write-Output "DETAIL:timeout"; exit 2 }
-    if ($task.IsFaulted) { Write-Output ("DETAIL:" + ($task.Exception.Message -replace '\s+',' ')); exit 2 }
-    $task.Result
-}
+    function Await($op, $resultType) {
+        $method = [System.WindowsRuntimeSystemExtensions].GetMethods() |
+            Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
+            Select-Object -First 1
+        $g = $method.MakeGenericMethod($resultType)
+        $task = $g.Invoke($null, @($op))
+        $task.Wait(15000) | Out-Null
+        if (-not $task.IsCompleted) { Write-Output "DETAIL:timeout"; exit 2 }
+        if ($task.IsFaulted) { Write-Output ("DETAIL:" + ($task.Exception.Message -replace '\s+',' ')); exit 2 }
+        $task.Result
+    }
 
-function StateOf($rads, $kind) {
-    foreach ($r in $rads) { if ([int]$r.Kind -eq $kind) { return $r.State } }
-    return $null
-}
+    # 1) RequestAccessAsync -> RadioAccessStatus
+    $access = Await ($R::RequestAccessAsync()) $A
+    if ($access -ne $A::Allowed) { Write-Output ("DETAIL:access:" + $access.ToString()); exit 10 }
 
-# 1) RequestAccessAsync -> RadioAccessStatus
-$acc = $R::RequestAccessAsync()
-$access = Await $acc $A
-if ($access -ne $A::Allowed) { Write-Output ("DETAIL:" + $access.ToString()); exit 1 }
-
-# 2) GetRadiosAsync -> snapshot current Wi-Fi/Bluetooth states
-$ro = $R::GetRadiosAsync()
-$rads = Await $ro $il
-$cw = -1; $cb = -1
-foreach ($r in $rads) {
-    $k = [int]$r.Kind
-    if ($k -ne 1 -and $k -ne 3) { continue } # 1=Wi-Fi, 3=Bluetooth
-    $on = ($r.State -eq $S::On)
-    if ($k -eq 1) { $cw = if ($on) { 1 } else { 0 } } else { $cb = if ($on) { 1 } else { 0 } }
-}
-
-# 3) Fire SetStateAsync for each present radio (keep ops alive so they are not cancelled)
-$ops = New-Object System.Collections.Generic.List[object]
-foreach ($r in $rads) {
-    $k = [int]$r.Kind
-    if ($k -ne 1 -and $k -ne 3) { continue }
-    $d = if ($Enable) { $S::Off } elseif ($k -eq 1) { if ($PriorWifi -eq 1) { $S::On } else { $S::Off } } else { if ($PriorBt -eq 1) { $S::On } else { $S::Off } }
-    $ops.Add($r.SetStateAsync($d)) | Out-Null
-}
-
-# 4) Poll the readback until every present radio reaches its desired state (~10s timeout)
-$start = Get-Date
-$allMatch = $false
-while (((Get-Date) - $start).TotalMilliseconds -lt 10000) {
-    Start-Sleep -Milliseconds 250
-    $ro2 = $R::GetRadiosAsync()
-    $rads2 = Await $ro2 $il
-    $allMatch = $true
-    foreach ($r in $rads2) {
+    # 2) GetRadiosAsync -> snapshot current Wi-Fi/Bluetooth states
+    $rads = Await ($R::GetRadiosAsync()) $il
+    $cw = -1; $cb = -1; $found = 0
+    foreach ($r in $rads) {
         $k = [int]$r.Kind
         if ($k -ne 1 -and $k -ne 3) { continue }
-        $desiredOn = if ($Enable) { $false } elseif ($k -eq 1) { $PriorWifi -eq 1 } else { $PriorBt -eq 1 }
-        if (($r.State -eq $S::On) -ne $desiredOn) { $allMatch = $false; break }
+        $found++
+        $on = ($r.State -eq $S::On)
+        if ($k -eq 1) { $cw = if ($on) { 1 } else { 0 } } else { $cb = if ($on) { 1 } else { 0 } }
     }
-    if ($allMatch) { break }
-}
+    if ($found -eq 0) { Write-Output "DETAIL:NoRadio"; exit 12 }
 
-# 5) Final readback: report verified on/off states of the Wi-Fi and Bluetooth radios
-$ro3 = $R::GetRadiosAsync()
-$rads3 = Await $ro3 $il
-$wf = 0; $bf = 0
-foreach ($r in $rads3) {
-    $k = [int]$r.Kind
-    if ($k -ne 1 -and $k -ne 3) { continue }
-    if ($k -eq 1) { if ($r.State -eq $S::On) { $wf = 1 } }
-    else { if ($r.State -eq $S::On) { $bf = 1 } }
+    # 3) Await SetStateAsync for each present radio and surface real RadioAccessStatus if blocked
+    foreach ($r in $rads) {
+        $k = [int]$r.Kind
+        if ($k -ne 1 -and $k -ne 3) { continue }
+        $d = if (-not $wantOn) { $S::Off } elseif ($k -eq 1) { if ($PriorWifi -eq 1) { $S::On } else { $S::Off } } else { if ($PriorBt -eq 1) { $S::On } else { $S::Off } }
+        $st = Await ($r.SetStateAsync($d)) $A
+        if ($st -ne $A::Allowed) { Write-Output ("DETAIL:setstate:${k}:${st}"); exit 11 }
+    }
+
+    # 4) Poll readback until every present radio reaches its desired state (~8s timeout)
+    $start = Get-Date
+    while (((Get-Date) - $start).TotalMilliseconds -lt 8000) {
+        Start-Sleep -Milliseconds 250
+        $rads2 = Await ($R::GetRadiosAsync()) $il
+        $allMatch = $true
+        foreach ($r in $rads2) {
+            $k = [int]$r.Kind
+            if ($k -ne 1 -and $k -ne 3) { continue }
+            $desiredOn = if (-not $wantOn) { $false } elseif ($k -eq 1) { $PriorWifi -eq 1 } else { $PriorBt -eq 1 }
+            if (($r.State -eq $S::On) -ne $desiredOn) { $allMatch = $false; break }
+        }
+        if ($allMatch) { break }
+    }
+
+    # 5) Final readback
+    $rads3 = Await ($R::GetRadiosAsync()) $il
+    $wf = 0; $bf = 0
+    foreach ($r in $rads3) {
+        $k = [int]$r.Kind
+        if ($k -eq 1 -and $r.State -eq $S::On) { $wf = 1 }
+        elseif ($k -eq 3 -and $r.State -eq $S::On) { $bf = 1 }
+    }
+    "$cw $cb $wf $bf"
+} catch {
+    $msg = ($_.Exception.Message -replace '\s+',' ').Trim()
+    if (-not $msg) { $msg = "exception" }
+    Write-Output ("DETAIL:" + $msg)
+    exit 2
 }
-"$cw $cb $wf $bf"
 "#;
 
 fn opt_i32(v: i32) -> Option<bool> { match v { -1 => None, 0 => Some(false), _ => Some(true) } }
@@ -591,11 +752,12 @@ fn run_airplane_ps(enable: bool, prior_wifi: i32, prior_bt: i32) -> (u32, i32, i
     let mut cmd = std::process::Command::new("powershell.exe");
     cmd.arg("-NoProfile")
        .arg("-NonInteractive")
+       .arg("-MTA")
        .arg("-WindowStyle")
        .arg("Hidden")
        .arg("-File")
        .arg(&tmp)
-       .arg(enable.to_string())
+       .arg(if enable { "1" } else { "0" })
        .arg(prior_wifi.to_string())
        .arg(prior_bt.to_string());
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -657,7 +819,7 @@ pub fn airplane_prior() -> (Option<bool>, Option<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_airplane_denial, forget_step, ForgetStep};
+    use super::{classify_airplane_denial, forget_step, format_airplane_failure, ForgetPendingGuard, ForgetStep, ScopedStatuses};
 
     #[test]
     fn forget_two_step_confirm_tests() {
@@ -669,13 +831,55 @@ mod tests {
         assert_eq!(forget_step(Some("wifi:Home"), "wifi:Home", 1000.0, 5500.0), ForgetStep::Armed);
         // Clicking a different network/device resets to Armed on the new item
         assert_eq!(forget_step(Some("wifi:Home"), "wifi:Work", 1000.0, 1500.0), ForgetStep::Armed);
+        // Guard acquires once, rejects concurrent forget, and clears on drop
+        {
+            let g1 = ForgetPendingGuard::acquire();
+            assert!(g1.is_some());
+            assert!(ForgetPendingGuard::acquire().is_none());
+        }
+        assert!(ForgetPendingGuard::acquire().is_some());
+    }
+
+    #[test]
+    fn scoped_statuses_isolation_and_expiry_tests() {
+        let mut s = ScopedStatuses::new();
+        s.set_wifi("Scanning networks...", 1000.0, 4000.0);
+        // Wi-Fi scan status MUST NOT leak to Bluetooth or Control Center
+        assert_eq!(s.wifi_text(1500.0), "Scanning networks...");
+        assert_eq!(s.bt_text(1500.0), "");
+        assert_eq!(s.airplane_text(1500.0), "");
+
+        s.set_bt("Pairing Toad One...", 1200.0, 4000.0);
+        s.set_airplane("Airplane blocked", "ms-settings:network-airplanemode", 2000.0, 3500.0);
+        assert_eq!(s.wifi_text(5000.0), "");
+        assert_eq!(s.bt_text(5000.0), "Pairing Toad One...");
+        assert_eq!(s.airplane_text(5000.0), "Airplane blocked");
+
+        assert!(s.expire(5600.0));
+        assert_eq!(s.bt_text(5600.0), "");
+        assert_eq!(s.airplane_text(5600.0), "");
+        assert_eq!(s.airplane_link(5600.0), "");
+
+        s.set_wifi("Scan done", 6000.0, 4000.0);
+        s.set_bt("Discovering...", 6000.0, 4000.0);
+        s.clear_stale(false, true, false);
+        assert_eq!(s.wifi_text(6100.0), "");
+        assert_eq!(s.bt_text(6100.0), "Discovering...");
     }
 
     #[test]
     fn airplane_denial_classification_tests() {
-        let (m1, u1) = classify_airplane_denial(1, "DeniedByUser");
+        let (m1, u1) = classify_airplane_denial(10, "access:DeniedByUser");
         assert!(m1.contains("Privacy") || m1.contains("denied"));
         assert_eq!(u1, "ms-settings:privacy-radios");
+        // Bare rc==1 (e.g. PowerShell param binding error) must NOT blame Radio Privacy
+        let (mp, up) = classify_airplane_denial(1, "Cannot process argument transformation");
+        assert!(!mp.to_ascii_lowercase().contains("privacy"));
+        assert_eq!(up, "ms-settings:network-airplanemode");
+        // SetStateAsync denial routes to Airplane Mode settings, not Radio Privacy
+        let (ms, us) = format_airplane_failure(11, "setstate:1:DeniedByUser");
+        assert!(ms.contains("setstate:1:DeniedByUser"));
+        assert_eq!(us, "ms-settings:network-airplanemode");
         let (m2, u2) = classify_airplane_denial(2, "DeniedBySystem");
         assert!(m2.contains("system"));
         assert_eq!(u2, "ms-settings:network-airplanemode");

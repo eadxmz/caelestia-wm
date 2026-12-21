@@ -537,6 +537,11 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
             // 6) Unified config.yaml chord & hardware key lookup
             if is_down {
                 if let Some(act) = match_key_action(win, ctrl, alt, shift, vk, k.scan_code) {
+                    // Guard fullscreen toggle (Win+F / Win+Shift+M) against key auto-repeat
+                    // so holding the chord doesn't immediately exit fullscreen and re-tile peers.
+                    if act == KeyAction::ToggleMonocle && vk < 256 && SWALLOWED_VKS[vk as usize].load(Ordering::Relaxed) {
+                        return 1;
+                    }
                     dispatch_action(act, vk);
                     if win {
                         WIN_CHORD.store(true, Ordering::Relaxed);

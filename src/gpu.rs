@@ -50,6 +50,13 @@ extern "C" {
     pub fn gpu_bt_set_connected(addr: u64, connect: i32) -> i32;
     pub fn gpu_bt_query_devices(include_unpaired: i32, cb: unsafe extern "C" fn(*const u16, *const u16, u64, i32, i32, i32, *mut c_void), ctx: *mut c_void) -> i32;
     pub fn gpu_bt_pair_device(dev_id: *const u16) -> i32;
+    pub fn gpu_bt_unpair_device(dev_id: *const u16) -> i32;
+    fn gpu_desktop_surface_sig(out_sig: *mut u64) -> i32;
+}
+
+pub fn desktop_surface_sig() -> Option<u64> {
+    let mut sig = 0u64;
+    if unsafe { gpu_desktop_surface_sig(&mut sig) } != 0 { Some(sig) } else { None }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

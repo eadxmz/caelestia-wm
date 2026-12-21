@@ -1855,6 +1855,44 @@ fn palette_cache_put(key: (String, u64, u64), entry: PaletteCacheEntry) {
     }
 }
 
+fn write_thumb_bmp_for_matugen(bgra_224x136: &[u8], out_path: &Path) -> bool {
+    const W: usize = 224;
+    const H: usize = 136;
+    if bgra_224x136.len() != W * H * 4 {
+        return false;
+    }
+    let row_bytes = W * 3; // 672, already a multiple of 4
+    let img_bytes = row_bytes * H;
+    let file_size = 54 + img_bytes;
+    let mut bmp = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(W as i32).to_le_bytes());
+    bmp.extend_from_slice(&(H as i32).to_le_bytes()); // bottom-up
+    bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+    bmp.extend_from_slice(&24u16.to_le_bytes()); // 24bpp BGR
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..H).rev() {
+        let src_row = &bgra_224x136[y * W * 4..(y + 1) * W * 4];
+        for px in src_row.chunks_exact(4) {
+            bmp.push(px[0]);
+            bmp.push(px[1]);
+            bmp.push(px[2]);
+        }
+    }
+    fs::write(out_path, bmp).is_ok()
+}
+
 pub fn sync_theme_for_path(hint: Option<PathBuf>) {
     thread::spawn(move || {
         let Some(wp_path) = resolve_wallpaper_path(hint) else { return; };
@@ -1879,12 +1917,30 @@ pub fn sync_theme_for_path(hint: Option<PathBuf>) {
         let up = env::var("USERPROFILE").unwrap_or_default();
         let cargo_matugen = PathBuf::from(&up).join(r".cargo\bin\matugen.exe");
         let matugen = if cargo_matugen.exists() { cargo_matugen } else { PathBuf::from("matugen.exe") };
-        let wp_str = wp_path.to_string_lossy().to_string();
+        // Sample palette from a tiny 224x136 BMP thumbnail instead of parsing a full 4K image.
+        let tmp_bmp = env::temp_dir().join(format!("caelestia_matugen_{}.bmp", std::process::id()));
+        let cache_bgra = wall_cache_dir().join(format!("{}_224.bgra", wall_cache_key(&wp_path)));
+        let thumb_bytes = fs::read(&cache_bgra)
+            .ok()
+            .filter(|b| b.len() == 224 * 136 * 4)
+            .or_else(|| decode_wall_thumb_bytes(&wp_path));
+        let use_bmp = thumb_bytes
+            .as_deref()
+            .map(|b| write_thumb_bmp_for_matugen(b, &tmp_bmp))
+            .unwrap_or(false);
+        let input_path = if use_bmp {
+            tmp_bmp.to_string_lossy().to_string()
+        } else {
+            wp_path.to_string_lossy().to_string()
+        };
 
         let out = Command::new(&matugen)
-            .args(["image", &wp_str, "-j", "hex", "--source-color-index", "0", "--quiet", "--dry-run"])
+            .args(["image", &input_path, "-j", "hex", "--source-color-index", "0", "--quiet", "--dry-run"])
             .creation_flags(0x0800_0000)
             .output();
+        if use_bmp {
+            let _ = fs::remove_file(&tmp_bmp);
+        }
         let Ok(out) = out else { return; };
         if !out.status.success() { return; }
         let raw = String::from_utf8_lossy(&out.stdout);

@@ -223,6 +223,10 @@ pub const WM_APP_TITLE_CHANGED: u32 = 0x803A;
 pub const WM_APP_TRAY_MENU_READY: u32 = 0x803B;
 pub const WM_APP_AIRPLANE_DONE: u32 = 0x803D;
 pub const WM_APP_CAFFEINE_EXPIRED: u32 = 0x803E;
+pub const WM_APP_WP_OS_DONE: u32 = 0x803F;
+pub const WM_APP_FORGET_DONE: u32 = 0x8040;
+pub const WM_APP_SCAN_DONE: u32 = 0x8041;
+pub const PM_REMOVE: u32 = 0x0001;
 
 // WinEvents
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -314,7 +318,7 @@ pub struct GuiThreadInfo {
 pub const GUI_INMOVESIZE: u32 = 0x0002;
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -541,6 +545,7 @@ extern "system" {
     pub fn GetMenuItemCount(h_menu: *mut c_void) -> i32;
     pub fn GetMenuItemInfoW(h_menu: *mut c_void, item: u32, by_position: Bool, mii: *mut MENUITEMINFOW) -> Bool;
     pub fn GetSubMenu(h_menu: *mut c_void, pos: i32) -> *mut c_void;
+    pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
 }
 
 #[repr(C)]
@@ -1047,6 +1052,53 @@ pub fn is_caelestia_own_hwnd(hwnd: Hwnd) -> bool {
     )
 }
 
+/// Exact full-monitor wallpaper transition overlay bounds (zero DPI/rounding inset).
+#[inline]
+pub fn wallpaper_overlay_bounds(mon: Rect) -> Rect {
+    Rect {
+        left: mon.left,
+        top: mon.top,
+        right: mon.right.max(mon.left + 1),
+        bottom: mon.bottom.max(mon.top + 1),
+    }
+}
+
+/// Startup dock visibility state: ensures non-fullscreen startup initializes
+/// `CaelestiaSideDockWnd` visible, on-screen, un-offset, and opaque on the
+/// mirrored edge (`Bar = Top -> Dock = Left`, `Bar = Left -> Dock = Right`).
+pub fn startup_dock_visible_state(
+    dock_enabled: bool,
+    is_fullscreen: bool,
+    bar_pos: BarPos,
+    mon: Rect,
+    bar_thickness: i32,
+    bar_margin: i32,
+    dock_w: i32,
+    dock_h: i32,
+) -> (bool, Rect, f32, f32) {
+    let dock_edge = mirror_dock_edge_for_bar(bar_pos);
+    let w = dock_w.max(34);
+    let h = dock_h.max(100);
+    let min_top = if bar_pos == BarPos::Top { mon.top + bar_thickness + bar_margin + 10 } else { mon.top + 14 };
+    let max_bottom = if bar_pos == BarPos::Bottom { mon.bottom - bar_thickness - bar_margin - 10 } else { mon.bottom - 14 };
+    let mut y = mon.top + (mon.bottom - mon.top - h) / 2;
+    if y + h > max_bottom { y = max_bottom - h; }
+    if y < min_top { y = min_top; }
+    let x = match dock_edge {
+        BarPos::Right => {
+            let right_off = if bar_pos == BarPos::Right { 48 + bar_margin * 2 } else { 6 };
+            mon.right - right_off - w
+        }
+        BarPos::Left | BarPos::Top | BarPos::Bottom => {
+            let left_off = if bar_pos == BarPos::Left { 48 + bar_margin * 2 } else { 6 };
+            mon.left + left_off
+        }
+    };
+    let rect = Rect { left: x, top: y, right: x + w, bottom: y + h };
+    let show = dock_enabled && !is_fullscreen;
+    (show, rect, if show { 1.0 } else { 0.0 }, 0.0)
+}
+
 pub fn insert_above_desktop_hwnd(wp_hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
         struct Ctx { wp: Hwnd, last_app: Hwnd }
@@ -1070,6 +1122,13 @@ pub fn insert_above_desktop_hwnd(wp_hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) 
         let after = if ctx.last_app.is_null() { HWND_TOP } else { ctx.last_app };
         let _ = SetWindowPos(wp_hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+}
+
+/// Re-anchor `WP_TRANS_HWND` strictly above `WorkerW`/`Progman` and below normal
+/// windows/popups without hiding it when the wallpaper picker reopens or closes.
+pub fn ensure_wp_trans_above_desktop(wp_hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32) {
+    if wp_hwnd.is_null() { return; }
+    insert_above_desktop_hwnd(wp_hwnd, x, y, w, h);
 }
 
 pub fn hide_native_taskbar_quick() {
