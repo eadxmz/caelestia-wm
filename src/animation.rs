@@ -247,6 +247,8 @@ impl BezierCurve {
     pub const HYPR_DEFAULT: Self = Self::new(0.05, 0.9, 0.1, 1.05);
     /// Subtle workspace slide curve (gentle settle without extreme edge peek).
     pub const HYPR_WS: Self = Self::new(0.05, 0.9, 0.1, 1.02);
+    /// Smooth Hyprland ease-out (silky deceleration, zero frame-1 jump cliff or overshoot).
+    pub const HYPR_SMOOTH: Self = Self::new(0.22, 1.0, 0.36, 1.0);
     /// Crisp exponential ease-out with zero overshoot (ideal for tile moves & borders).
     pub const HYPR_SNAPPY: Self = Self::new(0.16, 1.0, 0.3, 1.0);
     /// Material 3 emphasized decelerate.
@@ -523,12 +525,12 @@ impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            window_move_secs: 0.145,
-            window_move_curve: BezierCurve::HYPR_SNAPPY,
-            window_fade_secs: 0.145,
-            window_fade_curve: BezierCurve::HYPR_SNAPPY,
-            workspace_secs: 0.25,
-            workspace_curve: BezierCurve::HYPR_WS,
+            window_move_secs: 0.20,
+            window_move_curve: BezierCurve::HYPR_SMOOTH,
+            window_fade_secs: 0.20,
+            window_fade_curve: BezierCurve::HYPR_SMOOTH,
+            workspace_secs: 0.28,
+            workspace_curve: BezierCurve::HYPR_SMOOTH,
             max_dt_secs: 0.05,
             output_scale: 1.0,
             damage_pad_px: 2,

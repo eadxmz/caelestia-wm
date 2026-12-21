@@ -58,10 +58,45 @@ pub fn delayed_gpu_progress(elapsed_ms: f64, delay_ms: f64, dur_ms: f64) -> Opti
     }
 }
 
-pub const WS_ANIM_DELAY_MS: f64 = 40.0;
-pub const WS_ANIM_DUR_MS: f64 = 250.0;
-pub const TILE_ANIM_DELAY_MS: f64 = 18.0;
-pub const TILE_ANIM_DUR_MS: f64 = 145.0;
+pub const WS_ANIM_DELAY_MS: f64 = 0.0;
+pub const WS_ANIM_DUR_MS: f64 = 280.0;
+pub const TILE_ANIM_DELAY_MS: f64 = 0.0;
+pub const TILE_ANIM_DUR_MS: f64 = 200.0;
+
+/// Strict per-workspace close-target guard: `Win+Q` may ONLY close a visible,
+/// uncloaked window belonging to `active_ws` (never bleeding to another WS).
+#[inline]
+pub fn resolve_close_target(
+    sys_fg: isize,
+    sys_fg_valid_on_active_ws: bool,
+    fallback: Option<isize>,
+    fallback_valid_on_active_ws: bool,
+) -> Option<isize> {
+    if sys_fg != 0 && sys_fg_valid_on_active_ws {
+        return Some(sys_fg);
+    }
+    if let Some(fb) = fallback {
+        if fb != 0 && fallback_valid_on_active_ws {
+            return Some(fb);
+        }
+    }
+    None
+}
+
+/// Ensures exiting `Win+F` fullscreen never restores to a monitor-covering rect
+/// (which would immediately re-trigger fullscreen detection).
+#[inline]
+pub fn sanitize_fullscreen_restore_rect(prev_rect: Rect, monitor: Rect, work_bounds: Rect) -> Rect {
+    let mw = (monitor.right - monitor.left).max(1);
+    let mh = (monitor.bottom - monitor.top).max(1);
+    let pw = prev_rect.right - prev_rect.left;
+    let ph = prev_rect.bottom - prev_rect.top;
+    if pw < 100 || ph < 80 || (pw >= mw - 4 && ph >= mh - 4) {
+        work_bounds
+    } else {
+        prev_rect
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum GpuThumbKind {
@@ -675,12 +710,63 @@ impl WmEngine {
 
     pub fn workspace_populated(&self) -> [bool; WS_COUNT] {
         let mut p = [false; WS_COUNT];
+        let mut ls = Vec::new();
         for i in 0..WS_COUNT {
-            p[i] = self.workspaces[i].tree.is_some()
-                || !self.workspaces[i].floating.is_empty()
-                || !self.workspaces[i].tab_parked.is_empty();
+            let ws = &self.workspaces[i];
+            ls.clear();
+            if let Some(ref t) = ws.tree { t.collect_leaves(&mut ls); }
+            ls.extend_from_slice(&ws.floating);
+            ls.extend_from_slice(&ws.tab_parked);
+            p[i] = ls.iter().any(|&hi| hi != 0 && unsafe { IsWindow(hi as Hwnd) != 0 });
         }
         p
+    }
+
+    fn prune_dead_hwnds(&mut self) {
+        for wi in 0..WS_COUNT {
+            let mut dead = Vec::new();
+            if let Some(ref t) = self.workspaces[wi].tree {
+                let mut ls = Vec::new();
+                t.collect_leaves(&mut ls);
+                for hi in ls {
+                    if hi == 0 || unsafe { IsWindow(hi as Hwnd) == 0 } {
+                        dead.push(hi);
+                    }
+                }
+            }
+            for dh in dead {
+                if let Some(t) = self.workspaces[wi].tree.take() {
+                    self.workspaces[wi].tree = t.remove(dh);
+                }
+                self.forget_hwnd_state(dh);
+            }
+            let mut dead_extra = Vec::new();
+            self.workspaces[wi].floating.retain(|&hi| {
+                if hi != 0 && unsafe { IsWindow(hi as Hwnd) != 0 } { true } else { dead_extra.push(hi); false }
+            });
+            self.workspaces[wi].tab_parked.retain(|&hi| {
+                if hi != 0 && unsafe { IsWindow(hi as Hwnd) != 0 } { true } else { dead_extra.push(hi); false }
+            });
+            for dh in dead_extra {
+                self.forget_hwnd_state(dh);
+            }
+            if let Some(fh) = self.workspaces[wi].focused {
+                if fh == 0 || unsafe { IsWindow(fh as Hwnd) == 0 } || self.find_ws_for(fh) != Some(wi) {
+                    self.workspaces[wi].focused = None;
+                }
+            }
+        }
+    }
+
+    fn is_closeable_on_active_ws(&self, hi: isize) -> bool {
+        if hi == 0 { return false; }
+        let h = hi as Hwnd;
+        if is_caelestia_own_hwnd(h) { return false; }
+        if self.find_ws_for(hi) != Some(self.active_ws) { return false; }
+        if self.hidden_by_ws.contains(&hi) || self.cloaked_by_us.contains(&hi) || self.monocle_parked.contains(&hi) {
+            return false;
+        }
+        unsafe { IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_window_cloaked(h) }
     }
 
     pub fn workspace_bounds(&self, cfg: &BarConfig, dock_reserve_left: i32) -> Rect {
@@ -2247,8 +2333,8 @@ impl WmEngine {
                     }
                     GpuThumbKind::Tile => {
                         let dur_s = (dur_ms / 1000.0) as f32;
-                        self.anim.set_window_move_from(anim_id, AnimRect::from(from), AnimRect::from(to), dur_s, BezierCurve::HYPR_SNAPPY, now_inst);
-                        self.anim.set_window_opacity_from(anim_id, 1.0, 0.0, dur_s, BezierCurve::HYPR_SNAPPY, now_inst);
+                        self.anim.set_window_move_from(anim_id, AnimRect::from(from), AnimRect::from(to), dur_s, BezierCurve::HYPR_SMOOTH, now_inst);
+                        self.anim.set_window_opacity_from(anim_id, 1.0, 0.0, dur_s, BezierCurve::HYPR_SMOOTH, now_inst);
                     }
                 }
                 let dest = Rect {
@@ -2278,7 +2364,7 @@ impl WmEngine {
         self.gpu_anim_delay_ms = delay_ms;
         self.gpu_anim_dur_ms = dur_ms;
         self.gpu_anim_start_ms = qpc_now_ms();
-        self.gpu_anim_settled = false;
+        self.gpu_anim_settled = delay_ms <= 0.0;
         self.animating = true;
         unsafe {
             // Keep overlay above normal app windows and strictly below bar/dock/border (TOPMOST).
@@ -2372,65 +2458,55 @@ impl WmEngine {
             let elapsed = now - self.gpu_anim_start_ms;
             if !self.animating {
                 self.clear_gpu_thumbs();
+            } else if elapsed >= self.gpu_anim_delay_ms + self.gpu_anim_dur_ms + 450.0 {
+                // Hard safety ceiling so thumbnails can never strand on stall.
+                self.clear_gpu_thumbs();
+                self.animating = false;
+            } else if elapsed < self.gpu_anim_delay_ms {
+                need_more = true;
             } else {
-                match delayed_gpu_progress(elapsed, self.gpu_anim_delay_ms, self.gpu_anim_dur_ms) {
-                    None => {
-                        // Silent settle delay before frame 1 moves (0% CPU).
-                        need_more = true;
+                if !self.gpu_anim_settled {
+                    self.gpu_anim_settled = true;
+                    self.anim.reset_clock(now_inst);
+                }
+                let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
+                let is_ws = self.gpu_anim_kind == GpuThumbKind::WsSwitch;
+                let mut any_visible_thumb = false;
+                for item in &mut self.gpu_thumbs {
+                    let Some(vis) = self.anim.window_visual(item.anim_id) else { continue };
+                    let sr = vis.screen_rect.to_snapped_physical(1.0);
+                    let (l, t, r, b) = if is_ws {
+                        let e_shrink = (1.0 - vis.opacity).clamp(0.0, 1.0);
+                        let w = (sr.right - sr.left) as f32;
+                        let h = (sr.bottom - sr.top) as f32;
+                        let ix = (w * 0.025 * e_shrink).round() as i32;
+                        let iy = (h * 0.025 * e_shrink).round() as i32;
+                        (sr.left + ix - m.left, sr.top + iy - m.top, sr.right - ix - m.left, sr.bottom - iy - m.top)
+                    } else {
+                        (sr.left - m.left, sr.top - m.top, sr.right - m.left, sr.bottom - m.top)
+                    };
+                    let op = ((item.start_opacity as f32) * vis.opacity).round().clamp(0.0, 255.0) as u8;
+                    if op > 2 { any_visible_thumb = true; }
+                    let cur_r = Rect { left: l, top: t, right: r.max(l), bottom: b.max(t) };
+                    if cur_r != item.last_rect || op != item.last_op {
+                        item.last_rect = cur_r;
+                        item.last_op = op;
+                        let props = DwmThumbnailProperties {
+                            dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+                            rc_destination: cur_r,
+                            rc_source: Rect::default(),
+                            opacity: op,
+                            f_visible: if op > 2 { 1 } else { 0 },
+                            f_source_client_area_only: 0,
+                        };
+                        unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
                     }
-                    Some(p) if p >= 1.0 => {
-                        let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
-                        self.clear_gpu_thumbs();
-                        self.animating = false;
-                        if self.anim.has_active() {
-                            need_more = true;
-                        }
-                    }
-                    Some(_) => {
-                        if !self.gpu_anim_settled {
-                            self.gpu_anim_settled = true;
-                            self.anim.reset_clock(now_inst);
-                        }
-                        let _ = self.anim.tick(now_inst, mon_anim, &mut self.anim_damage);
-                        let is_ws = self.gpu_anim_kind == GpuThumbKind::WsSwitch;
-                        let mut any_visible_thumb = false;
-                        for item in &mut self.gpu_thumbs {
-                            let Some(vis) = self.anim.window_visual(item.anim_id) else { continue };
-                            let sr = vis.screen_rect.to_snapped_physical(1.0);
-                            let (l, t, r, b) = if is_ws {
-                                let e_shrink = (1.0 - vis.opacity).clamp(0.0, 1.0);
-                                let w = (sr.right - sr.left) as f32;
-                                let h = (sr.bottom - sr.top) as f32;
-                                let ix = (w * 0.0175 * e_shrink).round() as i32;
-                                let iy = (h * 0.0175 * e_shrink).round() as i32;
-                                (sr.left + ix - m.left, sr.top + iy - m.top, sr.right - ix - m.left, sr.bottom - iy - m.top)
-                            } else {
-                                (sr.left - m.left, sr.top - m.top, sr.right - m.left, sr.bottom - m.top)
-                            };
-                            let op = ((item.start_opacity as f32) * vis.opacity).round().clamp(0.0, 255.0) as u8;
-                            if op > 2 { any_visible_thumb = true; }
-                            let cur_r = Rect { left: l, top: t, right: r.max(l), bottom: b.max(t) };
-                            if cur_r != item.last_rect || op != item.last_op {
-                                item.last_rect = cur_r;
-                                item.last_op = op;
-                                let props = DwmThumbnailProperties {
-                                    dw_flags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
-                                    rc_destination: cur_r,
-                                    rc_source: Rect::default(),
-                                    opacity: op,
-                                    f_visible: if op > 2 { 1 } else { 0 },
-                                    f_source_client_area_only: 0,
-                                };
-                                unsafe { let _ = DwmUpdateThumbnailProperties(item.thumb, &props); }
-                            }
-                        }
-                        if !self.anim.has_active() && !any_visible_thumb {
-                            self.clear_gpu_thumbs();
-                            self.animating = false;
-                        } else {
-                            need_more = true;
-                        }
-                    }
+                }
+                if !self.anim.has_active() && !any_visible_thumb {
+                    self.clear_gpu_thumbs();
+                    self.animating = false;
+                } else {
+                    need_more = true;
                 }
             }
         } else if self.anim.has_active() {
@@ -2767,8 +2843,8 @@ impl WmEngine {
                 need_more = true;
             }
         } else if self.border_anim.active {
-            let bp = ((now - self.border_anim.start_ms) / anim_ms().max(1.0)).clamp(0.0, 1.0) as f32;
-            let be = BezierCurve::HYPR_SNAPPY.sample(bp);
+            let bp = ((now - self.border_anim.start_ms) / 200.0).clamp(0.0, 1.0) as f32;
+            let be = BezierCurve::HYPR_SMOOTH.sample(bp);
             let r = crate::animation::Lerp::lerp(
                 AnimRect::from(self.border_anim.from),
                 AnimRect::from(self.border_anim.to),
@@ -3190,6 +3266,7 @@ impl WmEngine {
             WmAction::FocusWs(wi) if wi < WS_COUNT => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 if self.active_ws == wi { return; }
+                self.prune_dead_hwnds();
                 if let Some(fs) = self.fullscreen_state.take() {
                     self.restore_fullscreen_hwnd(&fs);
                 }
@@ -3241,7 +3318,7 @@ impl WmEngine {
                 self.enforce_z_order();
                 let now_inst = std::time::Instant::now();
                 self.anim.config.enabled = cfg.enable_animations;
-                self.anim.switch_workspace(wi, Vec2::new((dir as f32).abs() * 84.0, 0.0), now_inst);
+                self.anim.switch_workspace(wi, Vec2::new((dir as f32).abs() * 160.0, 0.0), now_inst);
                 if !outgoing_specs.is_empty() {
                     self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, old_ws, &outgoing_specs);
                 }
@@ -3393,10 +3470,15 @@ impl WmEngine {
                     let _ = self.insert_window_into_ws(self.active_ws, fg_is, bounds, false, true);
                     self.workspaces[self.active_ws].focused = Some(fg_is);
                 }
+                if let Some(ref fs) = self.fullscreen_state {
+                    if unsafe { IsWindow(fs.hwnd as Hwnd) == 0 } {
+                        self.fullscreen_state = None;
+                    }
+                }
                 let target_opt = if fg_is != 0 && self.find_ws_for(fg_is) == Some(self.active_ws) {
                     Some(fg_is)
-                } else if let Some(ref fs) = self.fullscreen_state {
-                    Some(fs.hwnd)
+                } else if self.fullscreen_state.as_ref().is_some_and(|fs| fs.ws_idx == self.active_ws) {
+                    self.fullscreen_state.as_ref().map(|fs| fs.hwnd)
                 } else {
                     self.focused_managed_hwnd()
                 };
@@ -3407,8 +3489,15 @@ impl WmEngine {
                     return;
                 }
                 let was_floating = self.workspaces[self.active_ws].floating.contains(&target);
-                let mut prev_rect = Rect::default();
-                unsafe { let _ = GetWindowRect(th, &mut prev_rect); }
+                let mut raw_prev = Rect::default();
+                unsafe { let _ = GetWindowRect(th, &mut raw_prev); }
+                let mut mi_t = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+                unsafe {
+                    let hmon = MonitorFromWindow(th, MONITOR_DEFAULTTONEAREST);
+                    if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi_t); }
+                }
+                let work_bounds = self.workspace_bounds(cfg, dock_reserve_left);
+                let prev_rect = sanitize_fullscreen_restore_rect(raw_prev, mi_t.rc_monitor, work_bounds);
                 let prev_style = unsafe { GetWindowLongW(th, GWL_STYLE) as u32 };
                 let prev_ex_style = unsafe { GetWindowLongW(th, GWL_EXSTYLE) as u32 };
                 let (next_fs, exited_fs) = toggle_fullscreen_state(
@@ -3463,36 +3552,33 @@ impl WmEngine {
                 self.scan_and_reconcile(cfg, dock_reserve_left, true);
             }
             WmAction::CloseFocused => {
+                self.prune_dead_hwnds();
                 let sys_fg = unsafe { GetForegroundWindow() as isize };
-                let fg = if sys_fg != 0
-                    && !is_caelestia_own_hwnd(sys_fg as Hwnd)
-                    && classify_window(sys_fg as Hwnd).kind == WinClassKind::Managed
-                {
-                    sys_fg
-                } else {
-                    self.focused_managed_hwnd().unwrap_or(0)
+                let sys_ok = self.is_closeable_on_active_ws(sys_fg);
+                let fb = self.workspaces[self.active_ws].focused;
+                let fb_ok = fb.is_some_and(|h| self.is_closeable_on_active_ws(h));
+                let Some(fg) = resolve_close_target(sys_fg, sys_ok, fb, fb_ok) else {
+                    return;
                 };
-                if fg != 0 && !is_caelestia_own_hwnd(fg as Hwnd) {
-                    let h = fg as Hwnd;
-                    let is_tray = self.close_to_tray_wins.contains(&fg)
-                        || matches!(window_class(h).as_str(), "FLUTTER_RUNNER_WIN32_WINDOW" | "SunAwtFrame");
-                    unsafe {
-                        let _ = PostMessageW(h, WM_SYSCOMMAND, SC_CLOSE, 0);
-                        let _ = PostMessageW(h, WM_CLOSE, 0, 0);
-                    }
-                    if is_tray {
-                        // Spawn non-blocking verifier: if a Flutter/tray app ignores WM_CLOSE+SC_CLOSE, hide it cleanly to tray.
-                        let hv = fg;
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(140));
-                            unsafe {
-                                let hw = hv as Hwnd;
-                                if IsWindow(hw) != 0 && IsWindowVisible(hw) != 0 {
-                                    let _ = ShowWindowAsync(hw, SW_HIDE);
-                                }
+                let h = fg as Hwnd;
+                let is_tray = self.close_to_tray_wins.contains(&fg)
+                    || matches!(window_class(h).as_str(), "FLUTTER_RUNNER_WIN32_WINDOW" | "SunAwtFrame");
+                unsafe {
+                    let _ = PostMessageW(h, WM_CLOSE, 0, 0);
+                }
+                if is_tray {
+                    // Non-blocking verifier for Flutter/tray apps that ignore WM_CLOSE.
+                    let hv = fg;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(140));
+                        unsafe {
+                            let hw = hv as Hwnd;
+                            if IsWindow(hw) != 0 && IsWindowVisible(hw) != 0 {
+                                let _ = PostMessageW(hw, WM_SYSCOMMAND, SC_CLOSE, 0);
+                                let _ = ShowWindowAsync(hw, SW_HIDE);
                             }
-                        });
-                    }
+                        }
+                    });
                 }
             }
             WmAction::MinimizeFocused => {
@@ -4353,15 +4439,25 @@ mod tests {
     fn delayed_gpu_anim_and_dwm_struct_tests() {
         // Exact Win32 x64 pack(1) DWM_THUMBNAIL_PROPERTIES ABI size
         assert_eq!(std::mem::size_of::<DwmThumbnailProperties>(), 45);
-        // Settle delay holds frame 0 before moving (Windows/Hyprland feel, 0 hitch)
-        assert_eq!(delayed_gpu_progress(0.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
-        assert_eq!(delayed_gpu_progress(39.9, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), None);
+        // Zero dead stall (0ms delay) for responsive Hyprland feel
+        assert_eq!(WS_ANIM_DELAY_MS, 0.0);
+        assert_eq!(TILE_ANIM_DELAY_MS, 0.0);
+        assert_eq!(delayed_gpu_progress(0.0, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), Some(0.0));
         // Progress advances smoothly after delay and clamps at 1.0
         assert!((delayed_gpu_progress(WS_ANIM_DELAY_MS + WS_ANIM_DUR_MS * 0.5, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS).unwrap() - 0.5).abs() < 0.01);
         assert_eq!(delayed_gpu_progress(WS_ANIM_DELAY_MS + WS_ANIM_DUR_MS, WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS), Some(1.0));
         // Tiling animation is strictly shorter than workspace switch animation
-        assert!(TILE_ANIM_DELAY_MS < WS_ANIM_DELAY_MS);
         assert!(TILE_ANIM_DUR_MS < WS_ANIM_DUR_MS);
+        // Win+Q never bleeds into another workspace when sys_fg/fallback are off-WS
+        assert_eq!(resolve_close_target(101, false, Some(202), false), None);
+        assert_eq!(resolve_close_target(101, false, Some(202), true), Some(202));
+        assert_eq!(resolve_close_target(101, true, Some(202), true), Some(101));
+        // Win+F restore sanitizes monitor-covering rects back to work_bounds
+        let mon = Rect { left: 0, top: 0, right: 1366, bottom: 768 };
+        let work = Rect { left: 46, top: 52, right: 1358, bottom: 760 };
+        let saved = Rect { left: 46, top: 52, right: 698, bottom: 760 };
+        assert_eq!(sanitize_fullscreen_restore_rect(mon, mon, work), work);
+        assert_eq!(sanitize_fullscreen_restore_rect(saved, mon, work), saved);
         // Stripped terminals MUST NOT be misclassified as fixed-size dialogs
         assert!(!is_truly_fixed_size(0x1600_0000, true, true));
         assert!(!is_truly_fixed_size(0x1600_0000, true, false));

@@ -475,8 +475,8 @@ fn refresh_hires_timer(c: &AppCtx) {
 
 fn sync_ws_pill_anim(c: &mut AppCtx, old_ws: usize) {
     if c.wm.active_ws != old_ws {
-        let dur = if c.cfg.enable_animations { 0.24 } else { 0.0 };
-        c.ws_pill_anim.retarget(c.wm.active_ws as f32, dur, animation::BezierCurve::HYPR_DEFAULT);
+        let dur = if c.cfg.enable_animations { 0.26 } else { 0.0 };
+        c.ws_pill_anim.retarget(c.wm.active_ws as f32, dur, animation::BezierCurve::HYPR_SMOOTH);
         refresh_hires_timer(c);
     }
 }
@@ -1906,6 +1906,13 @@ fn dispatch_wm_action(code: usize) {
     if matches!(act, WmAction::ToggleMonocle) {
         check_fullscreen_snip(c);
     }
+    if matches!(act, WmAction::CloseFocused) {
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            WM_DEBOUNCE_PENDING.store(true, Ordering::Release);
+            unsafe { let _ = SetTimer(mh, TIMER_WM_DEBOUNCE, 120, null_mut()); }
+        }
+    }
     // Atomic canonical `(active_ws, title, mode)` snapshot painted once immediately.
     let snap = c.wm.switch_snapshot();
     c.active_title = snap.title;
@@ -2044,6 +2051,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     return 0;
                 }
                 let _ = KillTimer(hwnd, TIMER_WM_DEBOUNCE);
+                // Always clear WM_DEBOUNCE_PENDING when cancelling TIMER_WM_DEBOUNCE,
+                // otherwise win_event_cb stops scheduling reconciles permanently!
+                WM_DEBOUNCE_PENDING.store(false, Ordering::Release);
                 c.wm.cancel_all_morphs();
                 c.wm.animating = false;
                 c.user_drag_hwnd = l_param;
