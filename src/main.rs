@@ -44,7 +44,7 @@ use hooks::{
     ALT_SPACE_PRESSED,
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
-use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output};
+use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output, should_emit_external_volume_ui};
 use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
@@ -2522,6 +2522,21 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             refresh_hires_timer(c);
             0
         }
+        WM_APP_VOLUME_CHANGED => {
+            let (vp, vm) = audio_backend().read();
+            if should_emit_external_volume_ui(c.vol_pct, c.vol_muted, vp, vm) {
+                c.vol_pct = vp;
+                c.vol_muted = vm;
+                render_bar();
+                if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
+                    render_popup();
+                }
+                if config::get_config_snapshot().hardware_keys.replace_native_osd {
+                    show_osd(true, vp, vm);
+                }
+            }
+            0
+        }
         WM_DEVICECHANGE => {
             if matches!(w_param, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) {
                 let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 250, null_mut());
@@ -2656,6 +2671,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         render_popup();
                     }
                     if old != c.clock_str || ac { render_bar(); }
+                    if ac {
+                        if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
+                            render_popup();
+                        }
+                        if config::get_config_snapshot().hardware_keys.replace_native_osd {
+                            show_osd(true, c.vol_pct, c.vol_muted);
+                        }
+                    }
                 }
                 TIMER_METRICS => {
                     hide_native_taskbar_quick();

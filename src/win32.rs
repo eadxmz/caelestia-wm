@@ -226,6 +226,7 @@ pub const WM_APP_CAFFEINE_EXPIRED: u32 = 0x803E;
 pub const WM_APP_WP_OS_DONE: u32 = 0x803F;
 pub const WM_APP_FORGET_DONE: u32 = 0x8040;
 pub const WM_APP_SCAN_DONE: u32 = 0x8041;
+pub const WM_APP_VOLUME_CHANGED: u32 = 0x8042;
 pub const PM_REMOVE: u32 = 0x0001;
 
 // WinEvents

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::win32::*;
@@ -179,12 +179,98 @@ pub fn is_bt_connected_but_not_default() -> bool {
     bt_connected_but_not_default_from_lists(&devs, &connected)
 }
 
+/// Pure helper: returns true only when an external audio notification changed
+/// the volume percentage or mute state (prevents double-OSD on self writes).
+#[inline]
+pub fn should_emit_external_volume_ui(old_pct: u32, old_muted: bool, new_pct: u32, new_muted: bool) -> bool {
+    old_pct != new_pct || old_muted != new_muted
+}
+
+// ---------------------------------------------------------------------------
+// Proper #[repr(C)] COM IAudioEndpointVolumeCallback (deadlock- & crash-safe)
+// ---------------------------------------------------------------------------
+
+const IID_IUNKNOWN: Guid = make_guid(0x00000000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const E_POINTER: i32 = 0x8000_4003u32 as i32;
+
+#[repr(C)]
+struct AepvCallbackVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    on_notify: unsafe extern "system" fn(*mut c_void, *const c_void) -> i32,
+}
+
+#[repr(C)]
+struct AepvCallback {
+    vtbl: *const AepvCallbackVtbl,
+    refs: AtomicU32,
+}
+
+#[inline]
+unsafe fn guid_eq(a: *const Guid, b: &Guid) -> bool {
+    if a.is_null() { return false; }
+    let ba = std::slice::from_raw_parts(a as *const u8, std::mem::size_of::<Guid>());
+    let bb = std::slice::from_raw_parts(b as *const Guid as *const u8, std::mem::size_of::<Guid>());
+    ba == bb
+}
+
+unsafe extern "system" fn aepv_cb_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if ppv.is_null() { return E_POINTER; }
+    if guid_eq(riid, &IID_IUNKNOWN) || guid_eq(riid, &IID_AEPV_CALLBACK) {
+        *ppv = this;
+        aepv_cb_add_ref(this);
+        0
+    } else {
+        *ppv = null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn aepv_cb_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const AepvCallback)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn aepv_cb_release(this: *mut c_void) -> u32 {
+    let cb = this as *mut AepvCallback;
+    let prev = (*cb).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(Box::from_raw(cb));
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn aepv_cb_on_notify(_this: *mut c_void, _p_notify: *const c_void) -> i32 {
+    // Lock-free: wake the UI thread to read the verified endpoint state.
+    let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !mh.is_null() {
+        let _ = PostMessageW(mh, WM_APP_VOLUME_CHANGED, 0, 0);
+    }
+    0
+}
+
+static AEPV_CB_VTBL: AepvCallbackVtbl = AepvCallbackVtbl {
+    query_interface: aepv_cb_qi,
+    add_ref: aepv_cb_add_ref,
+    release: aepv_cb_release,
+    on_notify: aepv_cb_on_notify,
+};
+
+fn create_aepv_callback() -> *mut c_void {
+    Box::into_raw(Box::new(AepvCallback {
+        vtbl: &AEPV_CB_VTBL,
+        refs: AtomicU32::new(1),
+    })) as *mut c_void
+}
+
 // ---------------------------------------------------------------------------
 // Audio endpoint state
 // ---------------------------------------------------------------------------
 
 struct AudioBackendInner {
     ep: *mut c_void,       // IAudioEndpointVolume (owned, refcount >= 1)
+    cb: *mut c_void,       // IAudioEndpointVolumeCallback (owned ref, unregistered on release)
     ep_id: Option<String>, // cached IMMDevice::GetId for stale detection
     volume_pct: u32,       // last known real volume
     muted: bool,           // last known real mute
@@ -197,6 +283,16 @@ unsafe impl Sync for AudioBackendInner {}
 
 impl AudioBackendInner {
     unsafe fn release_ep(&mut self) {
+        if !self.ep.is_null() && !self.cb.is_null() {
+            let unreg: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(vt(self.ep, AEPV_UNREGISTER_CALLBACK));
+            let _ = unreg(self.ep, self.cb);
+            aepv_cb_release(self.cb);
+            self.cb = null_mut();
+        } else if !self.cb.is_null() {
+            aepv_cb_release(self.cb);
+            self.cb = null_mut();
+        }
         if !self.ep.is_null() {
             release(self.ep);
             self.ep = null_mut();
@@ -226,6 +322,7 @@ impl AudioBackend {
     pub fn new() -> Self {
         let inner = Arc::new(Mutex::new(AudioBackendInner {
             ep: null_mut(),
+            cb: null_mut(),
             ep_id: None,
             volume_pct: 50,
             muted: false,
@@ -237,14 +334,9 @@ impl AudioBackend {
         this
     }
 
-    /// (Re)acquire the default eRender endpoint's IAudioEndpointVolume.
-    /// Called at startup, on WM_DEVICECHANGE, on set_default_output(), and on
-    /// stale endpoint detection.
-    ///
-    /// Note: we intentionally do NOT register IAudioEndpointVolumeCallback here;
-    /// the earlier raw Rust struct passed to qi_raw/RegisterControlChangeNotify
-    /// lacked a COM vtable and caused 0xc0000005 @ 0x4. Direct verified COM
-    /// calls on IAudioEndpointVolume (slots 7/9/14/15) are safe and reliable.
+    /// (Re)acquire the default eRender endpoint's IAudioEndpointVolume and
+    /// register a proper COM vtable IAudioEndpointVolumeCallback so Bluetooth
+    /// headphone (AVRCP) and external mixer volume changes notify immediately.
     pub fn rebind_endpoint(&self) {
         unsafe {
             let en = create_mm_enumerator();
@@ -278,6 +370,14 @@ impl AudioBackend {
                 g.volume_pct = pct;
                 g.muted = muted;
                 g.valid.store(true, Ordering::Relaxed);
+                let cb = create_aepv_callback();
+                let reg: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                    std::mem::transmute(vt(ep, AEPV_REGISTER_CALLBACK));
+                if reg(ep, cb) == 0 {
+                    g.cb = cb;
+                } else {
+                    aepv_cb_release(cb);
+                }
             } else {
                 g.release_ep();
             }
@@ -702,5 +802,32 @@ mod tests {
             ("id2".to_string(), "Headphones (WH-1000XM4)".to_string(), true),
         ];
         assert!(!bt_connected_but_not_default_from_lists(&devs_bt_def, &["WH-1000XM4".to_string()]));
+    }
+
+    #[test]
+    fn external_volume_ui_and_com_callback_vtable_tests() {
+        assert!(!should_emit_external_volume_ui(50, false, 50, false));
+        assert!(should_emit_external_volume_ui(50, false, 54, false));
+        assert!(should_emit_external_volume_ui(50, false, 50, true));
+
+        // Verify QueryInterface / AddRef / Release contract on our COM callback.
+        unsafe {
+            let cb = create_aepv_callback();
+            let mut out: *mut c_void = null_mut();
+            assert_eq!(aepv_cb_qi(cb, &IID_IUNKNOWN, &mut out), 0);
+            assert_eq!(out, cb);
+            assert_eq!(aepv_cb_release(out), 1);
+
+            out = null_mut();
+            assert_eq!(aepv_cb_qi(cb, &IID_AEPV_CALLBACK, &mut out), 0);
+            assert_eq!(out, cb);
+            assert_eq!(aepv_cb_release(out), 1);
+
+            out = null_mut();
+            assert_eq!(aepv_cb_qi(cb, &IID_IMMDEV_ENUM, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+
+            assert_eq!(aepv_cb_release(cb), 0);
+        }
     }
 }
