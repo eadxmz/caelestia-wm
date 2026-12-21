@@ -83,6 +83,20 @@ pub fn resolve_close_target(
     None
 }
 
+/// Pure monocle toggle (Hyprland `fullscreen 1`): keeps bar, dock, and focus
+/// border visible while maximizing the focused window across the work area.
+/// - Pressing `Win+F` enters monocle for `target`.
+/// - Focusing a different window while monocle is active switches monocle to it.
+/// - Pressing `Win+F` again on the same monocle window exits back to tiling.
+#[inline]
+pub fn toggle_monocle_state(cur_monocle: bool, cur_focused: Option<isize>, target: isize) -> (bool, isize) {
+    if cur_monocle && cur_focused == Some(target) {
+        (false, target)
+    } else {
+        (true, target)
+    }
+}
+
 /// Ensures exiting `Win+F` fullscreen never restores to a monitor-covering rect
 /// (which would immediately re-trigger fullscreen detection).
 #[inline]
@@ -3453,11 +3467,14 @@ impl WmEngine {
                 }
             }
             WmAction::ToggleMonocle => {
-                // Real per-HWND Win+F fullscreen toggle:
-                // - Exit runs BEFORE suppressed_hide so pressing Win+F again always restores.
-                // - Target resolves from the live foreground managed window, flushing/registering
-                //   a newly spawned terminal immediately instead of acting on a stale cached HWND.
-                // - Peers stay untouched underneath (no side-by-side retile displacing fullscreen).
+                // Hyprland-style monocle (`fullscreen 1`): maximizes the active window
+                // inside `workspace_bounds` while keeping the bar, side dock, and focus
+                // border visible, and cloaking peer windows so they never bleed through
+                // translucent terminals or tile side-by-side over the focused pane.
+                if let Some(fs) = self.fullscreen_state.take() {
+                    self.restore_fullscreen_hwnd(&fs);
+                }
+                if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
                 let fg_hwnd = unsafe { GetForegroundWindow() };
                 let fg_is = fg_hwnd as isize;
                 if fg_is != 0
@@ -3470,79 +3487,38 @@ impl WmEngine {
                     let _ = self.insert_window_into_ws(self.active_ws, fg_is, bounds, false, true);
                     self.workspaces[self.active_ws].focused = Some(fg_is);
                 }
-                if let Some(ref fs) = self.fullscreen_state {
-                    if unsafe { IsWindow(fs.hwnd as Hwnd) == 0 } {
-                        self.fullscreen_state = None;
-                    }
-                }
                 let target_opt = if fg_is != 0 && self.find_ws_for(fg_is) == Some(self.active_ws) {
                     Some(fg_is)
-                } else if self.fullscreen_state.as_ref().is_some_and(|fs| fs.ws_idx == self.active_ws) {
-                    self.fullscreen_state.as_ref().map(|fs| fs.hwnd)
                 } else {
                     self.focused_managed_hwnd()
                 };
                 let Some(target) = target_opt else { return; };
                 let th = target as Hwnd;
                 if unsafe { IsWindow(th) == 0 } {
-                    self.fullscreen_state = None;
                     return;
                 }
-                let was_floating = self.workspaces[self.active_ws].floating.contains(&target);
-                let mut raw_prev = Rect::default();
-                unsafe { let _ = GetWindowRect(th, &mut raw_prev); }
-                let mut mi_t = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
-                unsafe {
-                    let hmon = MonitorFromWindow(th, MONITOR_DEFAULTTONEAREST);
-                    if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi_t); }
-                }
-                let work_bounds = self.workspace_bounds(cfg, dock_reserve_left);
-                let prev_rect = sanitize_fullscreen_restore_rect(raw_prev, mi_t.rc_monitor, work_bounds);
-                let prev_style = unsafe { GetWindowLongW(th, GWL_STYLE) as u32 };
-                let prev_ex_style = unsafe { GetWindowLongW(th, GWL_EXSTYLE) as u32 };
-                let (next_fs, exited_fs) = toggle_fullscreen_state(
-                    self.fullscreen_state.as_ref(),
-                    target,
-                    self.active_ws,
-                    was_floating,
-                    prev_rect,
-                    prev_style,
-                    prev_ex_style,
-                );
-                if let Some(ex) = exited_fs {
-                    self.restore_fullscreen_hwnd(&ex);
-                }
-                self.fullscreen_state = next_fs.clone();
-                if let Some(ref enter) = next_fs {
-                    self.workspaces[self.active_ws].focused = Some(enter.hwnd);
-                    self.hide_border_clean();
-                    let eh = enter.hwnd as Hwnd;
-                    let mut mi = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: Rect::default(), rc_work: Rect::default(), dw_flags: 0 };
+                let cur_monocle = self.workspaces[self.active_ws].monocle;
+                let cur_focused = self.workspaces[self.active_ws].focused;
+                let (next_monocle, next_focused) = toggle_monocle_state(cur_monocle, cur_focused, target);
+                self.workspaces[self.active_ws].monocle = next_monocle;
+                self.workspaces[self.active_ws].focused = Some(next_focused);
+                if next_monocle {
                     unsafe {
-                        let hmon = MonitorFromWindow(eh, MONITOR_DEFAULTTONEAREST);
-                        if !hmon.is_null() { let _ = GetMonitorInfoW(hmon, &mut mi); }
                         WM_SELF_MOVING.store(true, Ordering::Relaxed);
-                        if IsZoomed(eh) != 0 { let _ = ShowWindow(eh, SW_RESTORE); }
-                        let fs_style = stripped_style_bits(enter.prev_style);
-                        if fs_style != enter.prev_style {
-                            let _ = SetWindowLongW(eh, GWL_STYLE, fs_style as i32);
-                        }
-                        let m = mi.rc_monitor;
-                        let _ = SetWindowPos(eh, HWND_TOP, m.left, m.top, (m.right - m.left).max(320), (m.bottom - m.top).max(200), SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+                        if IsZoomed(th) != 0 { let _ = ShowWindow(th, SW_RESTORE); }
                         WM_SELF_MOVING.store(false, Ordering::Relaxed);
                     }
-                    focus_hwnd_clean(eh);
-                } else {
-                    // Clean exit: reflow work area, re-show bar/dock/border with zero stuck flags.
-                    self.workspaces[self.active_ws].monocle = false;
+                    // Cloak all peer windows on active_ws FIRST, then stretch target to full work area.
                     self.apply_cloak_state();
                     self.apply_layout(cfg, dock_reserve_left, false);
-                    if let Some(fh) = self.workspaces[self.active_ws].focused {
-                        focus_hwnd_clean(fh as Hwnd);
-                    }
-                    self.update_border_target(cfg, false);
-                    self.enforce_z_order();
+                } else {
+                    // Uncloak peers and restore the tiled layout cleanly.
+                    self.apply_cloak_state();
+                    self.apply_layout(cfg, dock_reserve_left, cfg.enable_animations);
                 }
+                focus_hwnd_clean(th);
+                self.update_border_target(cfg, false);
+                self.enforce_z_order();
             }
             WmAction::Retile => {
                 if self.suppressed_hide || is_fullscreen_or_snip_active() { return; }
@@ -4458,6 +4434,10 @@ mod tests {
         let saved = Rect { left: 46, top: 52, right: 698, bottom: 760 };
         assert_eq!(sanitize_fullscreen_restore_rect(mon, mon, work), work);
         assert_eq!(sanitize_fullscreen_restore_rect(saved, mon, work), saved);
+        // Win+F monocle toggle keeps bar/dock/border visible inside work area
+        assert_eq!(toggle_monocle_state(false, Some(100), 100), (true, 100));
+        assert_eq!(toggle_monocle_state(true, Some(100), 100), (false, 100));
+        assert_eq!(toggle_monocle_state(true, Some(100), 200), (true, 200));
         // Stripped terminals MUST NOT be misclassified as fixed-size dialogs
         assert!(!is_truly_fixed_size(0x1600_0000, true, true));
         assert!(!is_truly_fixed_size(0x1600_0000, true, false));
