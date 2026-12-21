@@ -115,6 +115,7 @@ struct GpuSurface {
     int height;
     int surf_w;
     int surf_h;
+    int has_drawn;
     int has_xform;
     float last_op;
     float last_scale;
@@ -359,6 +360,7 @@ int gpu_begin_frame(GpuSurface* s, int w, int h) {
         if (s->surface) { s->surface->Release(); s->surface = nullptr; }
         s->surf_w = w;
         s->surf_h = h;
+        s->has_drawn = 0;
         if (FAILED(g_dcomp->CreateSurface((UINT)w, (UINT)h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s->surface)) || !s->surface) {
             s->surf_w = 0;
             s->surf_h = 0;
@@ -374,8 +376,12 @@ int gpu_begin_frame(GpuSurface* s, int w, int h) {
     }
     IDXGISurface* dxgi_surf = nullptr;
     s->offset = {0, 0};
+    // DirectComposition contract: the FIRST BeginDraw on a newly created IDCompositionSurface
+    // MUST update the entire surface (updateRect == nullptr); passing a smaller sub-rect like
+    // 34x386 on a 34x420 dock surface fails with E_INVALIDARG and leaves the window invisible!
     RECT dirty = { 0, 0, w, h };
-    HRESULT hr = s->surface->BeginDraw(&dirty, __uuidof(IDXGISurface), (void**)&dxgi_surf, &s->offset);
+    const RECT* update_rc = s->has_drawn ? &dirty : nullptr;
+    HRESULT hr = s->surface->BeginDraw(update_rc, __uuidof(IDXGISurface), (void**)&dxgi_surf, &s->offset);
     if (FAILED(hr) || !dxgi_surf) return 0;
 
     D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
@@ -408,6 +414,7 @@ void gpu_end_frame(GpuSurface* s) {
         s->active_bmp = nullptr;
     }
     s->surface->EndDraw();
+    s->has_drawn = 1;
     dcomp_commit();
 }
 
@@ -437,6 +444,7 @@ void gpu_release_surface_backing(GpuSurface* s) {
     s->height = 0;
     s->surf_w = 0;
     s->surf_h = 0;
+    s->has_drawn = 0;
     g_dcomp->Commit();
 }
 
