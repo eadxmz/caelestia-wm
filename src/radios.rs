@@ -354,25 +354,103 @@ pub enum BtForgetResult {
     Failed,
 }
 
+/// Pure parser for `pnputil /enum-devices` output: returns ONLY Instance IDs
+/// containing the exact 12-hex-character Bluetooth address (e.g. `E461F42C1E55`).
+pub fn extract_pnp_ids_for_bt_addr(enum_output: &str, addr: u64) -> Vec<String> {
+    if addr == 0 {
+        return Vec::new();
+    }
+    let hex = format!("{:012X}", addr & 0xFFFF_FFFF_FFFF);
+    let mut ids = Vec::new();
+    for line in enum_output.lines() {
+        let t = line.trim();
+        let rest = t
+            .strip_prefix("Instance ID:")
+            .or_else(|| t.strip_prefix("Instance Id:"))
+            .map(str::trim);
+        if let Some(id) = rest {
+            if !id.is_empty() && id.to_ascii_uppercase().contains(&hex) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Removes stale/phantom Bluetooth PnP nodes for a single device address
+/// (fixes classic Windows 11 ghost devices where `BluetoothRemoveDevice` returns
+/// `ERROR_NOT_FOUND` (1168) and WinRT `UnpairAsync` returns `Failed`).
+fn remove_bt_pnp_nodes_by_addr(addr: u64) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("pnputil.exe")
+        .args(["/enum-devices", "/connected"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    let mut ids = extract_pnp_ids_for_bt_addr(&String::from_utf8_lossy(&out.stdout), addr);
+    if let Ok(out_d) = std::process::Command::new("pnputil.exe")
+        .args(["/enum-devices", "/disconnected"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        for id in extract_pnp_ids_for_bt_addr(&String::from_utf8_lossy(&out_d.stdout), addr) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return false;
+    }
+    let mut any_ok = false;
+    for id in ids {
+        if let Ok(rm) = std::process::Command::new("pnputil.exe")
+            .args(["/remove-device", &id])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if rm.status.success() {
+                any_ok = true;
+            }
+        }
+    }
+    any_ok
+}
+
 pub fn bt_forget_ex(addr: u64, dev_id: &str) -> BtForgetResult {
     let rc = unsafe { BluetoothRemoveDevice(&addr as *const u64) };
     if rc == 0 {
+        // Also sweep any leftover phantom PnP nodes for this address so re-pairing starts clean.
+        let _ = remove_bt_pnp_nodes_by_addr(addr);
         return BtForgetResult::Removed;
     }
-    if rc == 1168 /* ERROR_NOT_FOUND — common for BLE-only devices */ {
-        if !dev_id.trim().is_empty() {
-            let wid = wide(dev_id);
-            let urc = unsafe { crate::gpu::gpu_bt_unpair_device(wid.as_ptr()) };
-            if urc == 0 {
+    if !dev_id.trim().is_empty() {
+        let wid = wide(dev_id);
+        let urc = unsafe { crate::gpu::gpu_bt_unpair_device(wid.as_ptr()) };
+        if urc == 0 {
+            let _ = remove_bt_pnp_nodes_by_addr(addr);
+            return BtForgetResult::Removed;
+        }
+        if urc == 3 /* AccessDenied */ {
+            if remove_bt_pnp_nodes_by_addr(addr) {
                 return BtForgetResult::Removed;
             }
-            if urc == 3 /* AccessDenied */ {
-                return BtForgetResult::NeedsSettings;
-            }
+            return BtForgetResult::NeedsSettings;
         }
-        return BtForgetResult::NeedsSettings;
     }
-    BtForgetResult::Failed
+    // Tier 3 fallback: remove ghost/phantom BTHENUM/BTHLE nodes directly via pnputil.
+    if remove_bt_pnp_nodes_by_addr(addr) {
+        return BtForgetResult::Removed;
+    }
+    if rc == 1168 {
+        BtForgetResult::NeedsSettings
+    } else {
+        BtForgetResult::Failed
+    }
 }
 
 pub fn bt_forget(addr: u64) -> bool {
@@ -967,6 +1045,15 @@ mod tests {
         assert!(super::should_run_bt_heal(0.0, 1000.0, 20_000.0, true));
         assert!(!super::should_run_bt_heal(1000.0, 15_000.0, 20_000.0, true));
         assert!(super::should_run_bt_heal(1000.0, 21_500.0, 20_000.0, true));
+
+        // Exact BT address matching in pnputil output (never touches other devices)
+        let sample = "\
+Instance ID:                BTHENUM\\{0000110e-0000-1000-8000-00805f9b34fb}\\8&1caa&0&E461F42C1E55_C00000000\n\
+Instance ID:                BTHENUM\\DEV_D7E0413759AA\\8&1caa&0&0000\n\
+Instance ID:                BTHENUM\\{0000110b-0000-1000-8000-00805f9b34fb}\\8&1caa&0&e461f42c1e55_C00000000\n";
+        let ids = super::extract_pnp_ids_for_bt_addr(sample, 0xE461F42C1E55);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|s| s.to_ascii_uppercase().contains("E461F42C1E55")));
     }
 
     #[test]
