@@ -2889,6 +2889,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         WM_DEVICECHANGE => {
             if matches!(w_param, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) {
                 schedule_audio_rebind(hwnd);
+                // Refresh BT/Wi-Fi bar badge immediately on device arrival/dropout
+                // instead of waiting up to 30s for TIMER_NET_SLOW.
+                spawn_snapshot_refresh(false);
             }
             0
         }
@@ -3708,7 +3711,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                     thread::spawn(move || {
                                         let Some(_g) = ForgetPendingGuard::acquire() else { return; };
                                         let ok = wifi_forget(&ssid, &prof);
-                                        spawn_snapshot_refresh(false);
+                                        let st = if ok { format!("Forgot {}", ssid) } else { format!("Could not forget {}", ssid) };
+                                        radios::post_radio_status_snapshot(st, false);
                                         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
                                         if !mh.is_null() {
                                             let bx = Box::into_raw(Box::new(ForgetDoneMsg { is_wifi: true, ok, needs_settings: false, label: ssid }));
@@ -3727,8 +3731,14 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             if net.connected {
                                 c.statuses.set_wifi(format!("Disconnecting {}...", net.ssid), now_u, STATUS_TTL_MS);
                                 render_popup();
-                                wifi_disconnect();
-                                spawn_snapshot_refresh(false);
+                                let ssid_d = net.ssid.clone();
+                                thread::spawn(move || {
+                                    let ok = wifi_disconnect();
+                                    let st = if ok { format!("Disconnected {}", ssid_d) } else { format!("Could not disconnect {}", ssid_d) };
+                                    radios::post_radio_status_snapshot(st, false);
+                                    thread::sleep(Duration::from_millis(800));
+                                    spawn_snapshot_refresh(false);
+                                });
                             } else if !net.saved && net.secured {
                                 c.wifi_auth_ssid = Some(net.ssid);
                                 c.wifi_auth_auth = net.auth_alg;
@@ -3838,7 +3848,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                     thread::spawn(move || {
                                         let Some(_g) = ForgetPendingGuard::acquire() else { return; };
                                         let res = bt_forget_ex(addr, &dev_id);
-                                        spawn_snapshot_refresh(false);
+                                        let st = match res {
+                                            BtForgetResult::Removed => format!("Removed {}", dname),
+                                            BtForgetResult::NeedsSettings => format!("Remove {} in Bluetooth Settings", dname),
+                                            BtForgetResult::Failed => format!("Could not remove {}", dname),
+                                        };
+                                        radios::post_radio_status_snapshot(st, false);
                                         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
                                         if !mh.is_null() {
                                             let bx = Box::into_raw(Box::new(ForgetDoneMsg {
@@ -3869,10 +3884,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 let ok = bt_toggle_device(d_addr, nxt_conn);
                                 let st = format_bt_toggle_status(&d_name, nxt_conn, ok, d_ble);
                                 radios::post_radio_status_snapshot(st, false);
-                                if ok && nxt_conn {
-                                    thread::sleep(Duration::from_millis(1000));
+                                if ok {
+                                    thread::sleep(Duration::from_millis(700));
                                     spawn_snapshot_refresh(false);
-                                    thread::sleep(Duration::from_millis(1800));
+                                    thread::sleep(Duration::from_millis(1400));
                                     spawn_snapshot_refresh(false);
                                 }
                             });

@@ -218,16 +218,16 @@ pub fn popup_dimensions_ext(
         PopupKind::Volume => (280, 108),
         PopupKind::Wifi => {
             if wifi_auth {
-                (368, 198)
+                (392, 198)
             } else {
-                (368, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380))
+                (392, (108 + wifi_len.clamp(1, 6) as i32 * 34 + 34).min(380))
             }
         }
         PopupKind::Bluetooth => {
             let p_rows = bt_len.clamp(1, 6) as i32;
             let nb_rows = bt_nearby_len.min(4) as i32;
             let extra = if nb_rows > 0 { 26 + nb_rows * 34 } else { 0 };
-            (368, (72 + p_rows * 36 + extra + 42).min(468))
+            (392, (72 + p_rows * 36 + extra + 42).min(468))
         }
         PopupKind::ControlCenter => (390, cc_tab0_layout().popup_h),
         PopupKind::Power => (340, 224),
@@ -564,10 +564,13 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         let row_w = if can_forget { (pw - 84) as f32 } else { (pw - 24) as f32 };
                         if net.connected || hov {
                             fill_round(12.0, ry, row_w, 30.0, 8.0, if net.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x22FF_FFFF });
+                            if net.connected {
+                                fill_round(14.0, ry + 7.0, 3.0, 16.0, 1.5, if hov { 0xFFF3_8BA8 } else { accent });
+                            }
                         }
-                        draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 18.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
-                        let name_w = if can_forget { (pw - 190) as f32 } else { (pw - 134) as f32 };
-                        draw_text(11.5, net.connected, Align::Left, fg, 42.0, ry, name_w, 30.0, &net.ssid);
+                        draw_icon(11.5, Align::Center, if net.connected { accent } else { sec }, 20.0, ry, 20.0, 30.0, if net.secured { "\u{E72E}" } else { "\u{E701}" });
+                        let name_w = if can_forget { (pw - 202) as f32 } else { (pw - 138) as f32 };
+                        draw_text(11.5, net.connected, Align::Left, fg, 44.0, ry, name_w, 30.0, &net.ssid);
                         let badge = submenu_action_label(net.connected, hov, net.saved || !net.secured, net.signal, false);
                         let bcol = if net.connected {
                             if hov { 0xFFF3_8BA8 } else { accent }
@@ -576,8 +579,8 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         } else {
                             0xFFA6_ADC8
                         };
-                        let badge_x = if can_forget { (pw - 140) as f32 } else { (pw - 94) as f32 };
-                        let badge_w = if can_forget { 68.0 } else { 74.0 };
+                        let badge_x = if can_forget { (pw - 150) as f32 } else { (pw - 98) as f32 };
+                        let badge_w = if can_forget { 68.0 } else { 76.0 };
                         draw_text(9.8, hov, Align::Right, bcol, badge_x, ry, badge_w, 30.0, &badge);
                         if can_forget {
                             let fkey = format!("wifi:{}", net.ssid);
@@ -635,10 +638,13 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         let row_w = (pw - 84) as f32;
                         if dev.connected || hov {
                             fill_round(12.0, ry, row_w, 32.0, 8.0, if dev.connected { if hov { 0x35F3_8BA8 } else { accent_soft } } else { 0x20FF_FFFF });
+                            if dev.connected {
+                                fill_round(14.0, ry + 8.0, 3.0, 16.0, 1.5, if hov { 0xFFF3_8BA8 } else { accent });
+                            }
                         }
-                        draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 18.0, ry, 22.0, 32.0, "\u{E702}");
+                        draw_icon(12.5, Align::Center, if dev.connected { accent } else { sec }, 20.0, ry, 22.0, 32.0, "\u{E702}");
                         let label = if dev.is_ble { format!("{} [BLE]", dev.name) } else { dev.name.clone() };
-                        draw_text(11.0, dev.connected, Align::Left, fg, 44.0, ry, (pw - 192) as f32, 32.0, &label);
+                        draw_text(11.0, dev.connected, Align::Left, fg, 46.0, ry, (pw - 204) as f32, 32.0, &label);
                         let badge = submenu_action_label(dev.connected, hov, true, 0, true);
                         let bcol = if dev.connected {
                             if hov { 0xFFF3_8BA8 } else { 0xFFA6_E3A1 }
@@ -647,7 +653,7 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
                         } else {
                             0xFF8C_92AA
                         };
-                        draw_text(9.8, hov, Align::Right, bcol, (pw - 140) as f32, ry, 68.0, 32.0, &badge);
+                        draw_text(9.8, hov, Align::Right, bcol, (pw - 150) as f32, ry, 68.0, 32.0, &badge);
                         let fkey = format!("bt:{}", dev.addr);
                         let armed = st.forget_key == Some(fkey.as_str());
                         let fhov = st.hover == 400 + bi as i32;

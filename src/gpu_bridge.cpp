@@ -1172,16 +1172,50 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
     bdi.dwSize = sizeof(bdi);
     bdi.Address.ullLong = addr;
     if (BluetoothGetDeviceInfo(nullptr, &bdi) == ERROR_SUCCESS) {
-        DWORD flag = connect ? BLUETOOTH_SERVICE_ENABLE : BLUETOOTH_SERVICE_DISABLE;
+        if (!connect) {
+            // Already disconnected? Report success immediately.
+            if (!bdi.fConnected) return 0;
+            // Cleanly drop the ACL link via IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C)
+            // WITHOUT calling BLUETOOTH_SERVICE_DISABLE (which uninstalls A2DP/HFP!).
+            const DWORD IOCTL_BTH_DISCONNECT_DEVICE = 0x0041000C;
+            BLUETOOTH_FIND_RADIO_PARAMS frp;
+            memset(&frp, 0, sizeof(frp));
+            frp.dwSize = sizeof(frp);
+            HANDLE hRadio = nullptr;
+            HBLUETOOTH_RADIO_FIND hFind = BluetoothFindFirstRadio(&frp, &hRadio);
+            if (hFind) {
+                int any_disc = 0;
+                do {
+                    if (hRadio) {
+                        DWORD br = 0;
+                        uint64_t bth_addr = addr;
+                        if (DeviceIoControl(hRadio, IOCTL_BTH_DISCONNECT_DEVICE, &bth_addr, sizeof(bth_addr), nullptr, 0, &br, nullptr)) {
+                            any_disc = 1;
+                        }
+                        CloseHandle(hRadio);
+                    }
+                    hRadio = nullptr;
+                } while (BluetoothFindNextRadio(hFind, &hRadio));
+                BluetoothFindRadioClose(hFind);
+                if (any_disc) return 0;
+            }
+            // Verify if the link already dropped concurrently.
+            BLUETOOTH_DEVICE_INFO bdi2;
+            memset(&bdi2, 0, sizeof(bdi2));
+            bdi2.dwSize = sizeof(bdi2);
+            bdi2.Address.ullLong = addr;
+            if (BluetoothGetDeviceInfo(nullptr, &bdi2) == ERROR_SUCCESS && !bdi2.fConnected) return 0;
+            return -3;
+        }
         int any_ok = 0;
         for (int attempt = 0; attempt < 2 && !any_ok; attempt++) {
             for (int i = 0; i < 5; i++) {
-                DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], flag);
-                if (rc == ERROR_SUCCESS || (connect && rc == 1056 /* ERROR_SERVICE_ALREADY_ACTIVE */)) {
+                DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], BLUETOOTH_SERVICE_ENABLE);
+                if (rc == ERROR_SUCCESS || rc == 1056 /* ERROR_SERVICE_ALREADY_ACTIVE */) {
                     any_ok = 1;
                 }
             }
-            if (!any_ok && connect && attempt == 0) {
+            if (!any_ok && attempt == 0) {
                 Sleep(180);
             }
         }
