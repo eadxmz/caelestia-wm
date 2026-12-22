@@ -454,11 +454,28 @@ extern "system" {
     pub fn WlanFreeMemory(mem: *mut c_void);
 }
 
+#[repr(C)]
+pub struct BluetoothFindRadioParams {
+    pub dw_size: u32,
+}
+#[repr(C)]
+pub struct BluetoothRadioInfo {
+    pub dw_size: u32,
+    pub address: u64,
+    pub sz_name: [u16; 248],
+    pub ul_class_of_device: u32,
+    pub lmp_subversion: u16,
+    pub manufacturer: u16,
+}
+
 #[link(name = "bthprops")]
 extern "system" {
     fn BluetoothFindFirstDevice(sp: *const BluetoothDeviceSearchParams, di: *mut BluetoothDeviceInfo) -> Handle;
     fn BluetoothFindNextDevice(hf: Handle, di: *mut BluetoothDeviceInfo) -> Bool;
     fn BluetoothFindDeviceClose(hf: Handle) -> Bool;
+    fn BluetoothFindFirstRadio(p: *const BluetoothFindRadioParams, h_radio: *mut Handle) -> Handle;
+    fn BluetoothFindRadioClose(hf: Handle) -> Bool;
+    fn BluetoothGetRadioInfo(h_radio: Handle, info: *mut BluetoothRadioInfo) -> u32;
 }
 
 #[derive(Clone)]
@@ -483,6 +500,13 @@ pub struct BtItem {
     pub is_ble: bool,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum StatusScope {
+    Wifi,
+    Bt,
+    Airplane,
+}
+
 pub struct NetBtSnapshot {
     pub op_gen: usize,
     pub wifi_radio_on: bool,
@@ -494,6 +518,48 @@ pub struct NetBtSnapshot {
     pub bt_devs: Vec<BtItem>,
     pub bt_nearby: Option<Vec<BtItem>>,
     pub status: Option<String>,
+    pub status_scope: StatusScope,
+}
+
+/// Formats a Windows Classic Bluetooth AEP DeviceInformation.Id from local & remote MACs.
+pub fn format_bt_aep_id(local_addr: u64, remote_addr: u64) -> String {
+    if local_addr == 0 || remote_addr == 0 {
+        return String::new();
+    }
+    let fmt = |a: u64| {
+        format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            (a >> 40) & 0xFF,
+            (a >> 32) & 0xFF,
+            (a >> 24) & 0xFF,
+            (a >> 16) & 0xFF,
+            (a >> 8) & 0xFF,
+            a & 0xFF
+        )
+    };
+    format!("Bluetooth#Bluetooth{}-{}", fmt(local_addr), fmt(remote_addr))
+}
+
+pub fn local_bt_radio_addr() -> u64 {
+    unsafe {
+        let p = BluetoothFindRadioParams { dw_size: size_of::<BluetoothFindRadioParams>() as u32 };
+        let mut h_radio: Handle = null_mut();
+        let hf = BluetoothFindFirstRadio(&p, &mut h_radio);
+        if hf.is_null() {
+            return 0;
+        }
+        let mut addr = 0u64;
+        if !h_radio.is_null() {
+            let mut ri: BluetoothRadioInfo = zeroed();
+            ri.dw_size = size_of::<BluetoothRadioInfo>() as u32;
+            if BluetoothGetRadioInfo(h_radio, &mut ri) == 0 {
+                addr = ri.address;
+            }
+            let _ = CloseHandle(h_radio);
+        }
+        let _ = BluetoothFindRadioClose(hf);
+        addr
+    }
 }
 
 pub fn query_radio_states() -> (Option<bool>, Option<bool>) {
@@ -606,11 +672,21 @@ pub fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem
         );
     }
 
-    // Merge Win32 Classic BluetoothFindFirstDevice fallback so nothing can be missed
+    let local_mac = local_bt_radio_addr();
+    // Merge Win32 Classic BluetoothFindFirstDevice fallback so nothing can be missed.
+    // When `include_unpaired` is true, also run a real Classic inquiry (`fIssueInquiry=1`,
+    // `cTimeoutMultiplier=3` ~3.8s) because WinRT AEP DeviceWatcher alone can miss
+    // discoverable Classic audio devices on Intel 7260 adapters.
     unsafe {
         let sp = BluetoothDeviceSearchParams {
             dw_size: size_of::<BluetoothDeviceSearchParams>() as u32,
-            ret_auth: 1, ret_rem: 1, ret_unk: 0, ret_conn: 1, issue_inq: 0, timeout_mult: 0, h_radio: null_mut(),
+            ret_auth: 1,
+            ret_rem: 1,
+            ret_unk: 0,
+            ret_conn: 1,
+            issue_inq: 0,
+            timeout_mult: 0,
+            h_radio: null_mut(),
         };
         let mut di: BluetoothDeviceInfo = zeroed();
         di.dw_size = size_of::<BluetoothDeviceInfo>() as u32;
@@ -623,10 +699,13 @@ pub fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem
                     if let Some(ex) = raw.iter_mut().find(|d| d.addr != 0 && d.addr == di.addr) {
                         ex.connected = ex.connected || (di.connected != 0);
                         ex.paired = ex.paired || (di.remembered != 0) || (di.authenticated != 0);
+                        if ex.id.is_empty() {
+                            ex.id = format_bt_aep_id(local_mac, di.addr);
+                        }
                     } else {
                         raw.push(BtItem {
                             name,
-                            id: String::new(),
+                            id: format_bt_aep_id(local_mac, di.addr),
                             addr: di.addr,
                             connected: di.connected != 0,
                             paired: (di.remembered != 0) || (di.authenticated != 0),
@@ -637,6 +716,46 @@ pub fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem
                 if BluetoothFindNextDevice(hf, &mut di) == 0 { break; }
             }
             let _ = BluetoothFindDeviceClose(hf);
+        }
+        if include_unpaired {
+            let sp_inq = BluetoothDeviceSearchParams {
+                dw_size: size_of::<BluetoothDeviceSearchParams>() as u32,
+                ret_auth: 0,
+                ret_rem: 0,
+                ret_unk: 1,
+                ret_conn: 0,
+                issue_inq: 1,
+                timeout_mult: 3, // ~3.84s real Classic inquiry
+                h_radio: null_mut(),
+            };
+            let mut di2: BluetoothDeviceInfo = zeroed();
+            di2.dw_size = size_of::<BluetoothDeviceInfo>() as u32;
+            let hf2 = BluetoothFindFirstDevice(&sp_inq, &mut di2);
+            if !hf2.is_null() {
+                loop {
+                    let end = di2.name.iter().position(|&c| c == 0).unwrap_or(di2.name.len());
+                    let name = String::from_utf16_lossy(&di2.name[..end]).trim().to_string();
+                    let is_paired = (di2.remembered != 0) || (di2.authenticated != 0);
+                    if !name.is_empty() && !is_paired && di2.addr != 0 {
+                        if let Some(ex) = raw.iter_mut().find(|d| d.addr == di2.addr) {
+                            if ex.id.is_empty() {
+                                ex.id = format_bt_aep_id(local_mac, di2.addr);
+                            }
+                        } else {
+                            raw.push(BtItem {
+                                name,
+                                id: format_bt_aep_id(local_mac, di2.addr),
+                                addr: di2.addr,
+                                connected: false,
+                                paired: false,
+                                is_ble: false,
+                            });
+                        }
+                    }
+                    if BluetoothFindNextDevice(hf2, &mut di2) == 0 { break; }
+                }
+                let _ = BluetoothFindDeviceClose(hf2);
+            }
         }
     }
 
@@ -651,6 +770,13 @@ pub fn query_bt_all_internal(include_unpaired: bool) -> (Vec<BtItem>, Vec<BtItem
             target.push(item);
         }
     }
+    // Never show already-paired devices duplicated inside "Nearby Unpaired".
+    nearby_out.retain(|nb| {
+        !paired_out.iter().any(|p| {
+            (nb.addr != 0 && p.addr == nb.addr)
+                || (nb.addr == 0 && p.name.eq_ignore_ascii_case(&nb.name))
+        })
+    });
     paired_out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
     nearby_out.sort_by(|a, b| a.name.cmp(&b.name));
     (paired_out, nearby_out)
@@ -717,6 +843,7 @@ fn post_net_snapshot_ext(gen: usize, bt_nearby: Option<Vec<BtItem>>, status: Opt
         bt_devs: bts,
         bt_nearby,
         status,
+        status_scope: StatusScope::Wifi,
     });
     let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
     if !mh.is_null() {
@@ -934,6 +1061,7 @@ pub fn spawn_bt_scan_nearby() {
             bt_devs: bts,
             bt_nearby: Some(nearby),
             status,
+            status_scope: StatusScope::Bt,
         });
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() {

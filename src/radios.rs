@@ -377,6 +377,17 @@ pub fn extract_pnp_ids_for_bt_addr(enum_output: &str, addr: u64) -> Vec<String> 
     ids
 }
 
+/// Sorts PnP Instance IDs so child service nodes (e.g. `\{0000110b-...}`) are
+/// removed before parent `DEV_` nodes.
+pub fn sort_pnp_ids_children_first(ids: &[String]) -> Vec<String> {
+    let mut out = ids.to_vec();
+    out.sort_by_key(|id| {
+        let up = id.to_ascii_uppercase();
+        if up.contains("\\DEV_") { 1u8 } else { 0u8 }
+    });
+    out
+}
+
 /// Removes stale/phantom Bluetooth PnP nodes for a single device address
 /// (fixes classic Windows 11 ghost devices where `BluetoothRemoveDevice` returns
 /// `ERROR_NOT_FOUND` (1168) and WinRT `UnpairAsync` returns `Failed`).
@@ -406,10 +417,15 @@ fn remove_bt_pnp_nodes_by_addr(addr: u64) -> bool {
     if ids.is_empty() {
         return false;
     }
+    let ordered = sort_pnp_ids_children_first(&ids);
     let mut any_ok = false;
-    for id in ids {
+    for id in ordered {
+        let mut args = vec!["/remove-device", id.as_str()];
+        if id.to_ascii_uppercase().contains("\\DEV_") {
+            args.push("/subtree");
+        }
         if let Ok(rm) = std::process::Command::new("pnputil.exe")
-            .args(["/remove-device", &id])
+            .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
@@ -428,8 +444,13 @@ pub fn bt_forget_ex(addr: u64, dev_id: &str) -> BtForgetResult {
         let _ = remove_bt_pnp_nodes_by_addr(addr);
         return BtForgetResult::Removed;
     }
-    if !dev_id.trim().is_empty() {
-        let wid = wide(dev_id);
+    let effective_id = if !dev_id.trim().is_empty() {
+        dev_id.trim().to_string()
+    } else {
+        crate::sys::format_bt_aep_id(crate::sys::local_bt_radio_addr(), addr)
+    };
+    if !effective_id.is_empty() {
+        let wid = wide(&effective_id);
         let urc = unsafe { crate::gpu::gpu_bt_unpair_device(wid.as_ptr()) };
         if urc == 0 {
             let _ = remove_bt_pnp_nodes_by_addr(addr);
@@ -591,6 +612,7 @@ pub fn spawn_snapshot_refresh(include_bt_nearby: bool) {
             bt_devs: bts,
             bt_nearby: if include_bt_nearby { Some(nearby) } else { None },
             status: None,
+            status_scope: crate::sys::StatusScope::Wifi,
         };
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() {
@@ -609,8 +631,8 @@ pub fn next_op_gen() -> usize {
 }
 
 /// Captures a fresh radio/Wi-Fi/BT snapshot on the current worker thread and
-/// posts it with an optional scoped status message to `MAIN_HWND`.
-pub fn post_radio_status_snapshot(status: String, include_bt_nearby: bool) {
+/// posts it with an explicitly scoped status message to `MAIN_HWND`.
+pub fn post_radio_status_snapshot(scope: crate::sys::StatusScope, status: String, include_bt_nearby: bool) {
     let gen = next_op_gen();
     let (wr_opt, br_opt) = crate::sys::query_radio_states();
     let (wc, ssid, sig, nets) = wifi_refresh();
@@ -626,6 +648,7 @@ pub fn post_radio_status_snapshot(status: String, include_bt_nearby: bool) {
         bt_devs: bts,
         bt_nearby: if include_bt_nearby { Some(nearby) } else { None },
         status: Some(status),
+        status_scope: scope,
     };
     let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
     if !mh.is_null() {
@@ -1113,6 +1136,20 @@ Instance ID:                BTHENUM\\{0000110b-0000-1000-8000-00805f9b34fb}\\8&1
         let ids = super::extract_pnp_ids_for_bt_addr(sample, 0xE461F42C1E55);
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|s| s.to_ascii_uppercase().contains("E461F42C1E55")));
+
+        // Children-first PnP removal ordering & AEP ID formatting
+        let unordered = vec![
+            "BTHENUM\\DEV_E461F42C1E55\\8&1caa&0&BLUETOOTHDEVICE_E461F42C1E55".to_string(),
+            "BTHENUM\\{0000110b-0000-1000-8000-00805f9b34fb}\\8&1caa&0&E461F42C1E55".to_string(),
+        ];
+        let ordered = super::sort_pnp_ids_children_first(&unordered);
+        assert!(ordered[0].contains("0000110b"));
+        assert!(ordered[1].contains("\\DEV_"));
+        assert_eq!(
+            crate::sys::format_bt_aep_id(0xFCF8AE388DE3, 0xE461F42C1E55),
+            "Bluetooth#Bluetoothfc:f8:ae:38:8d:e3-e4:61:f4:2c:1e:55"
+        );
+        assert_eq!(crate::sys::format_bt_aep_id(0, 0xE461F42C1E55), "");
 
         // BTHUSB fallback diagnostic classifier
         let auth_log = "Description:\nThe mutual authentication between the local Bluetooth adapter and a device with Bluetooth adapter address (e4:61:f4:2c:1e:55) failed.\n";

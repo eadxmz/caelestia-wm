@@ -353,6 +353,7 @@ struct AppCtx {
     bt_devs: Vec<BtItem>,
     bt_nearby: Vec<BtItem>,
     bt_scanning: bool,
+    bt_scan_started_ms: f64,
     last_net_gen: usize,
     last_drag_end_hwnd: isize,
     last_drag_end_ms: f64,
@@ -1261,6 +1262,7 @@ fn finish_close_popup(c: &mut AppCtx) {
     c.wifi_auth_pass.clear();
     c.wifi_auth_reveal = false;
     c.bt_scanning = false;
+    c.bt_scan_started_ms = 0.0;
     c.wp_thumbs.clear();
     c.wp_loading = false;
     if closing_kind == PopupKind::Run {
@@ -2540,16 +2542,14 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     if let Some(nb) = snap.bt_nearby {
                         c.bt_nearby = nb;
                         c.bt_scanning = false;
+    c.bt_scan_started_ms = 0.0;
                     }
                     if let Some(st) = snap.status {
                         let now = qpc_now_ms();
-                        let sl = st.to_ascii_lowercase();
-                        if sl.contains("bluetooth") || sl.contains("pair") {
-                            c.statuses.set_bt(st, now, STATUS_TTL_MS);
-                        } else if sl.contains("airplane") {
-                            c.statuses.set_airplane(st, "", now, STATUS_TTL_MS);
-                        } else {
-                            c.statuses.set_wifi(st, now, STATUS_TTL_MS);
+                        match snap.status_scope {
+                            sys::StatusScope::Bt => c.statuses.set_bt(st, now, STATUS_TTL_MS),
+                            sys::StatusScope::Airplane => c.statuses.set_airplane(st, "", now, STATUS_TTL_MS),
+                            sys::StatusScope::Wifi => c.statuses.set_wifi(st, now, STATUS_TTL_MS),
                         }
                     }
                     render_bar();
@@ -2609,9 +2609,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         STATUS_TTL_MS,
                     );
                 } else if msg.needs_settings {
-                    c.statuses.set_bt(format!("Remove {} in Bluetooth Settings", msg.label), now, STATUS_TTL_MS);
-                    shell_open("ms-settings:bluetooth");
-                    close_popup();
+                    c.statuses.set_bt(format!("Could not remove {} — use Remove in Settings", msg.label), now, 6000.0);
                 } else {
                     c.statuses.set_bt(
                         if msg.ok { format!("Removed {}", msg.label) } else { format!("Could not remove {}", msg.label) },
@@ -2636,6 +2634,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     c.statuses.set_wifi(format!("Found {} network(s)", cnt), now, STATUS_TTL_MS);
                 } else {
                     c.bt_scanning = false;
+    c.bt_scan_started_ms = 0.0;
                     c.bt_devs = msg.bts;
                     c.bt_nearby = msg.nearby;
                     let cnt = c.bt_nearby.len();
@@ -3029,6 +3028,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         finish_wp_transition(c);
                     }
                     let st_expired = c.statuses.expire(now_ms);
+                    if c.bt_scanning && c.bt_scan_started_ms > 0.0 && (now_ms - c.bt_scan_started_ms) > 15_000.0 {
+                        c.bt_scanning = false;
+                        c.bt_scan_started_ms = 0.0;
+                        c.statuses.set_bt("Scan timed out — try again", now_ms, STATUS_TTL_MS);
+                        if c.popup == PopupKind::Bluetooth { render_popup(); }
+                    }
                     let fg_expired = c.forget_pending.is_some() && (now_ms - c.forget_armed_ms) > 4000.0;
                     if fg_expired {
                         forget_cancel();
@@ -3716,7 +3721,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                         let Some(_g) = ForgetPendingGuard::acquire() else { return; };
                                         let ok = wifi_forget(&ssid, &prof);
                                         let st = if ok { format!("Forgot {}", ssid) } else { format!("Could not forget {}", ssid) };
-                                        radios::post_radio_status_snapshot(st, false);
+                                        radios::post_radio_status_snapshot(sys::StatusScope::Wifi, st, false);
                                         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
                                         if !mh.is_null() {
                                             let bx = Box::into_raw(Box::new(ForgetDoneMsg { is_wifi: true, ok, needs_settings: false, label: ssid }));
@@ -3739,7 +3744,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 thread::spawn(move || {
                                     let ok = wifi_disconnect();
                                     let st = if ok { format!("Disconnected {}", ssid_d) } else { format!("Could not disconnect {}", ssid_d) };
-                                    radios::post_radio_status_snapshot(st, false);
+                                    radios::post_radio_status_snapshot(sys::StatusScope::Wifi, st, false);
                                     thread::sleep(Duration::from_millis(800));
                                     spawn_snapshot_refresh(false);
                                 });
@@ -3767,7 +3772,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 thread::spawn(move || {
                                     let ok = wifi_connect_saved(&prof);
                                     let st = if ok { format!("Associating {}...", ssid) } else { format!("Could not connect to {}", ssid) };
-                                    radios::post_radio_status_snapshot(st, false);
+                                    radios::post_radio_status_snapshot(sys::StatusScope::Wifi, st, false);
                                     if ok {
                                         thread::sleep(Duration::from_millis(1400));
                                         spawn_snapshot_refresh(false);
@@ -3796,6 +3801,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     } else if h == 91 {
                         if !c.bt_scanning {
                             c.bt_scanning = true;
+                            c.bt_scan_started_ms = now_u;
                             c.statuses.set_bt("Discovering nearby devices...", now_u, 15000.0);
                             render_popup();
                             thread::spawn(|| {
@@ -3850,14 +3856,21 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                     let dev_id = dev.id.clone();
                                     let dname = dev.name.clone();
                                     thread::spawn(move || {
-                                        let Some(_g) = ForgetPendingGuard::acquire() else { return; };
+                                        let Some(_g) = ForgetPendingGuard::acquire() else {
+                                            radios::post_radio_status_snapshot(
+                                                sys::StatusScope::Bt,
+                                                "Removal already in progress...".to_string(),
+                                                false,
+                                            );
+                                            return;
+                                        };
                                         let res = bt_forget_ex(addr, &dev_id);
                                         let st = match res {
                                             BtForgetResult::Removed => format!("Removed {}", dname),
-                                            BtForgetResult::NeedsSettings => format!("Remove {} in Bluetooth Settings", dname),
+                                            BtForgetResult::NeedsSettings => format!("Could not remove {} — use Remove in Settings", dname),
                                             BtForgetResult::Failed => format!("Could not remove {}", dname),
                                         };
-                                        radios::post_radio_status_snapshot(st, false);
+                                        radios::post_radio_status_snapshot(sys::StatusScope::Bt, st, false);
                                         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
                                         if !mh.is_null() {
                                             let bx = Box::into_raw(Box::new(ForgetDoneMsg {
@@ -3917,7 +3930,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 }
                                 let st = status_override
                                     .unwrap_or_else(|| format_bt_toggle_status(&d_name, nxt_conn, ok, d_ble));
-                                radios::post_radio_status_snapshot(st, false);
+                                radios::post_radio_status_snapshot(sys::StatusScope::Bt, st, false);
                                 if ok {
                                     thread::sleep(Duration::from_millis(700));
                                     spawn_snapshot_refresh(false);
@@ -5035,7 +5048,7 @@ fn main() {
             batt_present: false, batt_pct: 100, batt_charging: false, batt_secs: 0, batt_alt: false,
             wifi_connected: false, wifi_radio_on: true, wifi_ssid: String::new(), wifi_sig: 0, wifi_alt: false,
             wifi_nets: Vec::new(), wifi_auth_ssid: None, wifi_auth_pass: String::new(), wifi_auth_auth: 7, wifi_auth_cipher: 4, wifi_auth_reveal: false, forget_pending: None, forget_armed_ms: 0.0, statuses: ScopedStatuses::new(), wifi_scanning: false,
-            bt_radio_on: true, bt_devs: Vec::new(), bt_nearby: Vec::new(), bt_scanning: false,
+            bt_radio_on: true, bt_devs: Vec::new(), bt_nearby: Vec::new(), bt_scanning: false, bt_scan_started_ms: 0.0,
             airplane_mode: false,
             caffeine_state: 0, caffeine_deadline_ms: 0.0,
             dnd_enabled: false,

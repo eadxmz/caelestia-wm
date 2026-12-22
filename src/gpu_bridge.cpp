@@ -988,6 +988,11 @@ void gpu_draw_wallpaper_transition(
 
 static const GUID kIID_IRadioStatics = { 0x5fb6a12e, 0x67cb, 0x46ae, { 0xaa,0xe9, 0x65,0x91,0x9f,0x86,0xef,0xf4 } };
 static const GUID kIID_IAsyncInfoRT  = { 0x00000036, 0x0000, 0x0000, { 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kCLSID_MMDevEnum   = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E,0x3D, 0xC4,0x57,0x92,0x91, 0x69,0x2E } };
+static const GUID kIID_IMMDevEnum    = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7,0x46, 0xDE,0x8D, 0xB6,0x36, 0x17,0xE6 } };
+static const GUID kIID_IDevTopo      = { 0x2A07407E, 0x6497, 0x4A18, { 0x97,0x87, 0x32,0xF7, 0x9B,0xD0, 0xD9,0x8F } };
+static const GUID kIID_IKsControl    = { 0x28F54685, 0x06FD, 0x11D2, { 0xB2,0x7A, 0x00,0xA0, 0xC9,0x22, 0x31,0x96 } };
+static const GUID kKSPROPSETID_BtAudio = { 0x7FA06C40, 0xB8F6, 0x4C7E, { 0x85,0x56, 0xE8,0xC3, 0x3A,0x12, 0xE5,0x4D } };
 static const GUID kBtSvcGuids[5] = {
     { 0x0000110B, 0x0000, 0x1000, { 0x80,0x00, 0x00,0x80,0x5F,0x9B,0x34,0xFB } }, // A2DP Sink
     { 0x0000111E, 0x0000, 0x1000, { 0x80,0x00, 0x00,0x80,0x5F,0x9B,0x34,0xFB } }, // Handsfree
@@ -1165,6 +1170,125 @@ int gpu_set_radio_state(int kind, int enable) {
     return ok;
 }
 
+static bool wcs_contains_ci(const wchar_t* hay, const wchar_t* needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = wcslen(needle);
+    for (const wchar_t* p = hay; *p; p++) {
+        if (_wcsnicmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+struct MiniPropKey { GUID fmtid; DWORD pid; };
+struct MiniPropVar { VARTYPE vt; WORD r1, r2, r3; union { LPWSTR pwszVal; uint64_t raw[2]; }; };
+
+// Real Windows 10/11 Bluetooth audio stream connect/disconnect backend via
+// KSPROPSETID_BtAudio (KSPROPERTY_ONESHOT_RECONNECT = 0, _DISCONNECT = 1).
+// Unlike BluetoothSetServiceState(ENABLE) (which returns ERROR_INVALID_PARAMETER=87
+// when profiles are already installed and does NOT open an A2DP/HFP stream),
+// IKsControl::KsProperty actually drives the Bluetooth audio driver to connect.
+int gpu_bt_audio_oneshot(uint64_t addr, int reconnect) {
+    if (addr == 0) return -1;
+    static const wchar_t kHex[] = L"0123456789abcdef";
+    wchar_t mac_hex[16] = {};
+    for (int i = 0; i < 12; i++) {
+        mac_hex[i] = kHex[(addr >> ((11 - i) * 4)) & 0xFULL];
+    }
+    wchar_t dev_name[248] = {};
+    BLUETOOTH_DEVICE_INFO bdi;
+    memset(&bdi, 0, sizeof(bdi));
+    bdi.dwSize = sizeof(bdi);
+    bdi.Address.ullLong = addr;
+    if (BluetoothGetDeviceInfo(nullptr, &bdi) == ERROR_SUCCESS && bdi.szName[0]) {
+        wcsncpy_s(dev_name, 248, bdi.szName, _TRUNCATE);
+    }
+
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool did_co = (ci == S_OK || ci == S_FALSE);
+
+    RtObj* en = nullptr;
+    int fired = 0;
+    if (SUCCEEDED(CoCreateInstance(kCLSID_MMDevEnum, nullptr, CLSCTX_ALL, kIID_IMMDevEnum, (void**)&en)) && en) {
+        typedef HRESULT (STDMETHODCALLTYPE *FnEnumEps)(void*, int, DWORD, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetDev)(void*, LPCWSTR, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetCnt)(void*, UINT*);
+        typedef HRESULT (STDMETHODCALLTYPE *FnItem)(void*, UINT, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnActivate)(void*, REFIID, DWORD, void*, void**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnOpenStore)(void*, DWORD, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetVal)(void*, const MiniPropKey*, MiniPropVar*);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetConn)(void*, UINT, RtObj**);
+        typedef HRESULT (STDMETHODCALLTYPE *FnGetDevIdTo)(void*, LPWSTR*);
+        struct KsPropLocal { GUID Set; ULONG Id; ULONG Flags; };
+        typedef HRESULT (STDMETHODCALLTYPE *FnKsProp)(void*, KsPropLocal*, ULONG, void*, ULONG, ULONG*);
+
+        // Enumerate ACTIVE (1) | UNPLUGGED (8) render endpoints (0x9).
+        RtObj* col = nullptr;
+        if (SUCCEEDED(((FnEnumEps)en->v->m[3])(en, 0 /* eRender */, 0x9, &col)) && col) {
+            UINT cnt = 0;
+            ((FnGetCnt)col->v->m[3])(col, &cnt);
+            // Pass 0: A2DP stereo (0000110b); Pass 1: HFP/other matching BT endpoints.
+            for (int pass = 0; pass < 2; pass++) {
+                for (UINT i = 0; i < cnt && i < 64; i++) {
+                    RtObj* dev = nullptr;
+                    if (FAILED(((FnItem)col->v->m[4])(col, i, &dev)) || !dev) continue;
+                    RtObj* topo = nullptr;
+                    if (SUCCEEDED(((FnActivate)dev->v->m[3])(dev, kIID_IDevTopo, CLSCTX_ALL, nullptr, (void**)&topo)) && topo) {
+                        RtObj* conn = nullptr;
+                        if (SUCCEEDED(((FnGetConn)topo->v->m[4])(topo, 0, &conn)) && conn) {
+                            LPWSTR dev_id_to = nullptr;
+                            if (SUCCEEDED(((FnGetDevIdTo)conn->v->m[10])(conn, &dev_id_to)) && dev_id_to) {
+                                bool is_a2dp = wcs_contains_ci(dev_id_to, L"0000110b");
+                                bool is_hfp = wcs_contains_ci(dev_id_to, L"bthhfpaudio");
+                                bool mac_match = wcs_contains_ci(dev_id_to, mac_hex);
+                                bool name_match = false;
+                                if (!mac_match && is_hfp && dev_name[0]) {
+                                    RtObj* store = nullptr;
+                                    if (SUCCEEDED(((FnOpenStore)dev->v->m[4])(dev, 0 /* STGM_READ */, &store)) && store) {
+                                        MiniPropKey pk = { { 0xb3f8fa53, 0x0004, 0x438e, { 0x90,0x03, 0x51,0xa4,0x6e,0x13,0x9b,0xfc } }, 6 };
+                                        MiniPropVar pv;
+                                        memset(&pv, 0, sizeof(pv));
+                                        if (SUCCEEDED(((FnGetVal)store->v->m[5])(store, &pk, &pv))) {
+                                            if (pv.vt == VT_LPWSTR && pv.pwszVal && wcs_contains_ci(pv.pwszVal, dev_name)) {
+                                                name_match = true;
+                                            }
+                                            if (pv.vt == VT_LPWSTR && pv.pwszVal) CoTaskMemFree(pv.pwszVal);
+                                        }
+                                        ((IUnknown*)store)->Release();
+                                    }
+                                }
+                                bool want_this = (pass == 0) ? (is_a2dp && mac_match) : ((is_hfp || !is_a2dp) && (mac_match || name_match));
+                                if (want_this) {
+                                    RtObj* fdev = nullptr;
+                                    if (SUCCEEDED(((FnGetDev)en->v->m[5])(en, dev_id_to, &fdev)) && fdev) {
+                                        RtObj* ks = nullptr;
+                                        if (SUCCEEDED(((FnActivate)fdev->v->m[3])(fdev, kIID_IKsControl, CLSCTX_ALL, nullptr, (void**)&ks)) && ks) {
+                                            KsPropLocal kp = { kKSPROPSETID_BtAudio, reconnect ? 0u : 1u, 1u /* KSPROPERTY_TYPE_GET */ };
+                                            ULONG br = 0;
+                                            if (SUCCEEDED(((FnKsProp)ks->v->m[3])(ks, &kp, (ULONG)sizeof(kp), nullptr, 0, &br))) {
+                                                fired++;
+                                            }
+                                            ((IUnknown*)ks)->Release();
+                                        }
+                                        ((IUnknown*)fdev)->Release();
+                                    }
+                                }
+                                CoTaskMemFree(dev_id_to);
+                            }
+                            ((IUnknown*)conn)->Release();
+                        }
+                        ((IUnknown*)topo)->Release();
+                    }
+                    ((IUnknown*)dev)->Release();
+                }
+            }
+            ((IUnknown*)col)->Release();
+        }
+        ((IUnknown*)en)->Release();
+    }
+    if (did_co) CoUninitialize();
+    return fired > 0 ? 0 : -2;
+}
+
 int gpu_bt_set_connected(uint64_t addr, int connect) {
     if (addr == 0) return -1;
     BLUETOOTH_DEVICE_INFO bdi;
@@ -1173,6 +1297,8 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
     bdi.Address.ullLong = addr;
     if (BluetoothGetDeviceInfo(nullptr, &bdi) == ERROR_SUCCESS) {
         if (!connect) {
+            // Try clean KSPROPERTY_ONESHOT_DISCONNECT first for audio endpoints.
+            int oneshot_rc = gpu_bt_audio_oneshot(addr, 0);
             // Already disconnected? Report success immediately.
             if (!bdi.fConnected) return 0;
             // Cleanly drop the ACL link via IOCTL_BTH_DISCONNECT_DEVICE (0x0041000C)
@@ -1197,7 +1323,7 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
                     hRadio = nullptr;
                 } while (BluetoothFindNextRadio(hFind, &hRadio));
                 BluetoothFindRadioClose(hFind);
-                if (any_disc) return 0;
+                if (any_disc || oneshot_rc == 0) return 0;
             }
             // Verify if the link already dropped concurrently.
             BLUETOOTH_DEVICE_INFO bdi2;
@@ -1205,8 +1331,13 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
             bdi2.dwSize = sizeof(bdi2);
             bdi2.Address.ullLong = addr;
             if (BluetoothGetDeviceInfo(nullptr, &bdi2) == ERROR_SUCCESS && !bdi2.fConnected) return 0;
-            return -3;
+            return oneshot_rc == 0 ? 0 : -3;
         }
+        // Tier 1 (Classic audio): fire real KSPROPERTY_ONESHOT_RECONNECT first.
+        if (gpu_bt_audio_oneshot(addr, 1) == 0) {
+            return 0;
+        }
+        // Tier 2: enable-only service state (never treat ERROR_INVALID_PARAMETER=87 as success).
         int any_ok = 0;
         for (int attempt = 0; attempt < 2 && !any_ok; attempt++) {
             for (int i = 0; i < 5; i++) {
@@ -1265,13 +1396,16 @@ int gpu_bt_reactivate_a2dp(uint64_t addr) {
     if (BluetoothGetDeviceInfo(nullptr, &bdi) != ERROR_SUCCESS) return -1;
     // NEVER call BLUETOOTH_SERVICE_DISABLE here — on Windows it UNINSTALLS the
     // A2DP/HFP service node from the paired device. Only safely ENABLE audio
-    // profiles (A2DP Sink, Handsfree, Headset) so missing profiles are restored.
+    // profiles (A2DP Sink, Handsfree, Headset) and trigger KSPROPERTY_ONESHOT_RECONNECT.
     int any_ok = 0;
     for (int i = 0; i < 3; i++) {
         DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], BLUETOOTH_SERVICE_ENABLE);
         if (rc == ERROR_SUCCESS || rc == 1056 /* ERROR_SERVICE_ALREADY_ACTIVE */) {
             any_ok = 1;
         }
+    }
+    if (gpu_bt_audio_oneshot(addr, 1) == 0) {
+        any_ok = 1;
     }
     return any_ok ? 0 : -2;
 }
@@ -1593,7 +1727,7 @@ int gpu_bt_query_devices(int include_unpaired, FnBtEnumCb cb, void* ctx) {
                 if (h_cl && hs_cl && SUCCEEDED(((FnCreateWatcher)di_stat->v->m[14])(di_stat, hs_cl, &w_cl)) && w_cl) {
                     if (SUCCEEDED(((FnAddAdded)w_cl->v->m[6])(w_cl, h_cl, &tok_cl))) ((FnVoid)w_cl->v->m[17])(w_cl);
                 }
-                Sleep(2400);
+                Sleep(3000);
                 InterlockedExchange(&wctx->alive, 0);
                 if (w_le) {
                     ((FnVoid)w_le->v->m[18])(w_le);
