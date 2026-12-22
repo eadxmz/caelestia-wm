@@ -147,6 +147,14 @@ pub fn resolve_close_target(
 /// - Focusing a different window while monocle is active switches monocle to it.
 /// - Pressing `Win+F` again on the same monocle window exits back to tiling.
 #[inline]
+/// Pure rule: when a new tiled window opens while monocle (`Win+F`) is active,
+/// keep monocle enabled and promote the newly opened window on top instead of
+/// dragging the workspace back into a tiled grid.
+#[inline]
+pub fn monocle_state_on_new_window(cur_monocle: bool, new_hwnd: isize) -> (bool, isize) {
+    (cur_monocle, new_hwnd)
+}
+
 pub fn toggle_monocle_state(cur_monocle: bool, cur_focused: Option<isize>, target: isize) -> (bool, isize) {
     if cur_monocle && cur_focused == Some(target) {
         (false, target)
@@ -1722,10 +1730,10 @@ impl WmEngine {
             }
         }
         let ws = &mut self.workspaces[wi];
-        // Opening a new tiled window exits stale monocle so terminals actually tile!
-        if ws.monocle {
-            ws.monocle = false;
-        }
+        // Keep active monocle (`Win+F`) enabled when a new window opens: insert it
+        // into the tree for later un-monocle tiling, and focus it on top in monocle.
+        let (keep_monocle, next_focus) = monocle_state_on_new_window(ws.monocle, hi);
+        ws.monocle = keep_monocle;
         if let Some(ref mut t) = ws.tree {
             // Keep 2..8 window grids balanced by splitting the largest leaf when
             // no explicit split axis was requested and the tree already has >= 2 panes.
@@ -1742,7 +1750,7 @@ impl WmEngine {
             ws.tree = Some(BspNode::Leaf(hi));
             ws.axis_locked = false;
         }
-        ws.focused = Some(hi);
+        ws.focused = Some(next_focus);
         true
     }
 
@@ -4503,6 +4511,9 @@ mod tests {
         assert_eq!(toggle_monocle_state(false, Some(100), 100), (true, 100));
         assert_eq!(toggle_monocle_state(true, Some(100), 100), (false, 100));
         assert_eq!(toggle_monocle_state(true, Some(100), 200), (true, 200));
+        // Opening a new window during monocle stays in monocle and puts it on top
+        assert_eq!(monocle_state_on_new_window(true, 300), (true, 300));
+        assert_eq!(monocle_state_on_new_window(false, 300), (false, 300));
 
         // Cross-column overlap regression (`image_79e176.jpg`):
         // narrow left-column terminal must stay strictly clamped inside its cell `to`.

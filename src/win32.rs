@@ -229,6 +229,7 @@ pub const WM_APP_SCAN_DONE: u32 = 0x8041;
 pub const WM_APP_VOLUME_CHANGED: u32 = 0x8042;
 pub const WM_APP_REHOOK: u32 = 0x8043;
 pub const WM_APP_RESET_MODIFIERS: u32 = 0x8044;
+pub const WM_APP_BRIGHTNESS_CHANGED: u32 = 0x8045;
 pub const PM_REMOVE: u32 = 0x0001;
 
 // WinEvents
@@ -622,6 +623,16 @@ extern "system" {
 extern "system" {
     pub fn CoInitializeEx(res: *mut c_void, init: u32) -> Hresult;
     pub fn CoCreateInstance(clsid: *const Guid, outer: *mut c_void, ctx: u32, iid: *const Guid, ppv: *mut *mut c_void) -> Hresult;
+    pub fn CoSetProxyBlanket(
+        proxy: *mut c_void,
+        authn_svc: u32,
+        authz_svc: u32,
+        server_princ_name: *const u16,
+        authn_level: u32,
+        imp_level: u32,
+        auth_info: *mut c_void,
+        capabilities: u32,
+    ) -> Hresult;
 }
 
 #[link(name = "powrprof")]
@@ -1890,6 +1901,64 @@ extern "system" {
 // ========================================================================
 // Unit tests for pure shell-layout logic
 // ========================================================================
+/// Pure classifier for Windows 10 (`NativeHWNDHost`) and Windows 11 24H2
+/// (`XamlExplorerHostIslandWindow` via `Windows.Internal.HardwareConfirmator.dll`)
+/// native volume/brightness OSD flyout windows.
+///
+/// Strictly bounds-checks size so larger Explorer XAML islands (Alt+Tab, Task View,
+/// Win+Z Snap Layouts) are NEVER suppressed.
+#[inline]
+pub fn is_native_osd_window(cls: &str, proc_path_lower: &str, rect: Rect) -> bool {
+    if !proc_path_lower.ends_with("\\explorer.exe") {
+        return false;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    match cls {
+        "NativeHWNDHost" => w > 30 && w < 360 && h > 30 && h < 220,
+        "XamlExplorerHostIslandWindow" => (80..=480).contains(&w) && (24..=220).contains(&h),
+        _ => false,
+    }
+}
+
+/// Pure guard: if Explorer reuses `XamlExplorerHostIslandWindow` at a large size
+/// (e.g. Alt+Tab / Task View / Snap Layouts), make sure it is uncloaked.
+#[inline]
+pub fn should_uncloak_large_explorer_island(cls: &str, rect: Rect) -> bool {
+    if cls != "XamlExplorerHostIslandWindow" {
+        return false;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    w > 480 || h > 220
+}
+
+/// Suppresses any currently visible/pending native Windows volume/brightness OSD
+/// flyout (`XamlExplorerHostIslandWindow` / `NativeHWNDHost`) owned by `explorer.exe`.
+pub fn suppress_native_osd_windows() {
+    for cls_name in ["XamlExplorerHostIslandWindow", "NativeHWNDHost"] {
+        let cls_w = wide(cls_name);
+        unsafe {
+            let mut h = FindWindowExW(null_mut(), null_mut(), cls_w.as_ptr(), null());
+            let mut hops = 0u32;
+            while !h.is_null() && hops < 32 {
+                hops += 1;
+                let mut r = Rect::default();
+                if GetWindowRect(h, &mut r) != 0 {
+                    let p = process_image_path(h).to_ascii_lowercase();
+                    if is_native_osd_window(cls_name, &p, r) {
+                        let _ = set_window_cloaked(h, true);
+                        let _ = ShowWindowAsync(h, SW_HIDE);
+                    } else if should_uncloak_large_explorer_island(cls_name, r) && is_window_cloaked(h) {
+                        let _ = set_window_cloaked(h, false);
+                    }
+                }
+                h = FindWindowExW(null_mut(), h, cls_w.as_ptr(), null());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,5 +2085,20 @@ mod tests {
             assert!(v >= prev && v <= 1.0, "non-monotonic or overshoot at {}: {} vs {}", i, v, prev);
             prev = v;
         }
+    }
+
+    #[test]
+    fn native_osd_window_classifier_tests() {
+        let small_w11 = Rect { left: 573, top: 696, right: 793, bottom: 744 }; // 220x48
+        let small_w10 = Rect { left: 60, top: 60, right: 200, bottom: 180 }; // 140x120
+        let alt_tab = Rect { left: 100, top: 100, right: 1266, bottom: 668 }; // 1166x568
+
+        assert!(is_native_osd_window("XamlExplorerHostIslandWindow", r"c:\windows\explorer.exe", small_w11));
+        assert!(is_native_osd_window("NativeHWNDHost", r"c:\windows\explorer.exe", small_w10));
+        // Must NEVER suppress non-explorer processes or large Alt+Tab/TaskView/Snap islands
+        assert!(!is_native_osd_window("XamlExplorerHostIslandWindow", r"c:\app\other.exe", small_w11));
+        assert!(!is_native_osd_window("XamlExplorerHostIslandWindow", r"c:\windows\explorer.exe", alt_tab));
+        assert!(should_uncloak_large_explorer_island("XamlExplorerHostIslandWindow", alt_tab));
+        assert!(!should_uncloak_large_explorer_island("XamlExplorerHostIslandWindow", small_w11));
     }
 }

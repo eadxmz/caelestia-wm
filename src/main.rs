@@ -13,6 +13,7 @@ mod smtc;
 mod sys;
 mod win32;
 mod audio;
+mod brightness;
 mod run_dialog;
 mod tray_menu;
 mod weather;
@@ -50,6 +51,7 @@ use hooks::{
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
 use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output, should_emit_external_volume_ui};
+use brightness::{last_self_brightness_ms, mark_self_brightness_set, should_emit_external_brightness_ui, spawn_brightness_watcher, stop_brightness_watcher};
 use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
@@ -73,6 +75,7 @@ const TIMER_STARTUP_DEFER: usize = 9;
 const TIMER_POST_SPAWN_DRIFT: usize = 25;
 const TIMER_AUDIO_REBIND: usize = 26;
 const TIMER_HOOK_WATCHDOG: usize = 27;
+const TIMER_OSD_SUPPRESS: usize = 28;
 
 const TIMER_OUTSIDE_CLICK: usize = 12;
 
@@ -102,6 +105,7 @@ struct ScanDoneMsg {
 // Resize event coalescing: at most one frame tick per burst (i5-4200U CPU hygiene)
 static RESIZE_COALESCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static POST_SPAWN_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static OSD_SUPPRESS_PASS: AtomicU8 = AtomicU8::new(0);
 static TIMER_1MS_ON: AtomicBool = AtomicBool::new(false);
 static APPBAR_REG: AtomicBool = AtomicBool::new(false);
 // Caffeine keep-awake backend. A persistent long-lived thread (spawned in
@@ -1906,10 +1910,12 @@ fn dispatch_wm_action(code: usize) {
         let cur = c.bright_pct.or_else(read_brightness).unwrap_or(50);
         let nxt = if code == ACT_BRIGHT_UP { (cur + 5).min(100) } else { cur.saturating_sub(5) };
         if set_brightness(nxt) {
+            mark_self_brightness_set(qpc_now_ms());
             c.bright_pct = Some(nxt);
             render_bar();
             if c.popup == PopupKind::ControlCenter { render_popup(); }
             if config::get_config_snapshot().hardware_keys.replace_native_osd {
+                suppress_native_osd_windows();
                 show_osd(false, nxt, false);
             }
         }
@@ -2034,6 +2040,21 @@ unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwn
     // so Alacritty/cmd/Notepad/Snipping Tool never flash a white titlebar frame.
     if event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW {
         let cls = window_class(hwnd);
+        if (cls == "NativeHWNDHost" || cls == "XamlExplorerHostIslandWindow")
+            && config::get_config_snapshot().hardware_keys.replace_native_osd
+        {
+            let mut r = Rect::default();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                let p = process_image_path(hwnd).to_ascii_lowercase();
+                if is_native_osd_window(&cls, &p, r) {
+                    let _ = set_window_cloaked(hwnd, true);
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    return;
+                } else if should_uncloak_large_explorer_island(&cls, r) && is_window_cloaked(hwnd) {
+                    let _ = set_window_cloaked(hwnd, false);
+                }
+            }
+        }
         if cls != "#32768" && cls != "#32770" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd"
             && cls != "tooltips_class32" && cls != "SysShadow"
         {
@@ -2074,18 +2095,19 @@ unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwn
             hide_native_taskbar_quick();
             return;
         }
-        if cls == "NativeHWNDHost" && config::get_config_snapshot().hardware_keys.replace_native_osd {
+        if (cls == "NativeHWNDHost" || cls == "XamlExplorerHostIslandWindow")
+            && config::get_config_snapshot().hardware_keys.replace_native_osd
+        {
             let p = process_image_path(hwnd).to_ascii_lowercase();
             let mut r = Rect::default();
-            if p.ends_with("\\explorer.exe")
-                && GetWindowRect(hwnd, &mut r) != 0
-                && (r.right - r.left) > 30
-                && (r.right - r.left) < 360
-                && (r.bottom - r.top) > 30
-                && (r.bottom - r.top) < 220
-            {
-                let _ = ShowWindowAsync(hwnd, SW_HIDE);
-                return;
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                if is_native_osd_window(&cls, &p, r) {
+                    let _ = set_window_cloaked(hwnd, true);
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    return;
+                } else if should_uncloak_large_explorer_island(&cls, r) && is_window_cloaked(hwnd) {
+                    let _ = set_window_cloaked(hwnd, false);
+                }
             }
         }
         if cls == "Windows.UI.Core.CoreWindow" || cls.starts_with("Xaml") {
@@ -2670,6 +2692,30 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             refresh_hires_timer(c);
             0
         }
+        WM_APP_BRIGHTNESS_CHANGED => {
+            let pct = (w_param as u32).min(100);
+            let now_ms = qpc_now_ms();
+            let replace_osd = config::get_config_snapshot().hardware_keys.replace_native_osd;
+            if replace_osd {
+                // Immediately hide Explorer's Windows 11 HardwareConfirmator flyout and
+                // re-sweep twice (40ms, 110ms) to catch async ShowBrightnessAsync creation.
+                suppress_native_osd_windows();
+                OSD_SUPPRESS_PASS.store(1, Ordering::Relaxed);
+                let _ = SetTimer(hwnd, TIMER_OSD_SUPPRESS, 40, null_mut());
+            }
+            if should_emit_external_brightness_ui(last_self_brightness_ms(), now_ms, c.bright_pct, pct) {
+                c.bright_pct = Some(pct);
+                if c.popup == PopupKind::ControlCenter {
+                    render_popup();
+                }
+                if replace_osd {
+                    show_osd(false, pct, false);
+                }
+            } else {
+                c.bright_pct = Some(pct);
+            }
+            0
+        }
         WM_APP_VOLUME_CHANGED => {
             let (vp, vm) = audio_backend().read();
             if should_emit_external_volume_ui(c.vol_pct, c.vol_muted, vp, vm) {
@@ -2834,6 +2880,17 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 {
                             render_popup();
                         }
+                    }
+                }
+                TIMER_OSD_SUPPRESS => {
+                    suppress_native_osd_windows();
+                    let pass = OSD_SUPPRESS_PASS.load(Ordering::Relaxed);
+                    if pass == 1 {
+                        OSD_SUPPRESS_PASS.store(2, Ordering::Relaxed);
+                        let _ = SetTimer(hwnd, TIMER_OSD_SUPPRESS, 70, null_mut());
+                    } else {
+                        OSD_SUPPRESS_PASS.store(0, Ordering::Relaxed);
+                        let _ = KillTimer(hwnd, TIMER_OSD_SUPPRESS);
                     }
                 }
                 TIMER_HOOK_WATCHDOG => {
@@ -3298,7 +3355,13 @@ fn update_slider_from_mouse(c: &mut AppCtx, mx: i32, kind: u8) {
             render_bar(); render_popup(); show_osd(true, c.vol_pct, c.vol_muted);
         }
     } else if kind == 2 && c.bright_pct != Some(pct) {
-        if set_brightness(pct) { c.bright_pct = Some(pct); render_popup(); show_osd(false, pct, false); }
+        if set_brightness(pct) {
+            mark_self_brightness_set(qpc_now_ms());
+            c.bright_pct = Some(pct);
+            render_popup();
+            suppress_native_osd_windows();
+            show_osd(false, pct, false);
+        }
     }
 }
 
@@ -4749,6 +4812,7 @@ fn main() {
         let loc_hook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         spawn_smtc_thread();
+        let _bri_jh = spawn_brightness_watcher();
         spawn_apps_cache_refresh();
         config::spawn_config_watcher();
 
@@ -4788,6 +4852,7 @@ fn main() {
         }
 
         VSYNC_STOP.store(true, Ordering::Release);
+        stop_brightness_watcher();
         vsync_pair().1.notify_all();
         let _ = vsync_jh.join();
         if !ev_hook.is_null() { let _ = UnhookWinEvent(ev_hook); }
