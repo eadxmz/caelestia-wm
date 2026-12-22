@@ -1229,11 +1229,17 @@ int gpu_bt_reactivate_a2dp(uint64_t addr) {
     bdi.dwSize = sizeof(bdi);
     bdi.Address.ullLong = addr;
     if (BluetoothGetDeviceInfo(nullptr, &bdi) != ERROR_SUCCESS) return -1;
-    // Cycle A2DP Sink (0x110B) to nudge Windows bthserv/Audiosrv out of NOTPRESENT (state=4).
-    DWORD d_rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[0], BLUETOOTH_SERVICE_DISABLE);
-    Sleep(280);
-    DWORD e_rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[0], BLUETOOTH_SERVICE_ENABLE);
-    return (e_rc == ERROR_SUCCESS || e_rc == 1056 || d_rc == ERROR_SUCCESS) ? 0 : -2;
+    // NEVER call BLUETOOTH_SERVICE_DISABLE here — on Windows it UNINSTALLS the
+    // A2DP/HFP service node from the paired device. Only safely ENABLE audio
+    // profiles (A2DP Sink, Handsfree, Headset) so missing profiles are restored.
+    int any_ok = 0;
+    for (int i = 0; i < 3; i++) {
+        DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], BLUETOOTH_SERVICE_ENABLE);
+        if (rc == ERROR_SUCCESS || rc == 1056 /* ERROR_SERVICE_ALREADY_ACTIVE */) {
+            any_ok = 1;
+        }
+    }
+    return any_ok ? 0 : -2;
 }
 
 typedef void (__cdecl *FnBtEnumCb)(const wchar_t* name, const wchar_t* id, uint64_t addr, int connected, int paired, int is_ble, void* ctx);

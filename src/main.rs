@@ -3947,12 +3947,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             render_popup();
                             show_osd(true, c.vol_pct, c.vol_muted);
                         }
-                        // Volume chevron -> open inline output device picker.
+                        // Volume chevron -> open inline output device picker (never toggle BT services on open).
                         100 => {
                             audio_backend().rebind_endpoint();
                             c.cc_tab = 1;
                             sync_output_devices(c, true);
-                            trigger_bt_audio_repair_if_stuck(c);
                             let (vp, vm) = audio_backend().read();
                             c.vol_pct = vp;
                             c.vol_muted = vm;
