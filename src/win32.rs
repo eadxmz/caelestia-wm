@@ -649,6 +649,64 @@ extern "system" {
     pub fn RegCreateKeyExW(hkey: Handle, subkey: *const u16, res: u32, cls: *mut u16, opts: u32, sam: u32, sec: *mut c_void, out: *mut Handle, disp: *mut u32) -> i32;
     pub fn RegSetValueExW(hkey: Handle, name: *const u16, res: u32, ty: u32, data: *const u8, cb: u32) -> i32;
     pub fn RegCloseKey(hkey: Handle) -> i32;
+    fn OpenSCManagerW(machine: *const u16, db: *const u16, access: u32) -> Handle;
+    fn OpenServiceW(scm: Handle, name: *const u16, access: u32) -> Handle;
+    fn ControlService(svc: Handle, control: u32, status: *mut ServiceStatus) -> Bool;
+    fn QueryServiceStatus(svc: Handle, status: *mut ServiceStatus) -> Bool;
+    fn StartServiceW(svc: Handle, num_args: u32, args: *const *const u16) -> Bool;
+    fn CloseServiceHandle(obj: Handle) -> Bool;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ServiceStatus {
+    dw_service_type: u32,
+    dw_current_state: u32,
+    dw_controls_accepted: u32,
+    dw_win32_exit_code: u32,
+    dw_service_specific_exit_code: u32,
+    dw_check_point: u32,
+    dw_wait_hint: u32,
+}
+
+/// Safely restarts a Windows service via the native Service Control Manager
+/// (zero PowerShell / console flash). Returns `false` cleanly if unprivileged
+/// or if the service is missing/refuses stop.
+pub fn restart_windows_service(name: &str) -> bool {
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_START: u32 = 0x0010;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_STOPPED: u32 = 0x0000_0001;
+    const SERVICE_RUNNING: u32 = 0x0000_0004;
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let wn = wide(name);
+        let svc = OpenServiceW(scm, wn.as_ptr(), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            let _ = CloseServiceHandle(scm);
+            return false;
+        }
+        let mut st = ServiceStatus::default();
+        if QueryServiceStatus(svc, &mut st) != 0 && st.dw_current_state != SERVICE_STOPPED {
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if QueryServiceStatus(svc, &mut st) != 0 && st.dw_current_state == SERVICE_STOPPED {
+                    break;
+                }
+            }
+        }
+        let started = StartServiceW(svc, 0, null()) != 0
+            || (QueryServiceStatus(svc, &mut st) != 0 && st.dw_current_state == SERVICE_RUNNING);
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        started
+    }
 }
 
 pub fn set_native_snap_enabled(enabled: bool) {

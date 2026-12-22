@@ -379,6 +379,19 @@ pub fn bt_forget(addr: u64) -> bool {
     bt_forget_ex(addr, "") == BtForgetResult::Removed
 }
 
+/// Pure cooldown guard for BT audio self-recovery so repeated Refresh clicks
+/// cannot hammer Bluetooth/Audio services back-to-back.
+#[inline]
+pub fn should_run_bt_heal(last_ms: f64, now_ms: f64, cooldown_ms: f64, has_stuck: bool) -> bool {
+    if !has_stuck {
+        return false;
+    }
+    if last_ms <= 0.0 {
+        return true;
+    }
+    (now_ms - last_ms) >= cooldown_ms
+}
+
 /// Pure helper for clear Bluetooth connect/disconnect status messages.
 pub fn format_bt_toggle_status(name: &str, connect: bool, ok: bool, is_ble: bool) -> String {
     if ok {
@@ -949,6 +962,11 @@ mod tests {
         assert_eq!(super::format_bt_toggle_status("JBL TUNE510BT", false, true, false), "Disconnected JBL TUNE510BT");
         assert!(super::format_bt_toggle_status("Toad One", true, false, true).contains("Wake Toad One"));
         assert_eq!(super::format_bt_toggle_status("JBL TUNE510BT", true, false, false), "Could not connect JBL TUNE510BT");
+        // Cooldown guard for BT audio self-heal
+        assert!(!super::should_run_bt_heal(0.0, 1000.0, 20_000.0, false));
+        assert!(super::should_run_bt_heal(0.0, 1000.0, 20_000.0, true));
+        assert!(!super::should_run_bt_heal(1000.0, 15_000.0, 20_000.0, true));
+        assert!(super::should_run_bt_heal(1000.0, 21_500.0, 20_000.0, true));
     }
 
     #[test]

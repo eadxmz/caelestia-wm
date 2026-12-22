@@ -112,6 +112,7 @@ static POST_SPAWN_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 static OSD_SUPPRESS_PASS: AtomicU8 = AtomicU8::new(0);
 static AUDIO_REBIND_STAGE: AtomicU8 = AtomicU8::new(0);
 static BT_A2DP_REPAIR_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static BT_A2DP_LAST_HEAL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Staggered audio endpoint refresh (250ms -> 1000ms -> 2400ms) so newly
 /// connected Bluetooth A2DP headphones always appear in the sound menu once
@@ -644,9 +645,15 @@ fn sync_output_devices(c: &mut AppCtx, allow_auto_switch: bool) -> bool {
     switched
 }
 
-/// If a classic BT audio device (e.g. JBL TUNE510BT) reports connected while
-/// Windows leaves its render endpoint at NOTPRESENT (state=4), cycle its A2DP
-/// service once off the UI thread so Audiosrv re-activates it cleanly.
+/// Self-recovery for classic BT audio devices (e.g. JBL TUNE510BT) that report
+/// connected while Windows leaves their render endpoint at NOTPRESENT (state=4).
+/// Runs strictly off the UI thread with a 20s cooldown:
+///   1. Enable-only A2DP/HFP/Headset profile restore (NEVER calls DISABLE).
+///   2. If still stuck after 600ms, safely restarts BTAGService, bthavctpsvc, and
+///      Audiosrv via native SCM (zero PowerShell; silently skips if non-admin)
+///      and triggers a native cfgmgr32 PnP rescan.
+///   3. Posts WM_DEVICECHANGE so staggered TIMER_AUDIO_REBIND picks up and
+///      auto-switches to stereo Headphones the instant Windows activates it.
 fn trigger_bt_audio_repair_if_stuck(c: &AppCtx) {
     if BT_A2DP_REPAIR_INFLIGHT.load(Ordering::Acquire) {
         return;
@@ -662,12 +669,15 @@ fn trigger_bt_audio_repair_if_stuck(c: &AppCtx) {
     }
     let all_devs = list_output_devices_by_state(0x0F);
     let stuck = bt_connected_missing_active_endpoint(&c.output_devices, &all_devs, &bt_conn);
-    if stuck.is_empty() {
+    let now_ms = qpc_now_ms();
+    let last_ms = f64::from_bits(BT_A2DP_LAST_HEAL_MS.load(Ordering::Acquire));
+    if !radios::should_run_bt_heal(last_ms, now_ms, 20_000.0, !stuck.is_empty()) {
         return;
     }
     if BT_A2DP_REPAIR_INFLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    BT_A2DP_LAST_HEAL_MS.store(now_ms.to_bits(), Ordering::Release);
     thread::spawn(move || {
         struct Guard;
         impl Drop for Guard {
@@ -676,9 +686,23 @@ fn trigger_bt_audio_repair_if_stuck(c: &AppCtx) {
             }
         }
         let _g = Guard;
-        for addr in stuck {
+        // Step 1: Safe enable-only profile restore (never uninstalls services).
+        for &addr in &stuck {
             unsafe { let _ = crate::gpu::gpu_bt_reactivate_a2dp(addr); }
         }
+        thread::sleep(Duration::from_millis(600));
+        // Step 2: Check if still stuck at NOTPRESENT; if so, restart BT Audio
+        // Gateway + AVCTP + Audiosrv via native SCM (zero PowerShell).
+        let active_now = list_output_devices();
+        let all_now = list_output_devices_by_state(0x0F);
+        let still_stuck = bt_connected_missing_active_endpoint(&active_now, &all_now, &bt_conn);
+        if !still_stuck.is_empty() {
+            let _ = restart_windows_service("BTAGService");
+            let _ = restart_windows_service("bthavctpsvc");
+            let _ = restart_windows_service("Audiosrv");
+            spawn_pnp_hid_rescan();
+        }
+        // Step 3: Trigger staggered TIMER_AUDIO_REBIND to rebind & auto-switch.
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() {
             unsafe { let _ = PostMessageW(mh, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0); }
