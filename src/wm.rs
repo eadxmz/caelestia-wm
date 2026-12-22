@@ -147,20 +147,20 @@ pub fn resolve_close_target(
 /// - Focusing a different window while monocle is active switches monocle to it.
 /// - Pressing `Win+F` again on the same monocle window exits back to tiling.
 #[inline]
-/// Pure rule: when a new tiled window opens while monocle (`Win+F`) is active,
-/// keep monocle enabled and promote the newly opened window on top instead of
-/// dragging the workspace back into a tiled grid.
-#[inline]
-pub fn monocle_state_on_new_window(cur_monocle: bool, new_hwnd: isize) -> (bool, isize) {
-    (cur_monocle, new_hwnd)
-}
-
 pub fn toggle_monocle_state(cur_monocle: bool, cur_focused: Option<isize>, target: isize) -> (bool, isize) {
     if cur_monocle && cur_focused == Some(target) {
         (false, target)
     } else {
         (true, target)
     }
+}
+
+/// Pure rule: when a new tiled window opens while monocle (`Win+F`) is active,
+/// keep monocle enabled and promote the newly opened window on top instead of
+/// dragging the workspace back into a tiled grid.
+#[inline]
+pub fn monocle_state_on_new_window(cur_monocle: bool, new_hwnd: isize) -> (bool, isize) {
+    (cur_monocle, new_hwnd)
 }
 
 /// Ensures exiting `Win+F` fullscreen never restores to a monitor-covering rect

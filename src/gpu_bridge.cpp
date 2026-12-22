@@ -1174,9 +1174,16 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
     if (BluetoothGetDeviceInfo(nullptr, &bdi) == ERROR_SUCCESS) {
         DWORD flag = connect ? BLUETOOTH_SERVICE_ENABLE : BLUETOOTH_SERVICE_DISABLE;
         int any_ok = 0;
-        for (int i = 0; i < 5; i++) {
-            DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], flag);
-            if (rc == ERROR_SUCCESS) any_ok = 1;
+        for (int attempt = 0; attempt < 2 && !any_ok; attempt++) {
+            for (int i = 0; i < 5; i++) {
+                DWORD rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[i], flag);
+                if (rc == ERROR_SUCCESS || (connect && rc == 1056 /* ERROR_SERVICE_ALREADY_ACTIVE */)) {
+                    any_ok = 1;
+                }
+            }
+            if (!any_ok && connect && attempt == 0) {
+                Sleep(180);
+            }
         }
         if (any_ok) return 0;
     }

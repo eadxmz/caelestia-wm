@@ -200,6 +200,9 @@ pub fn wifi_toggle(enable: bool) -> bool {
 }
 
 pub fn wifi_connect_saved(profile: &str) -> bool {
+    if profile.trim().is_empty() {
+        return false;
+    }
     let h = match wifi_open_handle() {
         Some(h) => h,
         None => return false,
@@ -220,14 +223,22 @@ pub fn wifi_connect_saved(profile: &str) -> bool {
                     dot11_bss_type: 1,
                     dw_flags: 0,
                 };
-                ok = WlanConnect(h, &guid, &cp, null_mut()) == 0;
+                let rc = WlanConnect(h, &guid, &cp, null_mut());
+                if rc == 0 {
+                    ok = true;
+                } else {
+                    // Transient ERROR_INVALID_STATE / switching AP: disconnect briefly and retry once.
+                    let _ = WlanDisconnect(h, &guid, null_mut());
+                    thread::sleep(Duration::from_millis(120));
+                    ok = WlanConnect(h, &guid, &cp, null_mut()) == 0;
+                }
             }
             WlanFreeMemory(if_list as *mut c_void);
         }
     }
     wifi_close_handle(h);
-    if !ok && !profile.trim().is_empty() {
-        // Fallback: hidden netsh connect if WlanConnect failed (never delete the profile!).
+    if !ok {
+        // Fallback: hidden netsh connect (never delete the profile!).
         ok = std::process::Command::new("netsh")
             .args(["wlan", "connect", &format!("name={}", profile)])
             .creation_flags(CREATE_NO_WINDOW)
@@ -254,8 +265,7 @@ pub fn wifi_connect_new(ssid: &str, passphrase: &str, auth_alg: u32, cipher_alg:
                 let xw = wide(&xml);
                 let mut reason = 0u32;
                 let rc = WlanSetProfile(h, &guid, 0, xw.as_ptr(), null(), 1, null_mut(), &mut reason);
-                let set_ok = rc == 0;
-                if set_ok {
+                if rc == 0 {
                     let pw = wide(ssid);
                     let cp = WlanConnectionParameters {
                         wlan_connection_mode: 0,
@@ -286,12 +296,31 @@ pub fn wifi_connect_new(ssid: &str, passphrase: &str, auth_alg: u32, cipher_alg:
                     let guid = (*if_list).items[0].guid;
                     let xw2 = wide(&xml2);
                     let mut reason2 = 0u32;
-                    let _ = WlanSetProfile(h2, &guid, 0, xw2.as_ptr(), null(), 1, null_mut(), &mut reason2);
+                    if WlanSetProfile(h2, &guid, 0, xw2.as_ptr(), null(), 1, null_mut(), &mut reason2) == 0 {
+                        let pw = wide(ssid);
+                        let cp = WlanConnectionParameters {
+                            wlan_connection_mode: 0,
+                            str_profile: pw.as_ptr(),
+                            p_dot11_ssid: null(),
+                            p_desired_bssid_list: null(),
+                            dot11_bss_type: 1,
+                            dw_flags: 0,
+                        };
+                        ok = WlanConnect(h2, &guid, &cp, null_mut()) == 0;
+                    }
                 }
                 WlanFreeMemory(if_list as *mut c_void);
             }
         }
         wifi_close_handle(h2);
+    }
+    if !ok && !ssid.trim().is_empty() {
+        ok = std::process::Command::new("netsh")
+            .args(["wlan", "connect", &format!("name={}", ssid)])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
     }
     ok
 }
@@ -348,6 +377,19 @@ pub fn bt_forget_ex(addr: u64, dev_id: &str) -> BtForgetResult {
 
 pub fn bt_forget(addr: u64) -> bool {
     bt_forget_ex(addr, "") == BtForgetResult::Removed
+}
+
+/// Pure helper for clear Bluetooth connect/disconnect status messages.
+pub fn format_bt_toggle_status(name: &str, connect: bool, ok: bool, is_ble: bool) -> String {
+    if ok {
+        if connect { format!("Connected {}", name) } else { format!("Disconnected {}", name) }
+    } else if connect && is_ble {
+        format!("Wake {} or move mouse — BLE reconnect", name)
+    } else if connect {
+        format!("Could not connect {}", name)
+    } else {
+        format!("Could not disconnect {}", name)
+    }
 }
 
 pub fn bt_toggle_device(addr: u64, connect: bool) -> bool {
@@ -410,6 +452,40 @@ pub fn spawn_snapshot_refresh(include_bt_nearby: bool) {
             }
         }
     });
+}
+
+pub fn next_op_gen() -> usize {
+    NET_OP_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Captures a fresh radio/Wi-Fi/BT snapshot on the current worker thread and
+/// posts it with an optional scoped status message to `MAIN_HWND`.
+pub fn post_radio_status_snapshot(status: String, include_bt_nearby: bool) {
+    let gen = next_op_gen();
+    let (wr_opt, br_opt) = crate::sys::query_radio_states();
+    let (wc, ssid, sig, nets) = wifi_refresh();
+    let (bts, nearby) = bt_query_devices(include_bt_nearby);
+    let snap = crate::sys::NetBtSnapshot {
+        op_gen: gen,
+        wifi_radio_on: wr_opt.unwrap_or(wc || !nets.is_empty()),
+        wifi_connected: wc,
+        wifi_ssid: ssid,
+        wifi_sig: sig,
+        wifi_nets: nets,
+        bt_radio_on: br_opt.unwrap_or(bts.iter().any(|d| d.connected)),
+        bt_devs: bts,
+        bt_nearby: if include_bt_nearby { Some(nearby) } else { None },
+        status: Some(status),
+    };
+    let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !mh.is_null() {
+        let bx = Box::into_raw(Box::new(snap));
+        unsafe {
+            if PostMessageW(mh, WM_APP_NET_READY, 0, bx as isize) == 0 {
+                drop(Box::from_raw(bx));
+            }
+        }
+    }
 }
 
 pub fn snapshot() -> (bool, bool, String, u32, Vec<NetItem>, Vec<BtItem>, Vec<BtItem>) {
@@ -865,6 +941,14 @@ mod tests {
         s.clear_stale(false, true, false);
         assert_eq!(s.wifi_text(6100.0), "");
         assert_eq!(s.bt_text(6100.0), "Discovering...");
+    }
+
+    #[test]
+    fn bt_toggle_status_messages_tests() {
+        assert_eq!(super::format_bt_toggle_status("JBL TUNE510BT", true, true, false), "Connected JBL TUNE510BT");
+        assert_eq!(super::format_bt_toggle_status("JBL TUNE510BT", false, true, false), "Disconnected JBL TUNE510BT");
+        assert!(super::format_bt_toggle_status("Toad One", true, false, true).contains("Wake Toad One"));
+        assert_eq!(super::format_bt_toggle_status("JBL TUNE510BT", true, false, false), "Could not connect JBL TUNE510BT");
     }
 
     #[test]

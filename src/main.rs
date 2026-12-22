@@ -52,7 +52,7 @@ use hooks::{
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
 use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output, should_emit_external_volume_ui};
 use brightness::{last_self_brightness_ms, mark_self_brightness_set, should_emit_external_brightness_ui, spawn_brightness_watcher, stop_brightness_watcher};
-use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
+use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, format_bt_toggle_status, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
 use tray_menu::{
@@ -106,6 +106,16 @@ struct ScanDoneMsg {
 static RESIZE_COALESCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static POST_SPAWN_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static OSD_SUPPRESS_PASS: AtomicU8 = AtomicU8::new(0);
+static AUDIO_REBIND_STAGE: AtomicU8 = AtomicU8::new(0);
+
+/// Staggered audio endpoint refresh (250ms -> 1000ms -> 2400ms) so newly
+/// connected Bluetooth A2DP headphones always appear in the sound menu once
+/// Audiosrv finishes activating them.
+fn schedule_audio_rebind(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    AUDIO_REBIND_STAGE.store(1, Ordering::Release);
+    unsafe { let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 250, null_mut()); }
+}
 static TIMER_1MS_ON: AtomicBool = AtomicBool::new(false);
 static APPBAR_REG: AtomicBool = AtomicBool::new(false);
 // Caffeine keep-awake backend. A persistent long-lived thread (spawned in
@@ -1614,9 +1624,19 @@ fn execute_home_action(id: i32) {
         13 => spawn_hidden("shutdown.exe", &["/s", "/t", "0"]),
         14 => {
             reset_modifier_state();
+            reset_pending_flags();
             request_rehook();
             let c = ctx_mut();
-            c.statuses.set_airplane("Hotkeys reset & hook refreshed", "", qpc_now_ms(), STATUS_TTL_MS);
+            audio_backend().rebind_endpoint();
+            c.output_devices = list_output_devices();
+            refresh_bt_mismatch(c);
+            refresh_tray_items(&mut c.tray_items);
+            apply_tray_hidden_from_cfg(&mut c.tray_items);
+            spawn_snapshot_refresh(false);
+            let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+            schedule_audio_rebind(mh);
+            c.statuses.set_airplane("Hotkeys, audio & radios reset", "", qpc_now_ms(), STATUS_TTL_MS);
+            render_bar();
         }
         100 => set_bar_pos(BarPos::Top),
         101 => set_bar_pos(BarPos::Bottom),
@@ -2377,7 +2397,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     c.wifi_sig = snap.wifi_sig;
                     c.wifi_nets = snap.wifi_nets;
                     c.bt_radio_on = snap.bt_radio_on;
+                    let prev_bt_conn = c.bt_devs.iter().filter(|d| d.connected).count();
+                    let next_bt_conn = snap.bt_devs.iter().filter(|d| d.connected).count();
                     c.bt_devs = snap.bt_devs;
+                    if next_bt_conn != prev_bt_conn {
+                        // BT headphone/device connect state changed: re-poll active audio
+                        // endpoints across staggered retries so A2DP appears reliably.
+                        schedule_audio_rebind(hwnd);
+                    }
+                    refresh_bt_mismatch(c);
                     if let Some(nb) = snap.bt_nearby {
                         c.bt_nearby = nb;
                         c.bt_scanning = false;
@@ -2733,7 +2761,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_DEVICECHANGE => {
             if matches!(w_param, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) {
-                let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 250, null_mut());
+                schedule_audio_rebind(hwnd);
             }
             0
         }
@@ -2913,7 +2941,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     update_net_bt(c);
                 }
                 TIMER_AUDIO_REBIND => {
-                    let _ = KillTimer(hwnd, TIMER_AUDIO_REBIND);
+                    let stage = AUDIO_REBIND_STAGE.load(Ordering::Acquire);
                     audio_backend().rebind_endpoint();
                     let (vp, vm) = audio_backend().read();
                     c.vol_pct = vp;
@@ -2923,6 +2951,16 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     render_bar();
                     if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
                         render_popup();
+                    }
+                    if stage == 1 {
+                        AUDIO_REBIND_STAGE.store(2, Ordering::Release);
+                        let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 1000, null_mut());
+                    } else if stage == 2 {
+                        AUDIO_REBIND_STAGE.store(3, Ordering::Release);
+                        let _ = SetTimer(hwnd, TIMER_AUDIO_REBIND, 2400, null_mut());
+                    } else {
+                        AUDIO_REBIND_STAGE.store(0, Ordering::Release);
+                        let _ = KillTimer(hwnd, TIMER_AUDIO_REBIND);
                     }
                 }
                 TIMER_POST_SPAWN_DRIFT => {
@@ -3576,10 +3614,21 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                                 }
                                 render_popup();
                             } else {
-                                c.statuses.set_wifi(format!("Connecting to {}...", net.ssid), now_u, STATUS_TTL_MS);
+                                c.statuses.set_wifi(format!("Connecting to {}...", net.ssid), now_u, 10000.0);
                                 render_popup();
-                                wifi_connect_saved(&net.profile);
-                                spawn_snapshot_refresh(false);
+                                let prof = net.profile.clone();
+                                let ssid = net.ssid.clone();
+                                thread::spawn(move || {
+                                    let ok = wifi_connect_saved(&prof);
+                                    let st = if ok { format!("Associating {}...", ssid) } else { format!("Could not connect to {}", ssid) };
+                                    radios::post_radio_status_snapshot(st, false);
+                                    if ok {
+                                        thread::sleep(Duration::from_millis(1400));
+                                        spawn_snapshot_refresh(false);
+                                        thread::sleep(Duration::from_millis(1800));
+                                        spawn_snapshot_refresh(false);
+                                    }
+                                });
                             }
                         }
                     } else {
@@ -3679,12 +3728,22 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     } else if h >= 0 && c.bt_radio_on {
                         if let Some(dev) = c.bt_devs.get(h as usize).cloned() {
                             let nxt_conn = !dev.connected;
-                            c.statuses.set_bt(format!("{} {}...", if nxt_conn { "Connecting" } else { "Disconnecting" }, dev.name), now_u, STATUS_TTL_MS);
+                            c.statuses.set_bt(format!("{} {}...", if nxt_conn { "Connecting" } else { "Disconnecting" }, dev.name), now_u, 10000.0);
                             render_popup();
-                            if bt_toggle_device(dev.addr, nxt_conn) {
-                                spawn_snapshot_refresh(false);
-                            }
-                            render_popup();
+                            let d_name = dev.name.clone();
+                            let d_addr = dev.addr;
+                            let d_ble = dev.is_ble;
+                            thread::spawn(move || {
+                                let ok = bt_toggle_device(d_addr, nxt_conn);
+                                let st = format_bt_toggle_status(&d_name, nxt_conn, ok, d_ble);
+                                radios::post_radio_status_snapshot(st, false);
+                                if ok && nxt_conn {
+                                    thread::sleep(Duration::from_millis(1000));
+                                    spawn_snapshot_refresh(false);
+                                    thread::sleep(Duration::from_millis(1800));
+                                    spawn_snapshot_refresh(false);
+                                }
+                            });
                         }
                     } else {
                         render_popup();
