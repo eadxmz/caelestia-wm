@@ -48,6 +48,7 @@ extern "C" {
     pub fn gpu_get_radio_states(wifi_on: *mut i32, bt_on: *mut i32) -> i32;
     pub fn gpu_set_radio_state(kind: i32, enable: i32) -> i32;
     pub fn gpu_bt_set_connected(addr: u64, connect: i32) -> i32;
+    pub fn gpu_bt_reactivate_a2dp(addr: u64) -> i32;
     pub fn gpu_bt_query_devices(include_unpaired: i32, cb: unsafe extern "C" fn(*const u16, *const u16, u64, i32, i32, i32, *mut c_void), ctx: *mut c_void) -> i32;
     pub fn gpu_bt_pair_device(dev_id: *const u16) -> i32;
     pub fn gpu_bt_unpair_device(dev_id: *const u16) -> i32;

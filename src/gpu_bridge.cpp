@@ -1222,6 +1222,20 @@ int gpu_bt_set_connected(uint64_t addr, int connect) {
     return -2;
 }
 
+int gpu_bt_reactivate_a2dp(uint64_t addr) {
+    if (addr == 0) return -1;
+    BLUETOOTH_DEVICE_INFO bdi;
+    memset(&bdi, 0, sizeof(bdi));
+    bdi.dwSize = sizeof(bdi);
+    bdi.Address.ullLong = addr;
+    if (BluetoothGetDeviceInfo(nullptr, &bdi) != ERROR_SUCCESS) return -1;
+    // Cycle A2DP Sink (0x110B) to nudge Windows bthserv/Audiosrv out of NOTPRESENT (state=4).
+    DWORD d_rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[0], BLUETOOTH_SERVICE_DISABLE);
+    Sleep(280);
+    DWORD e_rc = BluetoothSetServiceState(nullptr, &bdi, &kBtSvcGuids[0], BLUETOOTH_SERVICE_ENABLE);
+    return (e_rc == ERROR_SUCCESS || e_rc == 1056 || d_rc == ERROR_SUCCESS) ? 0 : -2;
+}
+
 typedef void (__cdecl *FnBtEnumCb)(const wchar_t* name, const wchar_t* id, uint64_t addr, int connected, int paired, int is_ble, void* ctx);
 
 static const GUID kIID_IUnknown      = { 0x00000000, 0x0000, 0x0000, { 0xC0,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x46 } };

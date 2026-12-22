@@ -166,6 +166,69 @@ pub fn bt_connected_but_not_default_from_lists(
     false
 }
 
+/// Pure helper: pick a newly connected active output endpoint to auto-switch to
+/// when a sound device arrives.
+/// - Returns `None` if no new endpoint ID appeared (respects user's manual choice).
+/// - Prefers stereo A2DP `Headphones` over `Hands-Free` / `Headset` mono when both
+///   endpoints activate together for a Bluetooth headset.
+pub fn pick_newly_connected_output(
+    prev_ids_lower: &HashSet<String>,
+    current: &[(String, String, bool)],
+) -> Option<String> {
+    let mut candidates: Vec<&(String, String, bool)> = current
+        .iter()
+        .filter(|(id, _, _)| !id.is_empty() && !prev_ids_lower.contains(&id.to_ascii_lowercase()))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|(_, name, _)| {
+        let low = name.to_ascii_lowercase();
+        let is_hands_free = low.contains("hands-free") || low.contains("ag audio");
+        let is_headphones = low.contains("headphones");
+        let is_headset = low.contains("headset");
+        if is_headphones && !is_hands_free {
+            0u8
+        } else if !is_hands_free && !is_headset {
+            1u8
+        } else if is_headset && !is_hands_free {
+            2u8
+        } else {
+            3u8
+        }
+    });
+    Some(candidates[0].0.clone())
+}
+
+/// Pure helper: return addresses of connected classic BT audio devices whose
+/// endpoint exists in Windows as `NOTPRESENT`/`UNPLUGGED` while missing from the
+/// active playback list (so Refresh / recovery can cycle A2DP cleanly).
+pub fn bt_connected_missing_active_endpoint(
+    active_outputs: &[(String, String, bool)],
+    all_outputs: &[(String, String, bool)],
+    connected_bt: &[(String, u64, bool)], // (name, addr, is_ble)
+) -> Vec<u64> {
+    let mut stuck = Vec::new();
+    for (bt_name, addr, is_ble) in connected_bt {
+        if *is_ble || *addr == 0 {
+            continue;
+        }
+        let bt_low = bt_name.trim().to_ascii_lowercase();
+        if bt_low.is_empty() {
+            continue;
+        }
+        let has_active = active_outputs.iter().any(|(_, n, _)| n.to_ascii_lowercase().contains(&bt_low));
+        if has_active {
+            continue;
+        }
+        let has_inactive = all_outputs.iter().any(|(_, n, _)| n.to_ascii_lowercase().contains(&bt_low));
+        if has_inactive {
+            stuck.push(*addr);
+        }
+    }
+    stuck
+}
+
 /// Lightweight helper for Control Center UI: returns true if a connected
 /// Bluetooth device has an active playback endpoint that is NOT currently default.
 pub fn is_bt_connected_but_not_default() -> bool {
@@ -619,8 +682,8 @@ impl AudioBackend {
 // Active playback (eRender) enumeration & IPolicyConfig default switching
 // ---------------------------------------------------------------------------
 
-pub fn list_output_devices() -> Vec<(String, String, bool)> {
-    // Returns (id, friendly_name, is_default) for active eRender endpoints.
+pub fn list_output_devices_by_state(state_mask: u32) -> Vec<(String, String, bool)> {
+    // Returns (id, friendly_name, is_default) for eRender endpoints matching `state_mask`.
     unsafe {
         let mut out = Vec::new();
         let en = create_mm_enumerator();
@@ -630,7 +693,7 @@ pub fn list_output_devices() -> Vec<(String, String, bool)> {
         let enum_eps: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
             std::mem::transmute(vt(en, 3));
         let mut cols: *mut c_void = null_mut();
-        if enum_eps(en, EDATA_FLOW_E_RENDER, DEVICE_STATE_ACTIVE, &mut cols) != 0 || cols.is_null() {
+        if enum_eps(en, EDATA_FLOW_E_RENDER, state_mask, &mut cols) != 0 || cols.is_null() {
             release(en);
             return out;
         }
@@ -689,6 +752,10 @@ pub fn list_output_devices() -> Vec<(String, String, bool)> {
         release(en);
         out
     }
+}
+
+pub fn list_output_devices() -> Vec<(String, String, bool)> {
+    list_output_devices_by_state(DEVICE_STATE_ACTIVE)
 }
 
 /// Switch the default playback endpoint across ALL THREE roles
@@ -784,6 +851,38 @@ mod tests {
         // Empty / None entries ignored
         let mixed = [None, Some("".to_string()), Some("ep1".to_string()), Some("ep1".to_string())];
         assert_eq!(dedup_endpoint_ids(&mixed), vec!["ep1".to_string()]);
+    }
+
+    #[test]
+    fn auto_switch_and_stuck_bt_endpoint_tests() {
+        let mut prev = HashSet::new();
+        prev.insert("spk".to_string());
+
+        // No new device -> must NOT override user's manual choice (Speakers)
+        let same = vec![
+            ("spk".to_string(), "Speakers / Headphones (Realtek)".to_string(), true),
+        ];
+        assert_eq!(pick_newly_connected_output(&prev, &same), None);
+
+        // Both Hands-Free and stereo Headphones appear together -> prefer stereo Headphones!
+        let arrived = vec![
+            ("spk".to_string(), "Speakers / Headphones (Realtek)".to_string(), true),
+            ("hfp".to_string(), "Headset (JBL TUNE510BT Hands-Free)".to_string(), false),
+            ("a2dp".to_string(), "Headphones (JBL TUNE510BT)".to_string(), false),
+        ];
+        assert_eq!(pick_newly_connected_output(&prev, &arrived), Some("a2dp".to_string()));
+
+        // Stuck BT endpoint (NOTPRESENT in all_outputs, missing in active_outputs)
+        let all = vec![
+            ("spk".to_string(), "Speakers / Headphones (Realtek)".to_string(), true),
+            ("a2dp".to_string(), "Headphones (JBL TUNE510BT)".to_string(), false),
+        ];
+        let bt = vec![
+            ("JBL TUNE510BT".to_string(), 0xE461F42C1E55u64, false),
+            ("Toad One".to_string(), 0xD7E0413759AAu64, true), // BLE mouse ignored
+        ];
+        assert_eq!(bt_connected_missing_active_endpoint(&same, &all, &bt), vec![0xE461F42C1E55u64]);
+        assert!(bt_connected_missing_active_endpoint(&arrived, &all, &bt).is_empty());
     }
 
     #[test]

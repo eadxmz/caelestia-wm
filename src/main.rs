@@ -19,7 +19,7 @@ mod tray_menu;
 mod weather;
 mod wm;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::{size_of, zeroed};
@@ -50,7 +50,11 @@ use hooks::{
     ALT_SPACE_PRESSED,
 };
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
-use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_devices, set_default_output, should_emit_external_volume_ui};
+use audio::{
+    audio_backend, bt_connected_but_not_default_from_lists, bt_connected_missing_active_endpoint,
+    list_output_devices, list_output_devices_by_state, pick_newly_connected_output,
+    set_default_output, should_emit_external_volume_ui,
+};
 use brightness::{last_self_brightness_ms, mark_self_brightness_set, should_emit_external_brightness_ui, spawn_brightness_watcher, stop_brightness_watcher};
 use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, format_bt_toggle_status, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
@@ -107,6 +111,7 @@ static RESIZE_COALESCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static POST_SPAWN_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static OSD_SUPPRESS_PASS: AtomicU8 = AtomicU8::new(0);
 static AUDIO_REBIND_STAGE: AtomicU8 = AtomicU8::new(0);
+static BT_A2DP_REPAIR_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Staggered audio endpoint refresh (250ms -> 1000ms -> 2400ms) so newly
 /// connected Bluetooth A2DP headphones always appear in the sound menu once
@@ -369,6 +374,7 @@ struct AppCtx {
     mic_muted: bool,
     cc_tab: u8, // 0=Quick toggles, 1=Audio output picker
     output_devices: Vec<(String, String, bool)>, // (id, friendly_name, is_default) for cc_tab 1
+    known_output_ids: HashSet<String>,
     bt_mismatch: bool,
     airplane_pending: bool,
 
@@ -606,6 +612,78 @@ fn update_metrics(c: &mut AppCtx) {
 fn refresh_bt_mismatch(c: &mut AppCtx) {
     let connected: Vec<String> = c.bt_devs.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
     c.bt_mismatch = bt_connected_but_not_default_from_lists(&c.output_devices, &connected);
+}
+
+/// Refreshes active output devices and, when `allow_auto_switch` is true,
+/// automatically switches Windows's default playback device across all 3 roles
+/// to any newly connected sound output (preferring stereo A2DP Headphones over
+/// Hands-Free mono). Subsequent manual switches by the user are always respected
+/// because `known_output_ids` tracks already-seen endpoints.
+fn sync_output_devices(c: &mut AppCtx, allow_auto_switch: bool) -> bool {
+    let devs = list_output_devices();
+    let mut switched = false;
+    if allow_auto_switch {
+        if let Some(new_id) = pick_newly_connected_output(&c.known_output_ids, &devs) {
+            if set_default_output(&new_id) {
+                switched = true;
+            }
+        }
+    }
+    let final_devs = if switched { list_output_devices() } else { devs };
+    c.known_output_ids = final_devs.iter().map(|(id, _, _)| id.to_ascii_lowercase()).collect();
+    c.output_devices = final_devs;
+    refresh_bt_mismatch(c);
+    if switched {
+        let (vp, vm) = audio_backend().read();
+        c.vol_pct = vp;
+        c.vol_muted = vm;
+        if config::get_config_snapshot().hardware_keys.replace_native_osd {
+            show_osd(true, vp, vm);
+        }
+    }
+    switched
+}
+
+/// If a classic BT audio device (e.g. JBL TUNE510BT) reports connected while
+/// Windows leaves its render endpoint at NOTPRESENT (state=4), cycle its A2DP
+/// service once off the UI thread so Audiosrv re-activates it cleanly.
+fn trigger_bt_audio_repair_if_stuck(c: &AppCtx) {
+    if BT_A2DP_REPAIR_INFLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    let bt_conn: Vec<(String, u64, bool)> = c
+        .bt_devs
+        .iter()
+        .filter(|d| d.connected)
+        .map(|d| (d.name.clone(), d.addr, d.is_ble))
+        .collect();
+    if bt_conn.is_empty() {
+        return;
+    }
+    let all_devs = list_output_devices_by_state(0x0F);
+    let stuck = bt_connected_missing_active_endpoint(&c.output_devices, &all_devs, &bt_conn);
+    if stuck.is_empty() {
+        return;
+    }
+    if BT_A2DP_REPAIR_INFLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                BT_A2DP_REPAIR_INFLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _g = Guard;
+        for addr in stuck {
+            unsafe { let _ = crate::gpu::gpu_bt_reactivate_a2dp(addr); }
+        }
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            unsafe { let _ = PostMessageW(mh, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0); }
+        }
+    });
 }
 
 fn update_net_bt(c: &mut AppCtx) {
@@ -1637,8 +1715,8 @@ fn execute_home_action(id: i32) {
             spawn_pnp_hid_rescan();
             let c = ctx_mut();
             audio_backend().rebind_endpoint();
-            c.output_devices = list_output_devices();
-            refresh_bt_mismatch(c);
+            let _ = sync_output_devices(c, true);
+            trigger_bt_audio_repair_if_stuck(c);
             refresh_tray_items(&mut c.tray_items);
             apply_tray_hidden_from_cfg(&mut c.tray_items);
             spawn_snapshot_refresh(false);
@@ -2972,11 +3050,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 TIMER_AUDIO_REBIND => {
                     let stage = AUDIO_REBIND_STAGE.load(Ordering::Acquire);
                     audio_backend().rebind_endpoint();
-                    let (vp, vm) = audio_backend().read();
-                    c.vol_pct = vp;
-                    c.vol_muted = vm;
-                    c.output_devices = list_output_devices();
-                    refresh_bt_mismatch(c);
+                    let switched = sync_output_devices(c, true);
+                    if !switched {
+                        let (vp, vm) = audio_backend().read();
+                        c.vol_pct = vp;
+                        c.vol_muted = vm;
+                    }
                     render_bar();
                     if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
                         render_popup();
@@ -3872,8 +3951,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         100 => {
                             audio_backend().rebind_endpoint();
                             c.cc_tab = 1;
-                            c.output_devices = list_output_devices();
-                            refresh_bt_mismatch(c);
+                            sync_output_devices(c, true);
+                            trigger_bt_audio_repair_if_stuck(c);
                             let (vp, vm) = audio_backend().read();
                             c.vol_pct = vp;
                             c.vol_muted = vm;
@@ -3894,8 +3973,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         // Picker Refresh button.
                         148 => {
                             audio_backend().rebind_endpoint();
-                            c.output_devices = list_output_devices();
-                            refresh_bt_mismatch(c);
+                            sync_output_devices(c, true);
+                            trigger_bt_audio_repair_if_stuck(c);
                             let (vp, vm) = audio_backend().read();
                             c.vol_pct = vp;
                             c.vol_muted = vm;
@@ -3904,13 +3983,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         }
                         // Picker <- Back header.
                         149 => { c.cc_tab = 0; render_popup(); }
-                        // Picker device rows -> 1-click default-output switch.
+                        // Picker device rows -> 1-click default-output switch (manual choice respected).
                         d @ 150..=199 => {
                             let idx = (d - 150) as usize;
                             if let Some((dev_id, _, _)) = c.output_devices.get(idx) {
                                 if set_default_output(dev_id) {
-                                    c.output_devices = list_output_devices();
-                                    refresh_bt_mismatch(c);
+                                    sync_output_devices(c, false);
                                     let (vp, vm) = audio_backend().read();
                                     c.vol_pct = vp;
                                     c.vol_muted = vm;
@@ -4841,6 +4919,8 @@ fn main() {
 
         let (vp, vm) = audio_backend().read();
         let init_pal = read_palette();
+        let init_outputs = list_output_devices();
+        let init_output_ids: HashSet<String> = init_outputs.iter().map(|(id, _, _)| id.to_ascii_lowercase()).collect();
         let mut ctx = Box::new(AppCtx {
             cfg: cfg.clone(),
             pal: init_pal,
@@ -4890,7 +4970,8 @@ fn main() {
             power_mode: 1,
             mic_muted: false,
             cc_tab: 0,
-            output_devices: list_output_devices(),
+            output_devices: init_outputs,
+            known_output_ids: init_output_ids,
             bt_mismatch: false,
             airplane_pending: false,
             last_net_gen: 0, last_drag_end_hwnd: 0, last_drag_end_ms: 0.0, tray_items: Vec::new(),
