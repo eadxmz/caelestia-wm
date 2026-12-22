@@ -38,8 +38,8 @@ use gpu::{
 };
 use hooks::{
     clear_alt_tab_active, disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, request_rehook,
-    reset_modifier_state, should_allow_alttab_switcher, spawn_hooks_thread, stop_hooks_thread,
-    sync_hook_table,
+    request_rehook_if_idle, reset_modifier_state, should_allow_alttab_switcher,
+    spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
     ACT_BRIGHT_DOWN, ACT_BRIGHT_UP, ACT_CLOSE, ACT_CYCLE_NEXT, ACT_CYCLE_PREV, ACT_FLIP_H,
     ACT_FLIP_V, ACT_FOCUS_DOWN, ACT_FOCUS_LEFT, ACT_FOCUS_RIGHT, ACT_FOCUS_UP, ACT_FOCUS_WS_BASE,
     ACT_MEDIA_NEXT, ACT_MEDIA_PLAY, ACT_MEDIA_PREV, ACT_MINIMIZE, ACT_MOVE_DOWN, ACT_MOVE_LEFT,
@@ -1623,9 +1623,11 @@ fn execute_home_action(id: i32) {
         12 => spawn_hidden("shutdown.exe", &["/r", "/t", "0"]),
         13 => spawn_hidden("shutdown.exe", &["/s", "/t", "0"]),
         14 => {
+            recover_mouse_input();
             reset_modifier_state();
             reset_pending_flags();
             request_rehook();
+            spawn_pnp_hid_rescan();
             let c = ctx_mut();
             audio_backend().rebind_endpoint();
             c.output_devices = list_output_devices();
@@ -1635,7 +1637,7 @@ fn execute_home_action(id: i32) {
             spawn_snapshot_refresh(false);
             let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
             schedule_audio_rebind(mh);
-            c.statuses.set_airplane("Hotkeys, audio & radios reset", "", qpc_now_ms(), STATUS_TTL_MS);
+            c.statuses.set_airplane("Mouse, hotkeys, audio & radios reset", "", qpc_now_ms(), STATUS_TTL_MS);
             render_bar();
         }
         100 => set_bar_pos(BarPos::Top),
@@ -2258,12 +2260,28 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_RESET_MODIFIERS => {
+            recover_mouse_input();
             reset_modifier_state();
             0
         }
         WM_APP_REHOOK => {
+            recover_mouse_input();
             reset_modifier_state();
             request_rehook();
+            if w_param == 1 {
+                // Full keyboard-only recovery (Ctrl+Alt+Shift+R)
+                reset_pending_flags();
+                spawn_pnp_hid_rescan();
+                audio_backend().rebind_endpoint();
+                c.output_devices = list_output_devices();
+                refresh_bt_mismatch(c);
+                refresh_tray_items(&mut c.tray_items);
+                apply_tray_hidden_from_cfg(&mut c.tray_items);
+                spawn_snapshot_refresh(false);
+                schedule_audio_rebind(hwnd);
+                c.statuses.set_airplane("Mouse, hotkeys, audio & radios reset", "", qpc_now_ms(), STATUS_TTL_MS);
+                render_bar();
+            }
             0
         }
         WM_APP_SYNC_THEME => {
@@ -2767,9 +2785,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_POWERBROADCAST => {
             if w_param == PBT_APMRESUMEAUTOMATIC as usize {
-                // Wake from sleep: reset hotkeys/modifiers, clear stale radio pending flags, refresh SMTC & audio.
+                // Wake from sleep: recover cursor/capture, reset hotkeys/modifiers,
+                // rescan PnP HID devices, clear stale radio pending flags, refresh SMTC & audio.
+                recover_mouse_input();
                 reset_modifier_state();
                 request_rehook();
+                spawn_pnp_hid_rescan();
                 reset_pending_flags();
                 c.media = get_media_snapshot();
                 let (vp, vm) = audio_backend().read();
@@ -2789,6 +2810,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_DISPLAYCHANGE => {
+            recover_mouse_input();
             reset_modifier_state();
             apply_work_area(&c.cfg);
             render_bar();
@@ -2922,7 +2944,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     }
                 }
                 TIMER_HOOK_WATCHDOG => {
-                    request_rehook();
+                    request_rehook_if_idle();
                 }
                 TIMER_NET_SLOW => {
                     apply_work_area(&c.cfg);

@@ -548,6 +548,8 @@ extern "system" {
     fn SendInput(c: u32, p: *const c_void, cb: i32) -> u32;
     pub fn ReleaseCapture() -> Bool;
     pub fn GetCapture() -> Hwnd;
+    pub fn ClipCursor(rect: *const Rect) -> Bool;
+    pub fn GetClipCursor(rect: *mut Rect) -> Bool;
     pub fn TrackPopupMenu(h_menu: *mut c_void, flags: u32, x: i32, y: i32, reserved: i32, hwnd: Hwnd, rect: *const Rect) -> Bool;
     pub fn GetMenuItemCount(h_menu: *mut c_void) -> i32;
     pub fn GetMenuItemInfoW(h_menu: *mut c_void, item: u32, by_position: Bool, mii: *mut MENUITEMINFOW) -> Bool;
@@ -1959,6 +1961,60 @@ pub fn suppress_native_osd_windows() {
     }
 }
 
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Locate_DevNodeW(pdn_dev_inst: *mut u32, p_device_id: *const u16, ul_flags: u32) -> u32;
+    fn CM_Reenumerate_DevNode(dn_dev_inst: u32, ul_flags: u32) -> u32;
+}
+
+static PNP_RESCAN_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Pure check: returns true if the cursor clip rect is smaller than the virtual
+/// screen (e.g., left trapped by a crashed game, UAC switch, or stuck popup).
+#[inline]
+pub fn is_cursor_clip_stuck(clip: Rect, vscreen: Rect) -> bool {
+    let cw = (clip.right - clip.left).max(0);
+    let ch = (clip.bottom - clip.top).max(0);
+    let vw = (vscreen.right - vscreen.left).max(1);
+    let vh = (vscreen.bottom - vscreen.top).max(1);
+    cw < vw || ch < vh
+}
+
+/// Immediately releases any stuck mouse capture and removes any restrictive
+/// `ClipCursor` trap (safe on UI thread, zero locks/I/O).
+pub fn recover_mouse_input() {
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = ClipCursor(null());
+    }
+}
+
+/// Triggers a lightweight, non-blocking native `cfgmgr32.dll` PnP device
+/// re-enumeration on a worker thread (zero PowerShell, zero console flash) so
+/// Windows re-discovers sleeping/phantom USB or BLE HID mice cleanly.
+pub fn spawn_pnp_hid_rescan() {
+    if PNP_RESCAN_INFLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("caelestia-pnp".into())
+        .spawn(|| {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    PNP_RESCAN_INFLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _g = Guard;
+            unsafe {
+                let mut root_inst = 0u32;
+                if CM_Locate_DevNodeW(&mut root_inst, null(), 0 /* CM_LOCATE_DEVNODE_NORMAL */) == 0 {
+                    let _ = CM_Reenumerate_DevNode(root_inst, 0 /* CM_REENUMERATE_NORMAL */);
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,5 +2156,13 @@ mod tests {
         assert!(!is_native_osd_window("XamlExplorerHostIslandWindow", r"c:\windows\explorer.exe", alt_tab));
         assert!(should_uncloak_large_explorer_island("XamlExplorerHostIslandWindow", alt_tab));
         assert!(!should_uncloak_large_explorer_island("XamlExplorerHostIslandWindow", small_w11));
+    }
+
+    #[test]
+    fn cursor_clip_stuck_tests() {
+        let full = Rect { left: 0, top: 0, right: 1366, bottom: 768 };
+        let trapped = Rect { left: 100, top: 100, right: 800, bottom: 600 };
+        assert!(!is_cursor_clip_stuck(full, full));
+        assert!(is_cursor_clip_stuck(trapped, full));
     }
 }

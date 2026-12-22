@@ -260,6 +260,20 @@ pub fn request_rehook() {
     reset_modifier_state();
     let tid = HOOK_TID.load(Ordering::Relaxed);
     if tid != 0 {
+        unsafe { let _ = PostThreadMessageW(tid, WM_APP_REHOOK, 1, 0); }
+    }
+}
+
+/// Watchdog variant: skips hook churn while a mouse button is held down so
+/// dragging or active gaming is never interrupted by a 1ms re-registration.
+pub fn request_rehook_if_idle() {
+    unsafe {
+        if GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0 || GetAsyncKeyState(0x04) < 0 {
+            return;
+        }
+    }
+    let tid = HOOK_TID.load(Ordering::Relaxed);
+    if tid != 0 {
         unsafe { let _ = PostThreadMessageW(tid, WM_APP_REHOOK, 0, 0); }
     }
 }
@@ -593,6 +607,15 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
             }
             // Always release matching swallowed non-modifier KEYUP cleanly; never block any modifier KEYUP!
             if is_up && !is_mod && vk < 256 && SWALLOWED_VKS[vk as usize].swap(false, Ordering::Relaxed) {
+                return 1;
+            }
+
+            // Emergency keyboard-only recovery chord: Ctrl+Alt+Shift+R
+            // (unclips cursor, releases capture, resets modifiers, reinstalls hooks,
+            // rescans PnP HID devices, resets radios & rebinds audio without a mouse).
+            if is_down && vk == 0x52 && ctrl && alt && shift && !win {
+                SWALLOWED_VKS[vk as usize].store(true, Ordering::Relaxed);
+                post_main(WM_APP_REHOOK, 1, 0);
                 return 1;
             }
 
