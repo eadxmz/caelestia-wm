@@ -224,6 +224,36 @@ pub fn draw_bmp_cover(b: &GpuBmp, x: f32, y: f32, w: f32, h: f32, opacity: f32) 
     unsafe { gpu_draw_bmp_raw_alpha(b.ptr, x, y, w, h, opacity); }
 }
 
+/// Pure wallpaper animation selector: caps animated modes strictly to the 3
+/// cleanest GPU styles (`fade`, `circle`, `wipe`) plus `none` (instant swap).
+/// Rejects/maps legacy names such as `blade` / `diamond` / `aperture` safely.
+#[inline]
+pub fn wallpaper_mode_for_style(style: &str, cycle_idx: i32) -> Option<i32> {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "none" | "instant" | "off" => None,
+        "fade" | "crossfade" => Some(0),
+        "circle" | "radial" | "iris" => Some(1),
+        "wipe" | "slide" | "curtain" => Some(2),
+        "cycle" | "auto" | "" => Some(cycle_idx.rem_euclid(3)),
+        _ => Some(0), // safe fallback for removed modes ("blade", "diamond", etc.)
+    }
+}
+
+#[inline]
+pub fn wallpaper_wipe_dir_code(dir: &str) -> i32 {
+    match dir.trim().to_ascii_lowercase().as_str() {
+        "right_to_left" | "rtl" | "left" => 1,
+        "top_to_bottom" | "ttb" | "down" => 2,
+        "bottom_to_top" | "btt" | "up" => 3,
+        _ => 0, // left_to_right
+    }
+}
+
+#[inline]
+pub fn pack_wallpaper_mode(base_mode: i32, dir_code: i32) -> i32 {
+    ((dir_code & 0x3) << 8) | (base_mode.clamp(0, 2) & 0xFF)
+}
+
 pub fn draw_wallpaper_transition(old_b: Option<&GpuBmp>, new_b: &GpuBmp, w: f32, h: f32, cx: f32, cy: f32, e: f32, mode: i32, primary_rgb: u32, sec_rgb: u32) {
     let ob = old_b.map(|b| b.ptr).unwrap_or(null_mut());
     unsafe { gpu_draw_wallpaper_transition(ob, new_b.ptr, w, h, cx, cy, e, mode, primary_rgb, sec_rgb); }
@@ -319,4 +349,32 @@ fn extract_path_gpu_bmp(path: &str) -> Option<GpuBmp> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_modes_capped_to_three_clean_styles() {
+        assert_eq!(wallpaper_mode_for_style("none", 0), None);
+        assert_eq!(wallpaper_mode_for_style("instant", 2), None);
+        assert_eq!(wallpaper_mode_for_style("fade", 0), Some(0));
+        assert_eq!(wallpaper_mode_for_style("circle", 0), Some(1));
+        assert_eq!(wallpaper_mode_for_style("wipe", 0), Some(2));
+        // Removed legacy heavy modes fall back safely to fade (0)
+        assert_eq!(wallpaper_mode_for_style("blade", 0), Some(0));
+        assert_eq!(wallpaper_mode_for_style("diamond", 1), Some(0));
+        assert_eq!(wallpaper_mode_for_style("aperture", 2), Some(0));
+        // Cycle wraps strictly over 0..=2 (max 3 animated modes)
+        assert_eq!(wallpaper_mode_for_style("cycle", 0), Some(0));
+        assert_eq!(wallpaper_mode_for_style("cycle", 1), Some(1));
+        assert_eq!(wallpaper_mode_for_style("cycle", 2), Some(2));
+        assert_eq!(wallpaper_mode_for_style("cycle", 3), Some(0));
+        // Wipe directions pack cleanly into upper byte
+        assert_eq!(pack_wallpaper_mode(2, wallpaper_wipe_dir_code("left_to_right")), 0x0002);
+        assert_eq!(pack_wallpaper_mode(2, wallpaper_wipe_dir_code("right_to_left")), 0x0102);
+        assert_eq!(pack_wallpaper_mode(2, wallpaper_wipe_dir_code("top_to_bottom")), 0x0202);
+        assert_eq!(pack_wallpaper_mode(2, wallpaper_wipe_dir_code("bottom_to_top")), 0x0302);
+    }
 }

@@ -15,6 +15,7 @@ mod win32;
 mod audio;
 mod run_dialog;
 mod tray_menu;
+mod weather;
 mod wm;
 
 use std::collections::HashMap;
@@ -30,10 +31,14 @@ use std::time::Duration;
 
 use bar_ui::{render_bar_gpu, BarRenderState, HitPill, PillKind};
 use dock_ui::{drawer_target_height, hit_test_dock, rail_target_height, render_dock_gpu, render_osd_gpu, render_switcher_gpu, DOCK_MARGIN_LEFT, DRAWER_W, RAIL_W};
-use gpu::{desktop_surface_sig, draw_wallpaper_transition, init_gpu, shutdown_gpu, GpuBmp, GpuSurface, IconCache};
+use gpu::{
+    desktop_surface_sig, draw_wallpaper_transition, init_gpu, pack_wallpaper_mode, shutdown_gpu,
+    wallpaper_mode_for_style, wallpaper_wipe_dir_code, GpuBmp, GpuSurface, IconCache,
+};
 use hooks::{
-    clear_alt_tab_active, disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, should_allow_alttab_switcher,
-    spawn_hooks_thread, stop_hooks_thread, sync_hook_table,
+    clear_alt_tab_active, disarm_ffm, get_ffm_delay_ms, perform_ffm_hover, request_rehook,
+    reset_modifier_state, should_allow_alttab_switcher, spawn_hooks_thread, stop_hooks_thread,
+    sync_hook_table,
     ACT_BRIGHT_DOWN, ACT_BRIGHT_UP, ACT_CLOSE, ACT_CYCLE_NEXT, ACT_CYCLE_PREV, ACT_FLIP_H,
     ACT_FLIP_V, ACT_FOCUS_DOWN, ACT_FOCUS_LEFT, ACT_FOCUS_RIGHT, ACT_FOCUS_UP, ACT_FOCUS_WS_BASE,
     ACT_MEDIA_NEXT, ACT_MEDIA_PLAY, ACT_MEDIA_PREV, ACT_MINIMIZE, ACT_MOVE_DOWN, ACT_MOVE_LEFT,
@@ -48,7 +53,13 @@ use audio::{audio_backend, bt_connected_but_not_default_from_lists, list_output_
 use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
 use smtc::{enqueue_media_cmd, get_media_snapshot, spawn_smtc_thread, MediaArtCache, MediaSnapshot};
 use sys::{activate_tray_item, apply_wallpaper, available_letters, broadcast_taskbar_created, decode_wall_screen_bytes, decode_wall_thumb_bytes, execute_search_item, filter_and_sort_search, handle_tray_copydata, index_apps, is_high_perf_plan, open_browser_app, open_files_app, read_brightness, refresh_tray_items, resolve_wallpaper_path, sample_battery, sample_cpu, sample_ram, scan_wallpapers, set_brightness, set_desktop_wallpaper_only, set_eye_warm, spawn_apps_cache_refresh, sync_theme_for_path, toggle_power_plan, trigger_sync_theme, wall_cache_dir, wall_cache_key, AppCategory, AppEntry, BtItem, NetBtSnapshot, NetItem, TrayItem};
-use tray_menu::{arm_menu_popup_hook, disarm_menu_popup_hook, read_menu_items, set_tray_menu_open, MenuItemInfo, MenuItemType};
+use tray_menu::{
+    disarm_menu_popup_hook, is_tray_item_hidden_by_cfg, is_tray_menu_open,
+    read_menu_items, render_tray_menu_gpu, set_tray_menu_open, tray_item_id, tray_menu_entries,
+    tray_menu_hit_test, tray_menu_rect_clamped, tray_quit_confirm_step, MenuItemInfo,
+    MenuItemType, TRAY_ACT_NATIVE_MENU, TRAY_ACT_OPEN, TRAY_ACT_OPEN_LOC, TRAY_ACT_QUIT,
+    TRAY_ACT_TOGGLE_HIDE, TRAY_MENU_H, TRAY_MENU_ITEM_COUNT, TRAY_MENU_W,
+};
 use win32::*;
 use wm::{should_reject_stale_ws_event, Dir, DockAppInfo, SplitAxis, WmAction, WmEngine, WM_SELF_MOVING, WS_COUNT};
 
@@ -61,6 +72,7 @@ const TIMER_FFM: usize = 8;
 const TIMER_STARTUP_DEFER: usize = 9;
 const TIMER_POST_SPAWN_DRIFT: usize = 25;
 const TIMER_AUDIO_REBIND: usize = 26;
+const TIMER_HOOK_WATCHDOG: usize = 27;
 
 const TIMER_OUTSIDE_CLICK: usize = 12;
 
@@ -327,6 +339,13 @@ struct AppCtx {
     tray_items: Vec<TrayItem>,
     tray_menu_items: Vec<MenuItemInfo>,
     tray_menu_target: Option<TrayItem>,
+    tray_menu_surf: GpuSurface,
+    tray_menu_rect: Rect,
+    tray_menu_sel: i32,
+    tray_menu_quit_armed: bool,
+    tray_menu_quit_ms: f64,
+    prev_fg_elevated: bool,
+    weather_str: String,
     // Control Center quick-toggle state
     airplane_mode: bool,
     caffeine_state: u8, // 0=Off, 1=30m, 2=1h, 3=2h, 4=∞
@@ -491,18 +510,69 @@ fn ctx_mut() -> &'static mut AppCtx {
 fn update_clock(c: &mut AppCtx) {
     let mut st: SystemTime = unsafe { zeroed() };
     unsafe { GetLocalTime(&mut st); }
-    let h24 = st.w_hour;
-    let ap = if h24 >= 12 { "PM" } else { "AM" };
-    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
-    c.clock_str = format!("{}:{:02} {}", h12, st.w_minute, ap);
+    let full = config::get_config_snapshot();
+    let use_24h = full.clock.format.to_ascii_lowercase().contains("24");
+    let show_sec = full.clock.show_seconds;
+    let base_time = if use_24h {
+        if show_sec {
+            format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+        } else {
+            format!("{:02}:{:02}", st.w_hour, st.w_minute)
+        }
+    } else {
+        let ap = if st.w_hour >= 12 { "PM" } else { "AM" };
+        let h12 = if st.w_hour % 12 == 0 { 12 } else { st.w_hour % 12 };
+        if show_sec {
+            format!("{}:{:02}:{:02} {}", h12, st.w_minute, st.w_second, ap)
+        } else {
+            format!("{}:{:02} {}", h12, st.w_minute, ap)
+        }
+    };
+    c.clock_str = if full.weather.enabled && !c.weather_str.is_empty() {
+        format!("{} · {}", base_time, c.weather_str)
+    } else {
+        base_time
+    };
     let dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let mons = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let dn = dows.get(st.w_day_of_week as usize).copied().unwrap_or("");
     let mn = mons.get(st.w_month as usize).copied().unwrap_or("");
-    c.clock_alt_str = format!("{} {} {}", dn, mn, st.w_day);
+    c.clock_alt_str = if full.clock.show_date {
+        format!("{} {} {}", dn, mn, st.w_day)
+    } else {
+        c.clock_str.clone()
+    };
     c.year = st.w_year as i32;
     c.month = st.w_month as i32;
     c.day = st.w_day as i32;
+}
+
+fn schedule_clock_timer(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    let full = config::get_config_snapshot();
+    let mut st: SystemTime = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut st); }
+    let delay = config::clock_timer_delay_ms(full.clock.show_seconds, st.w_second);
+    unsafe { let _ = SetTimer(hwnd, TIMER_FAST_CLOCK, delay, null_mut()); }
+}
+
+fn schedule_watchdog_timer(hwnd: Hwnd) {
+    if hwnd.is_null() { return; }
+    let ms = config::get_config_snapshot().hotkeys.auto_rehook_ms;
+    unsafe {
+        if ms > 0 {
+            let _ = SetTimer(hwnd, TIMER_HOOK_WATCHDOG, ms.max(5000), null_mut());
+        } else {
+            let _ = KillTimer(hwnd, TIMER_HOOK_WATCHDOG);
+        }
+    }
+}
+
+fn apply_tray_hidden_from_cfg(items: &mut [TrayItem]) {
+    let hidden = config::get_config_snapshot().tray.hidden_items;
+    for it in items.iter_mut() {
+        it.hidden = is_tray_item_hidden_by_cfg(it, &hidden);
+    }
 }
 
 fn update_metrics(c: &mut AppCtx) {
@@ -1074,10 +1144,9 @@ fn finish_close_popup(c: &mut AppCtx) {
     c.wp_thumbs.clear();
     c.wp_loading = false;
     // Clean up tray context menu state
-    if closing_kind == PopupKind::TrayContextMenu {
+    if closing_kind == PopupKind::Tray || closing_kind == PopupKind::TrayContextMenu {
+        close_tray_menu(c);
         disarm_menu_popup_hook();
-        set_tray_menu_open(false);
-        c.tray_menu_target = None;
         c.tray_menu_items.clear();
     }
     // Clear forget confirmation and stale completed status banners when popup closes
@@ -1262,7 +1331,10 @@ fn open_popup(kind: PopupKind, anchor_override: Option<bar_ui::RectF>) {
         PopupKind::Volume => {
             c.output_devices = list_output_devices();
         }
-        PopupKind::Tray => refresh_tray_items(&mut c.tray_items),
+        PopupKind::Tray => {
+            refresh_tray_items(&mut c.tray_items);
+            apply_tray_hidden_from_cfg(&mut c.tray_items);
+        }
         _ => {}
     }
 
@@ -1400,7 +1472,10 @@ fn wp_get_thumb_lru(c: &mut AppCtx, path: &Path, mw: i32, mh: i32) -> Option<Gpu
 
 fn start_wallpaper_transition(new_path: PathBuf, ox: f32, oy: f32) {
     let c = ctx_mut();
-    if !c.cfg.enable_animations {
+    let acfg = config::get_config_snapshot().animations;
+    if !c.cfg.enable_animations || !acfg.enabled || !acfg.wallpaper.enabled
+        || wallpaper_mode_for_style(&acfg.wallpaper.style, c.wp_trans_mode).is_none()
+    {
         apply_wallpaper(&new_path);
         return;
     }
@@ -1446,7 +1521,12 @@ fn render_wp_trans_frame(c: &AppCtx, progress: f32) {
     let mh = (b.bottom - b.top).max(400);
     let w = mw as f32;
     let h = mh as f32;
-    let e = ease_out_cubic(progress);
+    let acfg = config::get_config_snapshot().animations;
+    let bz = acfg.wallpaper.bezier;
+    let curve = animation::BezierCurve::new(bz[0], bz[1], bz[2], bz[3]);
+    let e = curve.sample(progress.clamp(0.0, 1.0));
+    let base_mode = wallpaper_mode_for_style(&acfg.wallpaper.style, c.wp_trans_mode).unwrap_or(0);
+    let packed_mode = pack_wallpaper_mode(base_mode, wallpaper_wipe_dir_code(&acfg.wallpaper_direction));
     let (cx, cy) = c.wp_trans_origin;
 
     if c.wp_trans_surf.begin(mw, mh) {
@@ -1459,7 +1539,7 @@ fn render_wp_trans_frame(c: &AppCtx, progress: f32) {
                 cx,
                 cy,
                 e,
-                c.wp_trans_mode,
+                packed_mode,
                 c.pal.primary,
                 c.pal.secondary,
             );
@@ -1484,7 +1564,7 @@ fn finish_wp_transition(c: &mut AppCtx) {
     c.wp_fade_phase = 0;
     c.wp_progress = 0.0;
     c.wp_os_confirmed = false;
-    c.wp_trans_mode = (c.wp_trans_mode + 1) % 5;
+    c.wp_trans_mode = (c.wp_trans_mode + 1) % 3;
     let cfg = c.cfg.clone();
     c.wm.update_border_target(&cfg, false);
     render_bar();
@@ -1528,6 +1608,12 @@ fn execute_home_action(id: i32) {
         11 => unsafe { let _ = SetSuspendState(0, 0, 0); },
         12 => spawn_hidden("shutdown.exe", &["/r", "/t", "0"]),
         13 => spawn_hidden("shutdown.exe", &["/s", "/t", "0"]),
+        14 => {
+            reset_modifier_state();
+            request_rehook();
+            let c = ctx_mut();
+            c.statuses.set_airplane("Hotkeys reset & hook refreshed", "", qpc_now_ms(), STATUS_TTL_MS);
+        }
         100 => set_bar_pos(BarPos::Top),
         101 => set_bar_pos(BarPos::Bottom),
         102 => set_bar_pos(BarPos::Left),
@@ -1777,7 +1863,9 @@ fn step_vsync_frame(c: &mut AppCtx) {
     }
 
     if c.wp_pending_path.is_some() {
-        let wp_dur = config::get_config_snapshot().animations.wallpaper_duration_ms.clamp(380.0, 1500.0) as f32;
+        let acfg = config::get_config_snapshot().animations;
+        let speed = acfg.global_speed.clamp(0.25, 4.0);
+        let wp_dur = (acfg.wallpaper.duration_ms.max(acfg.wallpaper_duration_ms.max(180.0)) * speed).clamp(180.0, 1500.0) as f32;
         if c.wp_fade_phase == 0 {
             let dt = (now - c.wp_last_step_ms).clamp(0.0, 33.33) as f32;
             c.wp_last_step_ms = now;
@@ -1927,11 +2015,33 @@ fn dispatch_wm_action(code: usize) {
 }
 
 unsafe extern "system" fn win_event_cb(_hook: HwEventHook, event: u32, hwnd: Hwnd, id_obj: i32, child: i32, _t: u32, _time: u32) {
+    if event == EVENT_SYSTEM_DESKTOPSWITCH {
+        reset_modifier_state();
+        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+        if !mh.is_null() {
+            let _ = PostMessageW(mh, WM_APP_RESET_MODIFIERS, 0, 0);
+            let _ = PostMessageW(mh, WM_APP_REHOOK, 0, 0);
+        }
+        return;
+    }
     if id_obj != 0 || child != 0 || hwnd.is_null() || WM_SELF_MOVING.load(Ordering::Relaxed) || is_caelestia_own_hwnd(hwnd) {
         return;
     }
     if (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD) != 0 {
         return;
+    }
+    // Pre-apply dark DWM caption IMMEDIATELY on create/show (before style strip or layout)
+    // so Alacritty/cmd/Notepad/Snipping Tool never flash a white titlebar frame.
+    if event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW {
+        let cls = window_class(hwnd);
+        if cls != "#32768" && cls != "#32770" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd"
+            && cls != "tooltips_class32" && cls != "SysShadow"
+        {
+            apply_dark_caption(hwnd);
+        }
+        if event == EVENT_OBJECT_CREATE {
+            return;
+        }
     }
     if event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_SYSTEM_MOVESIZEEND {
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
@@ -2082,6 +2192,19 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             sync_hook_table(&full);
             set_native_snap_enabled(!full.general.suppress_native_snap);
             c.cfg = full.bar.clone();
+            c.wm.sync_anim_config();
+            apply_tray_hidden_from_cfg(&mut c.tray_items);
+            if full.weather.enabled {
+                weather::maybe_refresh_weather(&full.weather);
+                c.weather_str = weather::cached_weather();
+            } else {
+                weather::maybe_refresh_weather(&full.weather);
+                c.weather_str.clear();
+            }
+            update_clock(c);
+            schedule_clock_timer(hwnd);
+            schedule_watchdog_timer(hwnd);
+            let _ = SetTimer(hwnd, TIMER_METRICS, full.stats.poll_ms.clamp(1000, 15000), null_mut());
             apply_work_area(&c.cfg);
             let cfg = c.cfg.clone();
             let dl = dock_reserve_left(c);
@@ -2090,6 +2213,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             render_bar();
             render_dock();
             if c.popup != PopupKind::None { render_popup(); }
+            0
+        }
+        WM_APP_RESET_MODIFIERS => {
+            reset_modifier_state();
+            0
+        }
+        WM_APP_REHOOK => {
+            reset_modifier_state();
+            request_rehook();
             0
         }
         WM_APP_SYNC_THEME => {
@@ -2153,6 +2285,13 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         WM_APP_FG_CHANGED => {
             let fg0 = GetForegroundWindow();
             if !fg0.is_null() && !is_caelestia_own_hwnd(fg0) {
+                let cur_elev = is_hwnd_elevated(fg0);
+                if c.prev_fg_elevated && !cur_elev {
+                    // Leaving an elevated window (e.g. Terminal (Admin)) back to normal app:
+                    // clear any missed modifier/repeat guards immediately so shortcuts never cascade.
+                    reset_modifier_state();
+                }
+                c.prev_fg_elevated = cur_elev;
                 if let Some(m) = is_window_shifted_fullscreen(fg0) {
                     WM_SELF_MOVING.store(true, Ordering::Relaxed);
                     let _ = SetWindowPos(fg0, HWND_TOP, m.left, m.top, (m.right - m.left).max(320), (m.bottom - m.top).max(200), SWP_SHOWWINDOW);
@@ -2197,6 +2336,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_APP_NET_READY => {
+            if l_param == 0 {
+                let next_w = weather::cached_weather();
+                if next_w != c.weather_str {
+                    c.weather_str = next_w;
+                    update_clock(c);
+                    render_bar();
+                }
+                return 0;
+            }
             if l_param != 0 {
                 let snap = Box::from_raw(l_param as *mut NetBtSnapshot);
                 if snap.op_gen >= c.last_net_gen {
@@ -2545,7 +2693,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         }
         WM_POWERBROADCAST => {
             if w_param == PBT_APMRESUMEAUTOMATIC as usize {
-                // Wake from sleep: clear stale radio pending flags, refresh SMTC & audio.
+                // Wake from sleep: reset hotkeys/modifiers, clear stale radio pending flags, refresh SMTC & audio.
+                reset_modifier_state();
+                request_rehook();
                 reset_pending_flags();
                 c.media = get_media_snapshot();
                 let (vp, vm) = audio_backend().read();
@@ -2565,6 +2715,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             0
         }
         WM_DISPLAYCHANGE => {
+            reset_modifier_state();
             apply_work_area(&c.cfg);
             render_bar();
             render_dock();
@@ -2637,15 +2788,21 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     }
                 }
                 TIMER_FAST_CLOCK => {
-                    // Caffeine expiry is owned by the persistent caffeine thread
-                    // (it posts WM_APP_CAFFEINE_EXPIRED to refresh the UI).
                     let old = c.clock_str.clone();
                     update_clock(c);
-                    let (vp, vm) = audio_backend().read();
-                    let ac = vp != c.vol_pct || vm != c.vol_muted;
-                    c.vol_pct = vp; c.vol_muted = vm;
-                    check_fullscreen_snip(c);
+                    if old != c.clock_str {
+                        render_bar();
+                    }
+                    // Re-align timer to minute boundary when show_seconds == false (saves idle wakeups).
+                    schedule_clock_timer(hwnd);
+                }
+                TIMER_METRICS => {
+                    hide_native_taskbar_quick();
+                    let prev_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
+                    update_metrics(c);
+                    let cur_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
                     let now_ms = qpc_now_ms();
+                    check_fullscreen_snip(c);
                     if (!c.wm.animating && (c.wm.has_visible_morph() || c.wm.has_gpu_thumbs()))
                         || c.wm.is_anim_stalled(now_ms, 700.0)
                         || c.wm.is_gpu_thumbs_stalled(now_ms, 600.0)
@@ -2659,7 +2816,6 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     if c.wp_pending_path.is_some() && (now_ms - c.wp_trans_ms) > 6500.0 {
                         finish_wp_transition(c);
                     }
-                    // Expire transient submenu/CC status messages and 2-step Forget confirmation.
                     let st_expired = c.statuses.expire(now_ms);
                     let fg_expired = c.forget_pending.is_some() && (now_ms - c.forget_armed_ms) > 4000.0;
                     if fg_expired {
@@ -2670,25 +2826,9 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                     if (st_expired || fg_expired) && matches!(c.popup, PopupKind::Wifi | PopupKind::Bluetooth | PopupKind::ControlCenter) {
                         render_popup();
                     }
-                    if old != c.clock_str || ac { render_bar(); }
-                    if ac {
-                        if matches!(c.popup, PopupKind::Volume | PopupKind::ControlCenter) {
-                            render_popup();
-                        }
-                        if config::get_config_snapshot().hardware_keys.replace_native_osd {
-                            show_osd(true, c.vol_pct, c.vol_muted);
-                        }
-                    }
-                }
-                TIMER_METRICS => {
-                    hide_native_taskbar_quick();
-                    let prev_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
-                    update_metrics(c);
-                    let cur_m = (c.cpu_pct, c.ram_pct, c.batt_pct, c.batt_charging);
                     let cfg = c.cfg.clone();
                     let dl = dock_reserve_left(c);
                     c.wm.reconcile_active_drift(&cfg, dl);
-                    // Skip D2D/DComp bar & popup redraws when telemetry values haven't changed.
                     if cur_m != prev_m {
                         render_bar();
                         if c.popup == PopupKind::ControlCenter && c.cc_tab == 0 {
@@ -2696,9 +2836,16 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                         }
                     }
                 }
+                TIMER_HOOK_WATCHDOG => {
+                    request_rehook();
+                }
                 TIMER_NET_SLOW => {
                     apply_work_area(&c.cfg);
                     c.tray_items.retain(|it| IsWindow(it.hwnd) != 0);
+                    let wcfg = config::get_config_snapshot().weather;
+                    if wcfg.enabled {
+                        weather::maybe_refresh_weather(&wcfg);
+                    }
                     update_net_bt(c);
                 }
                 TIMER_HIDE_TRAY => { let _ = KillTimer(hwnd, TIMER_HIDE_TRAY); hide_native_taskbar_quick(); }
@@ -3729,12 +3876,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
             if c.popup == PopupKind::Tray {
                 if h >= 0 && h != 90 {
                     if let Some(it) = c.tray_items.iter().filter(|i| !i.hidden).nth(h as usize).cloned() {
-                        close_popup();
-                        set_tray_menu_open(true);
-                        c.tray_menu_target = Some(it.clone());
-                        arm_menu_popup_hook(it.pid);
-                        activate_tray_item(&it, true);
-                        let _ = PostMessageW(hwnd, WM_APP_TRAY_MENU_READY, 0, 0);
+                        let mut pt = Point::default();
+                        let _ = GetCursorPos(&mut pt);
+                        // Keep System Tray alive while opening our custom CaelestiaTrayMenuWnd!
+                        open_tray_menu(it, pt.x, pt.y);
                     }
                 }
             } else if c.popup == PopupKind::ControlCenter {
@@ -3742,6 +3887,12 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                 else if h == 102 { open_popup(PopupKind::Bluetooth, Some(c.popup_anchor)); }
             }
             0
+        }
+        WM_CONTEXTMENU => {
+            if c.popup == PopupKind::Tray {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         WM_MOUSEWHEEL => {
             let delta = ((w_param >> 16) & 0xFFFF) as i16;
@@ -3971,13 +4122,210 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     let down = GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0;
                     let mut pt = Point::default();
                     if down && GetCursorPos(&mut pt) != 0 {
-                        let r = c.popup_rect; let br = c.bar_rect;
+                        let r = c.popup_rect; let br = c.bar_rect; let tm = c.tray_menu_rect;
                         let in_p = pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
                         let in_b = pt.x >= br.left && pt.x <= br.right && pt.y >= br.top && pt.y <= br.bottom;
-                        if !in_p && !in_b { close_popup(); }
+                        let in_tm = is_tray_menu_open() && pt.x >= tm.left && pt.x <= tm.right && pt.y >= tm.top && pt.y <= tm.bottom;
+                        if !in_p && !in_b && !in_tm {
+                            close_tray_menu(c);
+                            close_popup();
+                        }
                     }
                 }
                 return 0;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+fn render_tray_menu(c: &AppCtx) {
+    let Some(ref target) = c.tray_menu_target else { return; };
+    let entries = tray_menu_entries(target.hidden, c.tray_menu_quit_armed);
+    render_tray_menu_gpu(
+        &c.tray_menu_surf,
+        TRAY_MENU_W,
+        TRAY_MENU_H,
+        c.pal,
+        &entries,
+        c.tray_menu_sel,
+        &target.title,
+    );
+}
+
+fn close_tray_menu(c: &mut AppCtx) {
+    set_tray_menu_open(false);
+    c.tray_menu_sel = -1;
+    c.tray_menu_quit_armed = false;
+    c.tray_menu_quit_ms = 0.0;
+    c.tray_menu_target = None;
+    c.tray_menu_rect = Rect::default();
+    let tm = TRAY_MENU_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !tm.is_null() {
+        unsafe { let _ = ShowWindow(tm, SW_HIDE); }
+    }
+}
+
+fn open_tray_menu(target: TrayItem, ax: i32, ay: i32) {
+    let c = ctx_mut();
+    let tm = TRAY_MENU_HWND.load(Ordering::Relaxed) as Hwnd;
+    if tm.is_null() { return; }
+    let wa = primary_monitor_info().rc_work;
+    let r = tray_menu_rect_clamped(ax, ay, TRAY_MENU_W, TRAY_MENU_H, wa);
+    c.tray_menu_target = Some(target);
+    c.tray_menu_rect = r;
+    c.tray_menu_sel = 0;
+    c.tray_menu_quit_armed = false;
+    c.tray_menu_quit_ms = 0.0;
+    set_tray_menu_open(true);
+    unsafe {
+        let _ = SetWindowPos(tm, HWND_TOPMOST, r.left, r.top, TRAY_MENU_W, TRAY_MENU_H, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(tm);
+    }
+    render_tray_menu(c);
+}
+
+fn execute_tray_menu_action(c: &mut AppCtx, action: i32) {
+    let Some(target) = c.tray_menu_target.clone() else {
+        close_tray_menu(c);
+        return;
+    };
+    match action {
+        TRAY_ACT_OPEN => {
+            close_tray_menu(c);
+            close_popup();
+            activate_tray_item(&target, false);
+            let cfg = c.cfg.clone();
+            let dl = dock_reserve_left(c);
+            c.wm.pull_tray_pid_to_active(target.hwnd as isize, &cfg, dl);
+        }
+        TRAY_ACT_NATIVE_MENU => {
+            close_tray_menu(c);
+            close_popup();
+            unsafe {
+                let mut pid = target.pid;
+                if pid == 0 && !target.hwnd.is_null() {
+                    let _ = GetWindowThreadProcessId(target.hwnd, &mut pid);
+                }
+                if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
+                if !target.hwnd.is_null() { let _ = SetForegroundWindow(target.hwnd); }
+            }
+            activate_tray_item(&target, true);
+        }
+        TRAY_ACT_TOGGLE_HIDE => {
+            let id = tray_item_id(&target);
+            let mut full = config::get_config_snapshot();
+            if let Some(pos) = full.tray.hidden_items.iter().position(|h| h.eq_ignore_ascii_case(&id)) {
+                full.tray.hidden_items.remove(pos);
+            } else if !id.is_empty() {
+                full.tray.hidden_items.push(id);
+            }
+            config::save_live_config(&full);
+            apply_tray_hidden_from_cfg(&mut c.tray_items);
+            close_tray_menu(c);
+            render_bar();
+            if c.popup == PopupKind::Tray {
+                render_popup();
+            }
+        }
+        TRAY_ACT_OPEN_LOC => {
+            close_tray_menu(c);
+            close_popup();
+            if !target.exe_path.is_empty() {
+                let exe = wide("explorer.exe");
+                let op = wide("open");
+                let param = wide(&format!("/select,\"{}\"", target.exe_path));
+                unsafe {
+                    let _ = AllowSetForegroundWindow(u32::MAX);
+                    let _ = ShellExecuteW(null_mut(), op.as_ptr(), exe.as_ptr(), param.as_ptr(), null(), SW_SHOWNORMAL);
+                }
+            }
+        }
+        TRAY_ACT_QUIT => {
+            let (next_armed, quit_now) = tray_quit_confirm_step(c.tray_menu_quit_armed);
+            if !quit_now {
+                c.tray_menu_quit_armed = next_armed;
+                c.tray_menu_quit_ms = qpc_now_ms();
+                render_tray_menu(c);
+                return;
+            }
+            close_tray_menu(c);
+            close_popup();
+            if !target.hwnd.is_null() {
+                unsafe { let _ = PostMessageW(target.hwnd, WM_CLOSE, 0, 0); }
+            }
+            let pid = target.pid;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(450));
+                let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+                if !mh.is_null() && pid != 0 {
+                    unsafe { let _ = PostMessageW(mh, WM_APP_NET_READY, 0, 0); }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn tray_menu_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+    let c = ctx_mut();
+    match msg {
+        WM_MOUSEMOVE => {
+            let mx = (l_param & 0xFFFF) as i16 as i32;
+            let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let mut tme = TrackMouseEvent {
+                cb_size: size_of::<TrackMouseEvent>() as u32,
+                dw_flags: TME_LEAVE,
+                hwnd_track: hwnd,
+                dw_hover_time: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            let h = tray_menu_hit_test(mx, my, TRAY_MENU_W, TRAY_MENU_H);
+            if h != c.tray_menu_sel {
+                c.tray_menu_sel = h;
+                if h != TRAY_ACT_QUIT && c.tray_menu_quit_armed {
+                    c.tray_menu_quit_armed = false;
+                }
+                render_tray_menu(c);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if c.tray_menu_sel != -1 {
+                c.tray_menu_sel = -1;
+                render_tray_menu(c);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let mx = (l_param & 0xFFFF) as i16 as i32;
+            let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let h = tray_menu_hit_test(mx, my, TRAY_MENU_W, TRAY_MENU_H);
+            if h >= 0 {
+                execute_tray_menu_action(c, h);
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = w_param as u32;
+            let n = TRAY_MENU_ITEM_COUNT as i32;
+            match vk {
+                0x1B => close_tray_menu(c), // Esc
+                0x26 => { // Up
+                    c.tray_menu_sel = if c.tray_menu_sel <= 0 { n - 1 } else { c.tray_menu_sel - 1 };
+                    render_tray_menu(c);
+                }
+                0x28 => { // Down
+                    c.tray_menu_sel = if c.tray_menu_sel < 0 || c.tray_menu_sel >= n - 1 { 0 } else { c.tray_menu_sel + 1 };
+                    render_tray_menu(c);
+                }
+                0x0D => { // Enter
+                    if c.tray_menu_sel >= 0 {
+                        execute_tray_menu_action(c, c.tray_menu_sel);
+                    }
+                }
+                _ => {}
             }
             0
         }
@@ -4156,6 +4504,7 @@ unsafe extern "system" fn tray_proxy_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wpa
     if msg == WM_COPYDATA {
         let c = ctx_mut();
         if handle_tray_copydata(&mut c.tray_items, &mut c.icons, l_param) {
+            apply_tray_hidden_from_cfg(&mut c.tray_items);
             render_bar();
             if c.popup == PopupKind::Tray { render_popup(); }
         }
@@ -4220,6 +4569,7 @@ fn main() {
         reg_class(hinst, "CaelestiaMainMsgWnd", main_wnd_proc, cursor);
         reg_class(hinst, "CaelestiaBarWnd", bar_wnd_proc, cursor);
         reg_class(hinst, "CaelestiaBarPopupWnd", popup_wnd_proc, cursor);
+        reg_class(hinst, "CaelestiaTrayMenuWnd", tray_menu_wnd_proc, cursor);
         reg_class(hinst, "CaelestiaSideDockWnd", dock_wnd_proc, cursor);
         reg_class(hinst, "CaelestiaSwitcherWnd", switcher_wnd_proc, cursor);
         reg_class(hinst, "CaelestiaOsdWnd", osd_wnd_proc, cursor);
@@ -4235,6 +4585,8 @@ fn main() {
 
         let h_pop = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wide("CaelestiaBarPopupWnd").as_ptr(), wide("CaelestiaBarPopupWnd").as_ptr(), WS_POPUP, 40, 46, 300, 300, null_mut(), null_mut(), hinst, null_mut());
         POPUP_HWND.store(h_pop as usize, Ordering::Relaxed);
+        let h_tray_menu = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wide("CaelestiaTrayMenuWnd").as_ptr(), wide("CaelestiaTrayMenuWnd").as_ptr(), WS_POPUP, 40, 46, TRAY_MENU_W, TRAY_MENU_H, null_mut(), null_mut(), hinst, null_mut());
+        TRAY_MENU_HWND.store(h_tray_menu as usize, Ordering::Relaxed);
         // Disable DWM transition fade on popup windows to prevent shell-menu
         // close double-flash (stale backbuffer retention).
         let _ = DwmSetWindowAttribute(h_pop, DWMWA_TRANSITIONS_FORCEDISABLED, &1u32 as *const u32 as *const c_void, 4);
@@ -4340,6 +4692,13 @@ fn main() {
             airplane_pending: false,
             last_net_gen: 0, last_drag_end_hwnd: 0, last_drag_end_ms: 0.0, tray_items: Vec::new(),
             tray_menu_items: Vec::new(), tray_menu_target: None,
+            tray_menu_surf: GpuSurface::create(h_tray_menu, TRAY_MENU_W, TRAY_MENU_H),
+            tray_menu_rect: Rect::default(),
+            tray_menu_sel: -1,
+            tray_menu_quit_armed: false,
+            tray_menu_quit_ms: 0.0,
+            prev_fg_elevated: false,
+            weather_str: String::new(),
             popup: PopupKind::None, popup_rect: Rect::default(),
             popup_anchor: bar_ui::RectF { x: 8.0, y: 0.0, w: 34.0, h: 34.0 },
             popup_state: PopupState::Hidden, popup_gen: 0, popup_w: 300, popup_h: 300,
@@ -4381,10 +4740,11 @@ fn main() {
         if !mh.is_null() {
             let _ = RegisterHotKey(mh, 1, 0x0001 | 0x0004, 0x52); // MOD_ALT | MOD_WIN, 'R'
         }
-        let ev_hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let ev_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let ev_cloak_hook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let ev_name_hook = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let ds_hook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let mv_hook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let loc_hook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
@@ -4411,11 +4771,15 @@ fn main() {
         }
         reveal_dock_startup(c);
 
-        let _ = SetTimer(h_main, TIMER_FAST_CLOCK, 1000, null_mut());
-        let _ = SetTimer(h_main, TIMER_METRICS, 3000, null_mut());
+        schedule_clock_timer(h_main);
+        schedule_watchdog_timer(h_main);
+        let _ = SetTimer(h_main, TIMER_METRICS, full_init.stats.poll_ms.clamp(1000, 15000), null_mut());
         let _ = SetTimer(h_main, TIMER_NET_SLOW, 30000, null_mut());
         let _ = SetTimer(h_main, TIMER_HIDE_TRAY, 1500, null_mut());
         let _ = SetTimer(h_main, TIMER_STARTUP_DEFER, 1800, null_mut());
+        if full_init.weather.enabled {
+            weather::maybe_refresh_weather(&full_init.weather);
+        }
 
         let mut msg: Msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -4430,6 +4794,7 @@ fn main() {
         if !ev_cloak_hook.is_null() { let _ = UnhookWinEvent(ev_cloak_hook); }
         if !ev_name_hook.is_null() { let _ = UnhookWinEvent(ev_name_hook); }
         if !fg_hook.is_null() { let _ = UnhookWinEvent(fg_hook); }
+        if !ds_hook.is_null() { let _ = UnhookWinEvent(ds_hook); }
         if !mv_hook.is_null() { let _ = UnhookWinEvent(mv_hook); }
         if !loc_hook.is_null() { let _ = UnhookWinEvent(loc_hook); }
         stop_hooks_thread(hook_jh);

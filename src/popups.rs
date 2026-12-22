@@ -44,6 +44,7 @@ pub const HOME_ITEMS: &[HomeItem] = &[
     HomeItem { icon: "\u{E713}", title: "Windows Settings", hint: "ms-settings", action: 6 },
     HomeItem { icon: "\u{E790}", title: "Sync Material You Theme", hint: "matugen", action: 7 },
     HomeItem { icon: "\u{E777}", title: "Restore Windows Taskbar", hint: "Safe Revert", action: 8 },
+    HomeItem { icon: "\u{E72C}", title: "Reset Hotkeys / Rehook", hint: "Recover", action: 14 },
 ];
 
 pub struct PopupRenderState<'a> {
@@ -209,7 +210,7 @@ pub fn popup_dimensions_ext(
     let mon_w = (mi.rc_monitor.right - mi.rc_monitor.left).max(800);
     match kind {
         PopupKind::None => (1, 1),
-        PopupKind::Home => (368, 446),
+        PopupKind::Home => (368, 480),
         PopupKind::Search => (620, 452),
         PopupKind::Wallpapers => (mon_w, 156),
         PopupKind::Calendar => (284, 276),

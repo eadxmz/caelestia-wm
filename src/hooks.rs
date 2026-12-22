@@ -179,10 +179,127 @@ static LAST_HID_BRIGHT_MS: AtomicUsize = AtomicUsize::new(0);
 static TERM_HELD_VK: AtomicU32 = AtomicU32::new(0);
 static BLOCK_WIN_Z: AtomicBool = AtomicBool::new(true);
 static BLOCK_WIN_A: AtomicBool = AtomicBool::new(true);
+static BLOCK_WIN_X: AtomicBool = AtomicBool::new(true);
+static BLOCK_WIN_Q: AtomicBool = AtomicBool::new(false);
 static PASS_WIN_V: AtomicBool = AtomicBool::new(true);
 static REPLACE_OSD: AtomicBool = AtomicBool::new(true);
 static FFM_ENABLED: AtomicBool = AtomicBool::new(true);
 static FFM_DELAY_MS: AtomicU32 = AtomicU32::new(35);
+static HOOK_HINST: AtomicUsize = AtomicUsize::new(0);
+static HOOK_LAST_REHOOK_MS: AtomicUsize = AtomicUsize::new(0);
+static REHOOK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_WIN_CHORDS: OnceLock<RwLock<Vec<u32>>> = OnceLock::new();
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+}
+
+/// Logs hook install/rehook failures (never called on keyboard hot path).
+fn log_hook_err(msg: &str, err: u32) {
+    use std::io::Write;
+    let p = std::env::temp_dir().join("caelestia_hooks.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} err={}", msg, err);
+    }
+}
+
+/// Authoritatively clears ALL software modifier, chord, and repeat-guard flags.
+/// Invoked on `EVENT_SYSTEM_DESKTOPSWITCH` (UAC / Lock / Ctrl+Alt+Del), leaving
+/// an elevated window (`Terminal (Admin)`), power resume, display change, and
+/// manual `Reset Hotkeys / Rehook`.
+pub fn reset_modifier_state() {
+    WIN_HELD.store(false, Ordering::Release);
+    WIN_CHORD.store(false, Ordering::Release);
+    WIN_SWALLOWED.store(false, Ordering::Release);
+    HELD_WIN_VK.store(0, Ordering::Release);
+    ALT_TAB_ACTIVE.store(false, Ordering::Release);
+    RETURN_DOWN.store(false, Ordering::Release);
+    TERM_HELD_VK.store(0, Ordering::Release);
+    ALT_SPACE_HELD.store(false, Ordering::Release);
+    FFM_ARMED.store(false, Ordering::Release);
+    for slot in &SWALLOWED_VKS {
+        slot.store(false, Ordering::Release);
+    }
+}
+
+/// Pure helper: checks whether a `Win+<vk>` shortcut should be suppressed
+/// strictly per configured `suppress_windows_shortcuts` (default blocks `Win+X`;
+/// keeps `Win+Shift+S` and `Win+L` allowed unless explicitly configured).
+#[inline]
+pub fn should_suppress_win_vk(
+    vk: u32,
+    win: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    block_win_z: bool,
+    block_win_a: bool,
+    block_win_x: bool,
+    block_win_q: bool,
+) -> bool {
+    if !win || ctrl || alt { return false; }
+    // Never accidentally suppress Win+Shift+S (0x53) or Win+L (0x4C) via defaults.
+    if vk == 0x53 && shift { return false; }
+    if vk == 0x4C && !shift { return false; }
+    (vk == 0x5A && block_win_z)
+        || (vk == 0x41 && block_win_a)
+        || (vk == 0x58 && !shift && block_win_x)
+        || (vk == 0x51 && !shift && block_win_q)
+}
+
+/// Pure guard: ensures rehook requests cannot double-install concurrently.
+#[inline]
+pub fn try_begin_rehook(in_progress: &AtomicBool) -> bool {
+    !in_progress.swap(true, Ordering::AcqRel)
+}
+
+/// Request the dedicated hook thread to cleanly unhook + reinstall WH_KEYBOARD_LL
+/// and WH_MOUSE_LL and reset all modifier flags. Safe to call from UI thread.
+pub fn request_rehook() {
+    reset_modifier_state();
+    let tid = HOOK_TID.load(Ordering::Relaxed);
+    if tid != 0 {
+        unsafe { let _ = PostThreadMessageW(tid, WM_APP_REHOOK, 0, 0); }
+    }
+}
+
+/// Reinstall low-level hooks strictly on the hook thread (unhooking previous
+/// valid handles first — never leaks HHOOKs or double-installs).
+unsafe fn reinstall_hooks_on_thread() {
+    if !try_begin_rehook(&REHOOK_IN_PROGRESS) {
+        return;
+    }
+    let hinst = HOOK_HINST.load(Ordering::Relaxed) as Hinstance;
+    if !hinst.is_null() {
+        let old_kb = KB_HOOK.swap(0, Ordering::AcqRel) as Hhook;
+        if !old_kb.is_null() { let _ = UnhookWindowsHookEx(old_kb); }
+        let old_ms = MOUSE_HOOK.swap(0, Ordering::AcqRel) as Hhook;
+        if !old_ms.is_null() { let _ = UnhookWindowsHookEx(old_ms); }
+
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc as *mut c_void, hinst, 0);
+        if kb.is_null() { log_hook_err("SetWindowsHookExW(WH_KEYBOARD_LL) failed", GetLastError()); }
+        let ms = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc as *mut c_void, hinst, 0);
+        if ms.is_null() { log_hook_err("SetWindowsHookExW(WH_MOUSE_LL) failed", GetLastError()); }
+        KB_HOOK.store(kb as usize, Ordering::Release);
+        MOUSE_HOOK.store(ms as usize, Ordering::Release);
+        HOOK_LAST_REHOOK_MS.store(GetTickCount64() as usize, Ordering::Relaxed);
+    }
+    reset_modifier_state();
+    REHOOK_IN_PROGRESS.store(false, Ordering::Release);
+}
+
+fn parse_win_vk_name(s: &str) -> Option<u32> {
+    let low = s.trim().to_ascii_lowercase();
+    let key = low.strip_prefix("win+").unwrap_or(&low);
+    if key.len() == 1 {
+        let ch = key.bytes().next()?;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase() as u32);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Default)]
 struct HookTable {
@@ -213,6 +330,27 @@ pub fn sync_hook_table(cfg: &CaelestiaConfig) {
     REPLACE_OSD.store(cfg.hardware_keys.replace_native_osd, Ordering::Relaxed);
     FFM_ENABLED.store(cfg.general.focus_follows_mouse, Ordering::Relaxed);
     FFM_DELAY_MS.store(cfg.general.ffm_delay_ms.clamp(10, 400), Ordering::Relaxed);
+    let mut b_x = false;
+    let mut b_q = false;
+    let mut extra_vks = Vec::new();
+    for s in &cfg.hotkeys.suppress_windows_shortcuts {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "win+x" => b_x = true,
+            "win+q" => b_q = true,
+            "win+z" => BLOCK_WIN_Z.store(true, Ordering::Relaxed),
+            "win+a" => BLOCK_WIN_A.store(true, Ordering::Relaxed),
+            other => {
+                if let Some(vk) = parse_win_vk_name(other) {
+                    extra_vks.push(vk);
+                }
+            }
+        }
+    }
+    BLOCK_WIN_X.store(b_x, Ordering::Relaxed);
+    BLOCK_WIN_Q.store(b_q, Ordering::Relaxed);
+    if let Ok(mut g) = SUPPRESS_WIN_CHORDS.get_or_init(|| RwLock::new(Vec::new())).write() {
+        *g = extra_vks;
+    }
     if let Ok(mut g) = hook_table_lock().write() {
         g.binds = cfg.keybinds.iter().map(|b| (b.combo, b.action)).collect();
     }
@@ -429,9 +567,16 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 WIN_HELD.store(false, Ordering::Relaxed);
                 WIN_CHORD.store(false, Ordering::Relaxed);
                 WIN_SWALLOWED.store(false, Ordering::Relaxed);
+                HELD_WIN_VK.store(0, Ordering::Relaxed);
+            }
+            if !is_mod && !alt && ALT_SPACE_HELD.load(Ordering::Relaxed) {
+                ALT_SPACE_HELD.store(false, Ordering::Relaxed);
             }
             if !is_mod && !os_win_down && !ctrl && RETURN_DOWN.load(Ordering::Relaxed) {
                 RETURN_DOWN.store(false, Ordering::Relaxed);
+            }
+            if !is_mod && !os_win_down && !ctrl && !alt && TERM_HELD_VK.load(Ordering::Relaxed) != 0 {
+                TERM_HELD_VK.store(0, Ordering::Relaxed);
             }
             if ALT_TAB_ACTIVE.load(Ordering::Relaxed) && !alt && !is_mod {
                 ALT_TAB_ACTIVE.store(false, Ordering::Relaxed);
@@ -505,8 +650,23 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: Wparam, l_param: L
                 return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as Hhook, n_code, w_param, l_param);
             }
 
-            // 4) Explicitly block Win+Z (Snap Layouts) and Win+A (Quick Settings)
-            if win && !ctrl && !alt && ((vk == 0x5A && BLOCK_WIN_Z.load(Ordering::Relaxed)) || (vk == 0x41 && BLOCK_WIN_A.load(Ordering::Relaxed))) {
+            // 4) Explicitly block Win+Z (Snap), Win+A (Quick Settings), Win+X (Quick Link),
+            //    and configured `suppress_windows_shortcuts` (preserving Win+Shift+S / Win+L).
+            let mut extra_block = false;
+            if win && !ctrl && !alt && !shift {
+                if let Some(lock) = SUPPRESS_WIN_CHORDS.get() {
+                    if let Ok(g) = lock.try_read() {
+                        extra_block = g.contains(&vk);
+                    }
+                }
+            }
+            if extra_block || should_suppress_win_vk(
+                vk, win, ctrl, alt, shift,
+                BLOCK_WIN_Z.load(Ordering::Relaxed),
+                BLOCK_WIN_A.load(Ordering::Relaxed),
+                BLOCK_WIN_X.load(Ordering::Relaxed),
+                BLOCK_WIN_Q.load(Ordering::Relaxed),
+            ) {
                 WIN_CHORD.store(true, Ordering::Relaxed);
                 WIN_SWALLOWED.store(true, Ordering::Relaxed);
                 if is_down && vk < 256 {
@@ -686,6 +846,7 @@ pub fn perform_ffm_hover() {
 }
 
 pub fn spawn_hooks_thread(hinst_usize: usize) -> std::thread::JoinHandle<()> {
+    HOOK_HINST.store(hinst_usize, Ordering::Release);
     std::thread::spawn(move || unsafe {
         let hinst = hinst_usize as Hinstance;
         let _ = SetThreadPriority(GetCurrentThread(), 2 /* THREAD_PRIORITY_HIGHEST */);
@@ -716,17 +877,20 @@ pub fn spawn_hooks_thread(hinst_usize: usize) -> std::thread::JoinHandle<()> {
             };
             let _ = RegisterRawInputDevices(&rid, 1, size_of::<RawInputDevice>() as u32);
         }
-        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc as *mut c_void, hinst, 0);
-        let ms = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc as *mut c_void, hinst, 0);
-        KB_HOOK.store(kb as usize, Ordering::Relaxed);
-        MOUSE_HOOK.store(ms as usize, Ordering::Relaxed);
+        reinstall_hooks_on_thread();
         let mut msg: Msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_APP_REHOOK {
+                reinstall_hooks_on_thread();
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
         if !raw_hwnd.is_null() { let _ = DestroyWindow(raw_hwnd); }
+        let ms = MOUSE_HOOK.swap(0, Ordering::AcqRel) as Hhook;
         if !ms.is_null() { let _ = UnhookWindowsHookEx(ms); }
+        let kb = KB_HOOK.swap(0, Ordering::AcqRel) as Hhook;
         if !kb.is_null() { let _ = UnhookWindowsHookEx(kb); }
     })
 }
@@ -785,5 +949,31 @@ mod tests {
         assert!(!should_allow_alttab_switcher(true, false));
         assert!(!should_allow_alttab_switcher(false, true));
         assert!(!should_allow_alttab_switcher(true, true));
+    }
+
+    #[test]
+    fn suppress_win_shortcuts_modifier_reset_and_rehook_tests() {
+        // Default suppresses Win+X, Win+Z, Win+A; preserves Win+Shift+S & Win+L
+        assert!(should_suppress_win_vk(0x58, true, false, false, false, true, true, true, false));
+        assert!(should_suppress_win_vk(0x51, true, false, false, false, true, true, true, true));
+        assert!(!should_suppress_win_vk(0x51, true, false, false, false, true, true, true, false));
+        assert!(!should_suppress_win_vk(0x53, true, false, false, true, true, true, true, true));
+        assert!(!should_suppress_win_vk(0x4C, true, false, false, false, true, true, true, true));
+
+        // Stuck modifier / repeat flags clear cleanly on reset
+        WIN_HELD.store(true, Ordering::Relaxed);
+        ALT_SPACE_HELD.store(true, Ordering::Relaxed);
+        SWALLOWED_VKS[0x58].store(true, Ordering::Relaxed);
+        reset_modifier_state();
+        assert!(!WIN_HELD.load(Ordering::Relaxed));
+        assert!(!ALT_SPACE_HELD.load(Ordering::Relaxed));
+        assert!(!SWALLOWED_VKS[0x58].load(Ordering::Relaxed));
+
+        // Rehook guard refuses concurrent double-install
+        let flag = AtomicBool::new(false);
+        assert!(try_begin_rehook(&flag));
+        assert!(!try_begin_rehook(&flag));
+        flag.store(false, Ordering::Release);
+        assert!(try_begin_rehook(&flag));
     }
 }

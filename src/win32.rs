@@ -227,6 +227,8 @@ pub const WM_APP_WP_OS_DONE: u32 = 0x803F;
 pub const WM_APP_FORGET_DONE: u32 = 0x8040;
 pub const WM_APP_SCAN_DONE: u32 = 0x8041;
 pub const WM_APP_VOLUME_CHANGED: u32 = 0x8042;
+pub const WM_APP_REHOOK: u32 = 0x8043;
+pub const WM_APP_RESET_MODIFIERS: u32 = 0x8044;
 pub const PM_REMOVE: u32 = 0x0001;
 
 // WinEvents
@@ -235,6 +237,7 @@ pub const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
 pub const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 pub const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 pub const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+pub const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
 pub const EVENT_SYSTEM_MENUPOPUPSTART: u32 = 0x0006;
 pub const EVENT_OBJECT_CREATE: u32 = 0x8000;
 pub const EVENT_OBJECT_DESTROY: u32 = 0x8001;
@@ -281,6 +284,7 @@ pub const SHGFI_SMALLICON: u32 = 0x0000_0001;
 pub static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static BAR_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static POPUP_HWND: AtomicUsize = AtomicUsize::new(0);
+pub static TRAY_MENU_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static DOCK_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static SWITCHER_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static OSD_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -869,6 +873,33 @@ pub fn apply_rounded_corners(hwnd: Hwnd) {
     }
 }
 
+/// Check whether `hwnd`'s owning process is running elevated (TokenElevation != 0).
+/// Used read-only on `EVENT_SYSTEM_FOREGROUND` to detect leaving an Admin window
+/// (e.g. Terminal (Admin)) and reset any stale software modifier flags cleanly.
+pub fn is_hwnd_elevated(hwnd: Hwnd) -> bool {
+    is_uipi_blocked(hwnd)
+}
+
+/// Set dark DWM caption colors with a caller-supplied background COLORREF
+/// (called immediately on EVENT_OBJECT_CREATE / SHOW to prevent white titlebars).
+pub fn apply_dark_caption_rgb(hwnd: Hwnd, bg_rgb: u32, fg_rgb: u32) {
+    if hwnd.is_null() { return; }
+    let dark: i32 = 1;
+    let bgr = |rgb: u32| -> u32 {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        (b << 16) | (g << 8) | r
+    };
+    let cap_col = bgr(bg_rgb);
+    let txt_col = bgr(fg_rgb);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const i32 as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap_col as *const u32 as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &txt_col as *const u32 as *const c_void, 4);
+    }
+}
+
 pub fn set_ws_prop(hwnd: Hwnd, ws: usize) {
     let prop = wide("CaelestiaWs");
     unsafe {
@@ -1044,6 +1075,7 @@ pub fn is_caelestia_own_hwnd(hwnd: Hwnd) -> bool {
         h == MAIN_HWND.load(Ordering::Relaxed)
             || h == BAR_HWND.load(Ordering::Relaxed)
             || h == POPUP_HWND.load(Ordering::Relaxed)
+            || h == TRAY_MENU_HWND.load(Ordering::Relaxed)
             || h == DOCK_HWND.load(Ordering::Relaxed)
             || h == SWITCHER_HWND.load(Ordering::Relaxed)
             || h == OSD_HWND.load(Ordering::Relaxed)

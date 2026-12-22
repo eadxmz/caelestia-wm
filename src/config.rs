@@ -200,21 +200,276 @@ impl Default for GeneralConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct ChannelAnimConfig {
+    pub enabled: bool,
+    pub style: String,
+    pub duration_ms: f64,
+    pub bezier: [f32; 4],
+}
+
+impl Default for ChannelAnimConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: "smooth".to_string(),
+            duration_ms: 200.0,
+            bezier: [0.23, 1.0, 0.32, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AnimationConfig {
     pub enabled: bool,
+    pub fps_cap: u32,
+    pub global_speed: f64,
     pub duration_ms: f64,
     pub wallpaper_duration_ms: f64,
     pub theme_transition_ms: f64,
+    pub wallpaper_direction: String,
+    pub workspace: ChannelAnimConfig,
+    pub tiling: ChannelAnimConfig,
+    pub wallpaper: ChannelAnimConfig,
+    pub popup: ChannelAnimConfig,
 }
 
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            duration_ms: 205.0,
-            wallpaper_duration_ms: 480.0,
-            theme_transition_ms: 280.0,
+            fps_cap: 60,
+            global_speed: 1.0,
+            duration_ms: 200.0,
+            wallpaper_duration_ms: 420.0,
+            theme_transition_ms: 260.0,
+            wallpaper_direction: "left_to_right".to_string(),
+            workspace: ChannelAnimConfig {
+                enabled: true,
+                style: "slide".to_string(),
+                duration_ms: 190.0,
+                bezier: [0.23, 1.0, 0.32, 1.0],
+            },
+            tiling: ChannelAnimConfig {
+                enabled: true,
+                style: "smooth".to_string(),
+                duration_ms: 190.0,
+                bezier: [0.23, 1.0, 0.32, 1.0],
+            },
+            wallpaper: ChannelAnimConfig {
+                enabled: true,
+                style: "cycle".to_string(),
+                duration_ms: 420.0,
+                bezier: [0.22, 1.0, 0.36, 1.0],
+            },
+            popup: ChannelAnimConfig {
+                enabled: true,
+                style: "fade_slide".to_string(),
+                duration_ms: 200.0,
+                bezier: [0.23, 1.0, 0.32, 1.0],
+            },
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClockConfig {
+    pub format: String,
+    pub show_seconds: bool,
+    pub show_date: bool,
+    pub date_format: String,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            format: "12h".to_string(),
+            show_seconds: false,
+            show_date: true,
+            date_format: "%a %b %d".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WeatherConfig {
+    pub enabled: bool,
+    pub location: String,
+    pub units: String,
+    pub refresh_minutes: u32,
+    pub show_icon: bool,
+    pub show_condition: bool,
+    pub timeout_ms: u32,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            location: String::new(),
+            units: "C".to_string(),
+            refresh_minutes: 30,
+            show_icon: true,
+            show_condition: true,
+            timeout_ms: 4000,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StatsConfig {
+    pub poll_ms: u32,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_audio: bool,
+    pub show_battery: bool,
+    pub show_battery_time: bool,
+    pub show_wifi: bool,
+    pub show_bluetooth: bool,
+}
+
+impl Default for StatsConfig {
+    fn default() -> Self {
+        Self {
+            poll_ms: 3000,
+            show_cpu: true,
+            show_ram: true,
+            show_audio: true,
+            show_battery: true,
+            show_battery_time: true,
+            show_wifi: true,
+            show_bluetooth: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrayConfig {
+    pub enabled: bool,
+    pub custom_menu: bool,
+    pub max_visible: usize,
+    pub hidden_items: Vec<String>,
+    pub refresh_on_open: bool,
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_menu: true,
+            max_visible: 10,
+            hidden_items: Vec::new(),
+            refresh_on_open: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ControlCenterConfig {
+    pub width: i32,
+    pub radius: f32,
+    pub opacity: f32,
+    pub show_perf_mode: bool,
+    pub show_eye_care: bool,
+    pub show_caffeine: bool,
+    pub status_auto_clear_ms: u32,
+}
+
+impl Default for ControlCenterConfig {
+    fn default() -> Self {
+        Self {
+            width: 390,
+            radius: 16.0,
+            opacity: 0.94,
+            show_perf_mode: true,
+            show_eye_care: true,
+            show_caffeine: true,
+            status_auto_clear_ms: 4000,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ThemeConfig {
+    pub follow_wallpaper: bool,
+    pub accent: String,
+    pub background: String,
+    pub surface: String,
+    pub text: String,
+    pub muted: String,
+    pub danger: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub popup_opacity: f32,
+    pub blur: bool,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            follow_wallpaper: true,
+            accent: String::new(),
+            background: "#131420".to_string(),
+            surface: "#1E2030".to_string(),
+            text: "#E6D5D0".to_string(),
+            muted: "#8C92AA".to_string(),
+            danger: "#F38BA8".to_string(),
+            font_family: "JetBrainsMono NFM".to_string(),
+            font_size: 11.0,
+            popup_opacity: 0.94,
+            blur: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub width: i32,
+    pub auto_hide: bool,
+    pub icon_size: i32,
+    pub spacing: i32,
+    pub opacity: f32,
+    pub radius: f32,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: 34,
+            auto_hide: false,
+            icon_size: 18,
+            spacing: 28,
+            opacity: 0.94,
+            radius: 16.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HotkeysConfig {
+    pub suppress_windows_shortcuts: Vec<String>,
+    pub auto_rehook_ms: u32,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            suppress_windows_shortcuts: vec!["win+x".to_string()],
+            auto_rehook_ms: 15000,
+        }
+    }
+}
+
+/// Computes clock timer cadence: 1000ms when `show_seconds` is true, or
+/// milliseconds until the next minute boundary when false (major idle wakeup savings).
+#[inline]
+pub fn clock_timer_delay_ms(show_seconds: bool, cur_second: u16) -> u32 {
+    if show_seconds {
+        1000
+    } else {
+        let secs_left = (60u32).saturating_sub((cur_second as u32) % 60).max(1);
+        secs_left * 1000 + 20
     }
 }
 
@@ -287,6 +542,14 @@ pub struct CaelestiaConfig {
     pub general: GeneralConfig,
     pub animations: AnimationConfig,
     pub bar: BarConfig,
+    pub clock: ClockConfig,
+    pub weather: WeatherConfig,
+    pub stats: StatsConfig,
+    pub dock: DockConfig,
+    pub tray: TrayConfig,
+    pub control_center: ControlCenterConfig,
+    pub theme: ThemeConfig,
+    pub hotkeys: HotkeysConfig,
     pub border: BorderConfig,
     pub terminal: TerminalConfig,
     pub hardware_keys: HardwareKeysConfig,
@@ -312,6 +575,14 @@ impl Default for CaelestiaConfig {
             general: GeneralConfig::default(),
             animations: AnimationConfig::default(),
             bar: BarConfig::default(),
+            clock: ClockConfig::default(),
+            weather: WeatherConfig::default(),
+            stats: StatsConfig::default(),
+            dock: DockConfig::default(),
+            tray: TrayConfig::default(),
+            control_center: ControlCenterConfig::default(),
+            theme: ThemeConfig::default(),
+            hotkeys: HotkeysConfig::default(),
             border: BorderConfig::default(),
             terminal: TerminalConfig::default(),
             hardware_keys: hw,
@@ -703,9 +974,37 @@ fn apply_rule_field(rule: &mut WindowRule, k: &str, v: &str) {
     }
 }
 
+fn parse_bezier(s: &str, def: [f32; 4]) -> [f32; 4] {
+    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let vals: Vec<f32> = inner
+        .split(',')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect();
+    if vals.len() == 4 {
+        [
+            vals[0].clamp(0.0, 1.0),
+            vals[1].clamp(-0.5, 1.5),
+            vals[2].clamp(0.0, 1.0),
+            vals[3].clamp(-0.5, 1.5),
+        ]
+    } else {
+        def
+    }
+}
+
+fn parse_string_list(s: &str) -> Vec<String> {
+    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|p| unquote(p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
     let mut cfg = CaelestiaConfig::default();
     let mut section = String::new();
+    let mut sub_section = String::new();
     let mut custom_binds: Vec<(String, String)> = Vec::new();
     let mut custom_rules: Vec<WindowRule> = Vec::new();
     let mut custom_hw: HashMap<String, String> = HashMap::new();
@@ -726,7 +1025,17 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 custom_rules.push(r);
             }
             section = trimmed.trim_end_matches(':').trim().to_ascii_lowercase();
+            sub_section.clear();
             continue;
+        }
+        if section == "animations" && trimmed.ends_with(':') {
+            if indent <= 2 {
+                sub_section = trimmed.trim_end_matches(':').trim().to_ascii_lowercase();
+            }
+            continue;
+        }
+        if section == "animations" && indent <= 2 && !trimmed.ends_with(':') {
+            sub_section.clear();
         }
 
         if section == "window_rules" {
@@ -802,14 +1111,154 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 "min_pane" => cfg.general.min_pane = parse_i32(&val, 300).clamp(100, 1000),
                 _ => {}
             },
-            "animations" => match key.as_str() {
+            "animations" => {
+                if !sub_section.is_empty() {
+                    let ch = match sub_section.as_str() {
+                        "workspace" => Some(&mut cfg.animations.workspace),
+                        "tiling" => Some(&mut cfg.animations.tiling),
+                        "wallpaper" => Some(&mut cfg.animations.wallpaper),
+                        "popup" => Some(&mut cfg.animations.popup),
+                        _ => None,
+                    };
+                    if let Some(target) = ch {
+                        match key.as_str() {
+                            "enabled" => target.enabled = parse_bool(&val, true),
+                            "style" => target.style = val,
+                            "duration_ms" => target.duration_ms = parse_f64(&val, target.duration_ms).clamp(50.0, 1500.0),
+                            "bezier" => target.bezier = parse_bezier(&val, target.bezier),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                match key.as_str() {
                 "enabled" => {
                     cfg.animations.enabled = parse_bool(&val, true);
                     cfg.bar.enable_animations = cfg.animations.enabled;
                 }
-                "duration_ms" => cfg.animations.duration_ms = parse_f64(&val, 205.0).clamp(50.0, 600.0),
-                "wallpaper_duration_ms" => cfg.animations.wallpaper_duration_ms = parse_f64(&val, 480.0).clamp(120.0, 1200.0),
-                "theme_transition_ms" => cfg.animations.theme_transition_ms = parse_f64(&val, 280.0).clamp(60.0, 1000.0),
+                "fps_cap" => cfg.animations.fps_cap = (parse_i32(&val, 60).clamp(30, 144)) as u32,
+                "global_speed" => cfg.animations.global_speed = parse_f64(&val, 1.0).clamp(0.25, 3.0),
+                "duration_ms" => {
+                    let d = parse_f64(&val, 200.0).clamp(50.0, 600.0);
+                    cfg.animations.duration_ms = d;
+                    cfg.animations.tiling.duration_ms = d;
+                }
+                "wallpaper_duration_ms" => {
+                    let d = parse_f64(&val, 420.0).clamp(120.0, 1200.0);
+                    cfg.animations.wallpaper_duration_ms = d;
+                    cfg.animations.wallpaper.duration_ms = d;
+                }
+                "wallpaper_style" => cfg.animations.wallpaper.style = val,
+                "wallpaper_direction" => cfg.animations.wallpaper_direction = val,
+                "theme_transition_ms" => cfg.animations.theme_transition_ms = parse_f64(&val, 260.0).clamp(60.0, 1000.0),
+                "workspace_duration_ms" => cfg.animations.workspace.duration_ms = parse_f64(&val, 190.0).clamp(60.0, 600.0),
+                "workspace_bezier" => cfg.animations.workspace.bezier = parse_bezier(&val, cfg.animations.workspace.bezier),
+                "tiling_bezier" => cfg.animations.tiling.bezier = parse_bezier(&val, cfg.animations.tiling.bezier),
+                "wallpaper_bezier" => cfg.animations.wallpaper.bezier = parse_bezier(&val, cfg.animations.wallpaper.bezier),
+                "popup_bezier" => cfg.animations.popup.bezier = parse_bezier(&val, cfg.animations.popup.bezier),
+                _ => {}
+                }
+            },
+            "clock" | "bar.clock" => match key.as_str() {
+                "format" => {
+                    if val == "24h" { cfg.bar.clock_12h = false; }
+                    else if val == "12h" { cfg.bar.clock_12h = true; }
+                    cfg.clock.format = val;
+                }
+                "show_seconds" => cfg.clock.show_seconds = parse_bool(&val, false),
+                "show_date" => cfg.clock.show_date = parse_bool(&val, true),
+                "date_format" => cfg.clock.date_format = val,
+                _ => {}
+            },
+            "weather" | "bar.weather" => match key.as_str() {
+                "enabled" => cfg.weather.enabled = parse_bool(&val, false),
+                "location" => cfg.weather.location = val,
+                "units" => cfg.weather.units = val,
+                "refresh_minutes" => cfg.weather.refresh_minutes = (parse_i32(&val, 30).clamp(10, 240)) as u32,
+                "show_icon" => cfg.weather.show_icon = parse_bool(&val, true),
+                "show_condition" => cfg.weather.show_condition = parse_bool(&val, true),
+                "timeout_ms" => cfg.weather.timeout_ms = (parse_i32(&val, 4000).clamp(1500, 15000)) as u32,
+                _ => {}
+            },
+            "stats" | "bar.stats" => match key.as_str() {
+                "poll_ms" => cfg.stats.poll_ms = (parse_i32(&val, 3000).clamp(1000, 10000)) as u32,
+                "show_cpu" => cfg.stats.show_cpu = parse_bool(&val, true),
+                "show_ram" => cfg.stats.show_ram = parse_bool(&val, true),
+                "show_audio" => cfg.stats.show_audio = parse_bool(&val, true),
+                "show_battery" => cfg.stats.show_battery = parse_bool(&val, true),
+                "show_battery_time" => cfg.stats.show_battery_time = parse_bool(&val, true),
+                "show_wifi" => cfg.stats.show_wifi = parse_bool(&val, true),
+                "show_bluetooth" => cfg.stats.show_bluetooth = parse_bool(&val, true),
+                _ => {}
+            },
+            "dock" => match key.as_str() {
+                "enabled" => {
+                    let en = parse_bool(&val, true);
+                    cfg.dock.enabled = en;
+                    cfg.general.dock_enabled = en;
+                }
+                "edge" => {
+                    cfg.bar.dock_edge = BarPos::from_str(&val);
+                    crate::win32::enforce_dock_edge(&mut cfg.bar);
+                }
+                "width" => cfg.dock.width = parse_i32(&val, 34).clamp(28, 56),
+                "auto_hide" => cfg.dock.auto_hide = parse_bool(&val, false),
+                "icon_size" => cfg.dock.icon_size = parse_i32(&val, 18).clamp(14, 28),
+                "spacing" => cfg.dock.spacing = parse_i32(&val, 28).clamp(20, 40),
+                "opacity" => cfg.dock.opacity = (parse_f64(&val, 0.94) as f32).clamp(0.4, 1.0),
+                "radius" => cfg.dock.radius = (parse_f64(&val, 16.0) as f32).clamp(0.0, 24.0),
+                _ => {}
+            },
+            "tray" => match key.as_str() {
+                "enabled" => {
+                    let en = parse_bool(&val, true);
+                    cfg.tray.enabled = en;
+                    cfg.bar.show_tray = en;
+                }
+                "custom_menu" => cfg.tray.custom_menu = parse_bool(&val, true),
+                "max_visible" => cfg.tray.max_visible = (parse_i32(&val, 10).clamp(1, 32)) as usize,
+                "hidden_items" => cfg.tray.hidden_items = parse_string_list(&val),
+                "refresh_on_open" => cfg.tray.refresh_on_open = parse_bool(&val, true),
+                _ => {}
+            },
+            "control_center" => match key.as_str() {
+                "width" => cfg.control_center.width = parse_i32(&val, 390).clamp(320, 520),
+                "radius" => cfg.control_center.radius = (parse_f64(&val, 16.0) as f32).clamp(0.0, 24.0),
+                "opacity" => cfg.control_center.opacity = (parse_f64(&val, 0.94) as f32).clamp(0.5, 1.0),
+                "show_perf_mode" => cfg.control_center.show_perf_mode = parse_bool(&val, true),
+                "show_eye_care" => cfg.control_center.show_eye_care = parse_bool(&val, true),
+                "show_caffeine" => cfg.control_center.show_caffeine = parse_bool(&val, true),
+                "status_auto_clear_ms" => cfg.control_center.status_auto_clear_ms = (parse_i32(&val, 4000).clamp(1000, 15000)) as u32,
+                _ => {}
+            },
+            "theme" => match key.as_str() {
+                "follow_wallpaper" => cfg.theme.follow_wallpaper = parse_bool(&val, true),
+                "accent" => cfg.theme.accent = val,
+                "background" => cfg.theme.background = val,
+                "surface" => cfg.theme.surface = val,
+                "text" => cfg.theme.text = val,
+                "muted" => cfg.theme.muted = val,
+                "danger" => cfg.theme.danger = val,
+                "font_family" => if !val.is_empty() { cfg.theme.font_family = val; },
+                "font_size" => cfg.theme.font_size = (parse_f64(&val, 11.0) as f32).clamp(8.0, 18.0),
+                "popup_opacity" => cfg.theme.popup_opacity = (parse_f64(&val, 0.94) as f32).clamp(0.5, 1.0),
+                "blur" => cfg.theme.blur = parse_bool(&val, false),
+                _ => {}
+            },
+            "hotkeys" => match key.as_str() {
+                "suppress_windows_shortcuts" => cfg.hotkeys.suppress_windows_shortcuts = parse_string_list(&val),
+                "auto_rehook_ms" => cfg.hotkeys.auto_rehook_ms = (parse_i32(&val, 15000).clamp(0, 120000)) as u32,
+                _ => {}
+            },
+            "tiling" => match key.as_str() {
+                "gaps_in" => cfg.general.gap_inner = parse_i32(&val, 8).clamp(0, 32),
+                "gaps_out" => cfg.general.gap_outer = parse_i32(&val, 8).clamp(0, 32),
+                "min_tile_width" | "min_tile_height" => {
+                    cfg.general.min_pane = parse_i32(&val, 300).clamp(160, 1000);
+                }
+                "border_width" => cfg.border.width = (parse_f64(&val, 2.0) as f32).clamp(1.0, 6.0),
+                "border_radius" => cfg.border.radius = (parse_f64(&val, 11.0) as f32).clamp(0.0, 20.0),
+                "workspace_count" => cfg.general.workspaces = (parse_i32(&val, 5).clamp(1, 5)) as usize,
                 _ => {}
             },
             "bar" => match key.as_str() {
@@ -834,6 +1283,7 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 "show_network" => cfg.bar.show_network = parse_bool(&val, true),
                 "show_bluetooth" => cfg.bar.show_bluetooth = parse_bool(&val, true),
                 "show_volume" => cfg.bar.show_volume = parse_bool(&val, true),
+                "show_seconds" => cfg.clock.show_seconds = parse_bool(&val, false),
                 _ => {}
             },
             "border" => match key.as_str() {
@@ -914,9 +1364,44 @@ pub fn serialize_yaml(cfg: &CaelestiaConfig) -> String {
 
     s.push_str("animations:\n");
     s.push_str(&format!("  enabled: {}\n", cfg.animations.enabled));
+    s.push_str(&format!("  fps_cap: {}\n", cfg.animations.fps_cap));
+    s.push_str(&format!("  global_speed: {}\n", cfg.animations.global_speed));
     s.push_str(&format!("  duration_ms: {}\n", cfg.animations.duration_ms.round() as i32));
     s.push_str(&format!("  wallpaper_duration_ms: {}\n", cfg.animations.wallpaper_duration_ms.round() as i32));
+    s.push_str(&format!("  wallpaper_style: \"{}\"\n", cfg.animations.wallpaper.style));
+    s.push_str(&format!("  wallpaper_direction: \"{}\"\n", cfg.animations.wallpaper_direction));
+    s.push_str(&format!("  workspace_duration_ms: {}\n", cfg.animations.workspace.duration_ms.round() as i32));
+    s.push_str(&format!("  workspace_bezier: [{}, {}, {}, {}]\n", cfg.animations.workspace.bezier[0], cfg.animations.workspace.bezier[1], cfg.animations.workspace.bezier[2], cfg.animations.workspace.bezier[3]));
+    s.push_str(&format!("  tiling_bezier: [{}, {}, {}, {}]\n", cfg.animations.tiling.bezier[0], cfg.animations.tiling.bezier[1], cfg.animations.tiling.bezier[2], cfg.animations.tiling.bezier[3]));
     s.push_str(&format!("  theme_transition_ms: {}\n\n", cfg.animations.theme_transition_ms.round() as i32));
+
+    s.push_str("clock:\n");
+    s.push_str(&format!("  format: \"{}\"\n", cfg.clock.format));
+    s.push_str(&format!("  show_seconds: {}\n", cfg.clock.show_seconds));
+    s.push_str(&format!("  show_date: {}\n", cfg.clock.show_date));
+    s.push_str(&format!("  date_format: \"{}\"\n\n", cfg.clock.date_format));
+
+    s.push_str("weather:\n");
+    s.push_str(&format!("  enabled: {}\n", cfg.weather.enabled));
+    s.push_str(&format!("  location: \"{}\"\n", cfg.weather.location));
+    s.push_str(&format!("  units: \"{}\"\n", cfg.weather.units));
+    s.push_str(&format!("  refresh_minutes: {}\n", cfg.weather.refresh_minutes));
+    s.push_str(&format!("  show_icon: {}\n", cfg.weather.show_icon));
+    s.push_str(&format!("  show_condition: {}\n", cfg.weather.show_condition));
+    s.push_str(&format!("  timeout_ms: {}\n\n", cfg.weather.timeout_ms));
+
+    s.push_str("tray:\n");
+    s.push_str(&format!("  enabled: {}\n", cfg.tray.enabled));
+    s.push_str(&format!("  custom_menu: {}\n", cfg.tray.custom_menu));
+    s.push_str(&format!("  max_visible: {}\n", cfg.tray.max_visible));
+    let hid = cfg.tray.hidden_items.iter().map(|x| format!("\"{}\"", x)).collect::<Vec<_>>().join(", ");
+    s.push_str(&format!("  hidden_items: [{}]\n", hid));
+    s.push_str(&format!("  refresh_on_open: {}\n\n", cfg.tray.refresh_on_open));
+
+    s.push_str("hotkeys:\n");
+    let sup = cfg.hotkeys.suppress_windows_shortcuts.iter().map(|x| format!("\"{}\"", x)).collect::<Vec<_>>().join(", ");
+    s.push_str(&format!("  suppress_windows_shortcuts: [{}]\n", sup));
+    s.push_str(&format!("  auto_rehook_ms: {}\n\n", cfg.hotkeys.auto_rehook_ms));
 
     s.push_str("bar:\n");
     s.push_str(&format!("  position: {}\n", cfg.bar.position.as_str()));
@@ -1071,4 +1556,72 @@ pub fn spawn_config_watcher() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_malformed_yaml_safe() {
+        let empty = parse_yaml_config("");
+        assert!(!empty.weather.enabled);
+        assert!(!empty.clock.show_seconds);
+        assert!(empty.hotkeys.suppress_windows_shortcuts.iter().any(|s| s.eq_ignore_ascii_case("win+x")));
+
+        let broken = parse_yaml_config(":::not valid yaml[[[\n  ???\n");
+        assert!(!broken.weather.enabled);
+        assert!(broken.animations.enabled);
+        assert_eq!(broken.animations.fps_cap, 60);
+    }
+
+    #[test]
+    fn clock_cadence_respects_show_seconds() {
+        assert_eq!(clock_timer_delay_ms(true, 0), 1000);
+        assert_eq!(clock_timer_delay_ms(true, 45), 1000);
+        assert_eq!(clock_timer_delay_ms(false, 45), 15020);
+        assert_eq!(clock_timer_delay_ms(false, 0), 60020);
+        assert_eq!(clock_timer_delay_ms(false, 59), 1020);
+    }
+
+    #[test]
+    fn parses_animations_clock_weather_and_hotkeys_sections() {
+        let raw = r#"
+animations:
+  enabled: true
+  fps_cap: 60
+  global_speed: 0.85
+  wallpaper:
+    style: circle
+    duration_ms: 380
+    bezier: [0.22, 1.0, 0.36, 1.0]
+  wallpaper_direction: right_to_left
+  workspace:
+    duration_ms: 170
+    bezier: [0.25, 0.9, 0.3, 1.0]
+clock:
+  format: 24h
+  show_seconds: true
+weather:
+  enabled: true
+  location: Tokyo
+  units: F
+  refresh_minutes: 20
+hotkeys:
+  suppress_windows_shortcuts: [win+x, win+q]
+  auto_rehook_ms: 20000
+"#;
+        let cfg = parse_yaml_config(raw);
+        assert_eq!(cfg.animations.wallpaper.style, "circle");
+        assert_eq!(cfg.animations.wallpaper_direction, "right_to_left");
+        assert!((cfg.animations.workspace.duration_ms - 170.0).abs() < 0.01);
+        assert!((cfg.animations.workspace.bezier[0] - 0.25).abs() < 0.001);
+        assert!(cfg.clock.show_seconds);
+        assert_eq!(cfg.clock.format, "24h");
+        assert!(cfg.weather.enabled);
+        assert_eq!(cfg.weather.location, "Tokyo");
+        assert_eq!(cfg.weather.units, "F");
+        assert_eq!(cfg.hotkeys.auto_rehook_ms, 20000);
+        assert!(cfg.hotkeys.suppress_windows_shortcuts.iter().any(|s| s == "win+q"));
+    }
 }

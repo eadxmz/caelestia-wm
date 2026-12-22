@@ -891,27 +891,11 @@ static ID2D1BitmapBrush1* create_scaled_bmp_brush(GpuBmp* b, float w, float h, f
     return bb;
 }
 
-static void draw_poly_path(const D2D1_POINT_2F* pts, int cnt, ID2D1Brush* fill, uint32_t stroke_argb, float sw) {
-    if (!g_d2d_fac || !g_d2d_dc || !pts || cnt < 3) return;
-    ID2D1PathGeometry* path = nullptr;
-    if (SUCCEEDED(g_d2d_fac->CreatePathGeometry(&path)) && path) {
-        ID2D1GeometrySink* sink = nullptr;
-        if (SUCCEEDED(path->Open(&sink)) && sink) {
-            sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-            for (int i = 1; i < cnt; i++) sink->AddLine(pts[i]);
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            sink->Release();
-        }
-        if (fill) g_d2d_dc->FillGeometry(path, fill, nullptr);
-        if ((stroke_argb >> 24) > 0 && g_brush && sw > 0.1f) {
-            g_brush->SetColor(rgba_to_d2d(stroke_argb));
-            g_d2d_dc->DrawGeometry(path, g_brush, sw, nullptr);
-        }
-        path->Release();
-    }
-}
-
+// Only 3 clean, low-cost GPU wallpaper transitions (no blade/shredder/diamond):
+//   mode & 0xFF == 0: fade   (smooth single-pass crossfade)
+//   mode & 0xFF == 1: circle (crisp radial reveal)
+//   mode & 0xFF == 2: wipe   (directional edge-to-edge wipe; dir = (mode >> 8) & 3)
+//     dir 0 = left_to_right, 1 = right_to_left, 2 = top_to_bottom, 3 = bottom_to_top
 void gpu_draw_wallpaper_transition(
     GpuBmp* old_b, GpuBmp* new_b,
     float w, float h, float cx, float cy,
@@ -920,47 +904,41 @@ void gpu_draw_wallpaper_transition(
     if (!g_d2d_dc || !g_d2d_fac || !new_b || !new_b->bmp) return;
     if (e < 0.0f) e = 0.0f;
     if (e > 1.0f) e = 1.0f;
-    // Once complete, draw ONLY the opaque target wallpaper across full bounds
-    // so the old wallpaper can never ghost or snap back underneath.
-    // Overscan by 2px on every edge so rounding/DPI can never leave thin slivers of the old wallpaper.
+    int kind = mode & 0xFF;
+    int dir = (mode >> 8) & 0x3;
+    // Overscan by 2px on every edge so DPI/rounding can never leave thin slivers.
     D2D1_RECT_F full = D2D1::RectF(-2.0f, -2.0f, w + 2.0f, h + 2.0f);
-    if (e >= 0.99f) {
+    if (e >= 0.995f) {
         g_d2d_dc->DrawBitmap(new_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         return;
     }
-    uint32_t glow_a = (uint32_t)((1.0f - e) * 205.0f);
-    uint32_t ring_p = (glow_a << 24) | (primary_rgb & 0x00FFFFFF);
-    uint32_t ring_s = ((glow_a / 2) << 24) | (sec_rgb & 0x00FFFFFF);
 
-    // Modes 0..4 draw previous wallpaper 1:1 as opaque base first (zero double-exposure ghosting).
+    // Draw previous wallpaper 1:1 as opaque base first.
     if (old_b && old_b->bmp) {
         g_d2d_dc->DrawBitmap(old_b->bmp, &full, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
     }
 
-    // Keep exact 1:1 scale during wipe so the bottom/side edges never shift or sliver on handoff.
-    ID2D1BitmapBrush1* bb = create_scaled_bmp_brush(new_b, w, h, 1.0f, 1.0f);
-    if (!bb) return;
-
-    if (mode == 4) {
-        // Mode 4: Crisp opaque Curtain Sweep Wipe (replaces muddy semi-transparent alpha blend).
-        float sx = -2.0f + (w + 4.0f) * e;
-        D2D1_RECT_F rc = D2D1::RectF(-2.0f, -2.0f, sx, h + 2.0f);
-        g_d2d_dc->FillRectangle(&rc, bb);
-        if (glow_a > 2 && g_brush) {
-            g_brush->SetColor(rgba_to_d2d(ring_s));
-            g_d2d_dc->DrawLine(D2D1::Point2F(sx + 2.0f, -2.0f), D2D1::Point2F(sx + 2.0f, h + 2.0f), g_brush, 4.0f, nullptr);
-            g_brush->SetColor(rgba_to_d2d(ring_p));
-            g_d2d_dc->DrawLine(D2D1::Point2F(sx, -2.0f), D2D1::Point2F(sx, h + 2.0f), g_brush, 2.2f, nullptr);
-        }
-        bb->Release();
+    if (kind == 0) {
+        // 0: Smooth single-pass crossfade (zero extra brush/geometry allocation)
+        g_d2d_dc->DrawBitmap(new_b->bmp, &full, e, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         return;
     }
 
-    if (mode == 0) {
-        // Mode 0: Radial Iris Burst + Accent Halo Ring
+    uint32_t glow_a = (uint32_t)((1.0f - e) * 165.0f);
+    uint32_t ring_p = (glow_a << 24) | (primary_rgb & 0x00FFFFFF);
+    uint32_t ring_s = ((glow_a / 2) << 24) | (sec_rgb & 0x00FFFFFF);
+
+    ID2D1BitmapBrush1* bb = create_scaled_bmp_brush(new_b, w, h, 1.0f, 1.0f);
+    if (!bb) {
+        g_d2d_dc->DrawBitmap(new_b->bmp, &full, e, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+        return;
+    }
+
+    if (kind == 1) {
+        // 1: Crisp GPU radial circle reveal from (cx, cy)
         float dx = cx > (w - cx) ? cx : (w - cx);
         float dy = cy > (h - cy) ? cy : (h - cy);
-        float max_r = sqrtf(dx * dx + dy * dy) * 1.12f;
+        float max_r = sqrtf(dx * dx + dy * dy) * 1.08f;
         float rad = max_r * e;
         if (rad > 0.5f) {
             D2D1_ELLIPSE el = { D2D1::Point2F(cx, cy), rad, rad };
@@ -968,71 +946,41 @@ void gpu_draw_wallpaper_transition(
             if (SUCCEEDED(g_d2d_fac->CreateEllipseGeometry(&el, &geo)) && geo) {
                 g_d2d_dc->FillGeometry(geo, bb, nullptr);
                 if (glow_a > 2 && g_brush) {
-                    D2D1_ELLIPSE el2 = { D2D1::Point2F(cx, cy), rad + 5.0f, rad + 5.0f };
+                    D2D1_ELLIPSE el2 = { D2D1::Point2F(cx, cy), rad + 3.0f, rad + 3.0f };
                     g_brush->SetColor(rgba_to_d2d(ring_s));
-                    g_d2d_dc->DrawEllipse(&el2, g_brush, 4.0f, nullptr);
+                    g_d2d_dc->DrawEllipse(&el2, g_brush, 3.0f, nullptr);
                     g_brush->SetColor(rgba_to_d2d(ring_p));
-                    g_d2d_dc->DrawEllipse(&el, g_brush, 2.5f, nullptr);
+                    g_d2d_dc->DrawEllipse(&el, g_brush, 2.0f, nullptr);
                 }
                 geo->Release();
             }
         }
-    } else if (mode == 1) {
-        // Mode 1: Staggered Diagonal Blades Wipe (aliased shared edges + wide overscan = zero edge slivers)
-        D2D1_ANTIALIAS_MODE prev_aa = g_d2d_dc->GetAntialiasMode();
-        g_d2d_dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-        float skew = h * 0.24f;
-        const int slices = 7;
-        float sw_slice = (w + skew + 64.0f) / (float)slices;
-        for (int i = 0; i < slices; i++) {
-            float delay = (float)i * 0.045f;
-            float span = 1.0f - (float)(slices - 1) * 0.045f;
-            float t = (e - delay) / span;
-            if (t <= 0.0f) continue;
-            if (t > 1.0f) t = 1.0f;
-            float se = 1.0f - powf(1.0f - t, 3.0f);
-            float ov = 8.0f;
-            float x0 = -skew - 24.0f + (float)i * sw_slice - ov;
-            float cw = (sw_slice + ov * 3.0f) * se;
-            if (i == slices - 1 && se > 0.98f) {
-                cw = w + skew + 96.0f;
-            }
-            D2D1_POINT_2F pts[4] = {
-                D2D1::Point2F(x0 + skew, -2.0f),
-                D2D1::Point2F(x0 + skew + cw, -2.0f),
-                D2D1::Point2F(x0 + cw, h + 2.0f),
-                D2D1::Point2F(x0, h + 2.0f)
-            };
-            draw_poly_path(pts, 4, bb, se < 0.98f ? ring_p : 0, 1.8f);
-        }
-        g_d2d_dc->SetAntialiasMode(prev_aa);
-    } else if (mode == 2) {
-        // Mode 2: Center Aperture Curtain Reveal (overscanned to cover far left/right edge columns)
-        float half = (w * 0.56f) * e;
-        float mx = w * 0.5f;
-        if (half > 0.5f) {
-            D2D1_RECT_F rc = D2D1::RectF(mx - half, -2.0f, mx + half, h + 2.0f);
-            g_d2d_dc->FillRectangle(&rc, bb);
-            if (glow_a > 2 && g_brush) {
-                g_brush->SetColor(rgba_to_d2d(ring_p));
-                g_d2d_dc->DrawLine(D2D1::Point2F(mx - half, -2.0f), D2D1::Point2F(mx - half, h + 2.0f), g_brush, 2.5f, nullptr);
-                g_brush->SetColor(rgba_to_d2d(ring_p));
-                g_d2d_dc->DrawLine(D2D1::Point2F(mx + half, -2.0f), D2D1::Point2F(mx + half, h + 2.0f), g_brush, 2.5f, nullptr);
-            }
-        }
     } else {
-        // Mode 3: Diamond Starburst Wipe
-        float dx = cx > (w - cx) ? cx : (w - cx);
-        float dy = cy > (h - cy) ? cy : (h - cy);
-        float rx = dx * 2.25f * e + 4.0f;
-        float ry = dy * 2.25f * e + 4.0f;
-        D2D1_POINT_2F pts[4] = {
-            D2D1::Point2F(cx, cy - ry),
-            D2D1::Point2F(cx + rx, cy),
-            D2D1::Point2F(cx, cy + ry),
-            D2D1::Point2F(cx - rx, cy)
-        };
-        draw_poly_path(pts, 4, bb, ring_p, 2.5f);
+        // 2: Clean directional wipe (no diagonal seams, full overscan)
+        D2D1_RECT_F rc = full;
+        D2D1_POINT_2F p0 = D2D1::Point2F(0, 0), p1 = D2D1::Point2F(0, 0);
+        if (dir == 1) {
+            float sx = w + 2.0f - (w + 4.0f) * e;
+            rc = D2D1::RectF(sx, -2.0f, w + 2.0f, h + 2.0f);
+            p0 = D2D1::Point2F(sx, -2.0f); p1 = D2D1::Point2F(sx, h + 2.0f);
+        } else if (dir == 2) {
+            float sy = -2.0f + (h + 4.0f) * e;
+            rc = D2D1::RectF(-2.0f, -2.0f, w + 2.0f, sy);
+            p0 = D2D1::Point2F(-2.0f, sy); p1 = D2D1::Point2F(w + 2.0f, sy);
+        } else if (dir == 3) {
+            float sy = h + 2.0f - (h + 4.0f) * e;
+            rc = D2D1::RectF(-2.0f, sy, w + 2.0f, h + 2.0f);
+            p0 = D2D1::Point2F(-2.0f, sy); p1 = D2D1::Point2F(w + 2.0f, sy);
+        } else {
+            float sx = -2.0f + (w + 4.0f) * e;
+            rc = D2D1::RectF(-2.0f, -2.0f, sx, h + 2.0f);
+            p0 = D2D1::Point2F(sx, -2.0f); p1 = D2D1::Point2F(sx, h + 2.0f);
+        }
+        g_d2d_dc->FillRectangle(&rc, bb);
+        if (glow_a > 2 && g_brush) {
+            g_brush->SetColor(rgba_to_d2d(ring_p));
+            g_d2d_dc->DrawLine(p0, p1, g_brush, 2.0f, nullptr);
+        }
     }
 
     bb->Release();

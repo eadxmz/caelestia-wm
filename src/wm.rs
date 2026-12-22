@@ -58,10 +58,68 @@ pub fn delayed_gpu_progress(elapsed_ms: f64, delay_ms: f64, dur_ms: f64) -> Opti
     }
 }
 
+/// Balanced grid layout helper: distributes `n` windows cleanly across `bounds`
+/// (e.g., 5 windows -> 2 rows of [2, 3]) with strict non-overlapping cells so
+/// adding a 5th terminal never squeezes 3 narrow panes into a half-width column
+/// or spills across an adjacent column (like `Snipping Tool` in `image_79e176.jpg`).
+pub fn compute_balanced_grid_rects(hwnds: &[isize], bounds: Rect, gap: i32) -> Vec<(isize, Rect)> {
+    let n = hwnds.len();
+    if n == 0 { return Vec::new(); }
+    let bw = (bounds.right - bounds.left).max(40);
+    let bh = (bounds.bottom - bounds.top).max(40);
+    if n == 1 {
+        return vec![(hwnds[0], bounds)];
+    }
+    let rows = if n <= 2 { 1 } else if n <= 6 { 2 } else { ((n as f32).sqrt().ceil() as usize).max(2) };
+    let base_cols = n / rows;
+    let extra = n % rows;
+    let row_avail = (bh - gap * ((rows - 1) as i32)).max(20);
+    let mut out = Vec::with_capacity(n);
+    let mut idx = 0usize;
+    let mut cur_y = bounds.top;
+    for r in 0..rows {
+        let cols_in_row = base_cols + if r >= rows - extra { 1 } else { 0 };
+        let row_h = if r == rows - 1 { bounds.bottom - cur_y } else { row_avail / (rows as i32) };
+        let col_avail = (bw - gap * ((cols_in_row.saturating_sub(1)) as i32)).max(20);
+        let mut cur_x = bounds.left;
+        for c in 0..cols_in_row {
+            let col_w = if c == cols_in_row - 1 { bounds.right - cur_x } else { col_avail / (cols_in_row as i32) };
+            let cell = Rect {
+                left: cur_x,
+                top: cur_y,
+                right: (cur_x + col_w).min(bounds.right),
+                bottom: (cur_y + row_h).min(bounds.bottom),
+            };
+            out.push((hwnds[idx], cell));
+            idx += 1;
+            cur_x = cell.right + gap;
+        }
+        cur_y += row_h + gap;
+    }
+    out
+}
+
+/// Strict cell clamping: a tiled child rect (plus DWM shadow pad) may NEVER
+/// exceed its assigned cell bounds (`to`), eliminating cross-column bleed over
+/// adjacent windows like `Snipping Tool`.
+#[inline]
+pub fn clamp_tile_to_cell(to: Rect, pad: Rect, bounds: Rect) -> Rect {
+    let min_l = bounds.left - pad.left;
+    let max_r = bounds.right + pad.right;
+    let min_t = bounds.top - pad.top;
+    let max_b = bounds.bottom + pad.bottom;
+    Rect {
+        left: (to.left - pad.left).max(min_l),
+        top: (to.top - pad.top).max(min_t),
+        right: (to.right + pad.right).min(max_r),
+        bottom: (to.bottom + pad.bottom).min(max_b),
+    }
+}
+
 pub const WS_ANIM_DELAY_MS: f64 = 0.0;
-pub const WS_ANIM_DUR_MS: f64 = 280.0;
+pub const WS_ANIM_DUR_MS: f64 = 190.0;
 pub const TILE_ANIM_DELAY_MS: f64 = 0.0;
-pub const TILE_ANIM_DUR_MS: f64 = 200.0;
+pub const TILE_ANIM_DUR_MS: f64 = 180.0;
 
 /// Strict per-workspace close-target guard: `Win+Q` may ONLY close a visible,
 /// uncloaked window belonging to `active_ws` (never bleeding to another WS).
@@ -1448,6 +1506,22 @@ impl WmEngine {
         WM_SELF_MOVING.store(false, Ordering::Relaxed);
     }
 
+    pub fn sync_anim_config(&mut self) {
+        let a = get_config_snapshot().animations;
+        let speed = a.global_speed.clamp(0.25, 3.0);
+        self.anim.config.enabled = a.enabled;
+        self.anim.config.window_move_secs = ((a.tiling.duration_ms / 1000.0) / speed).clamp(0.05, 0.6) as f32;
+        self.anim.config.window_move_curve = BezierCurve::new(
+            a.tiling.bezier[0], a.tiling.bezier[1], a.tiling.bezier[2], a.tiling.bezier[3],
+        );
+        self.anim.config.window_fade_secs = self.anim.config.window_move_secs;
+        self.anim.config.window_fade_curve = self.anim.config.window_move_curve;
+        self.anim.config.workspace_secs = ((a.workspace.duration_ms / 1000.0) / speed).clamp(0.06, 0.6) as f32;
+        self.anim.config.workspace_curve = BezierCurve::new(
+            a.workspace.bezier[0], a.workspace.bezier[1], a.workspace.bezier[2], a.workspace.bezier[3],
+        );
+    }
+
     fn ensure_anim_id(&mut self, hi: isize, ws_idx: usize, init: Rect, now: std::time::Instant) -> WindowAnimId {
         if let Some(&id) = self.anim_ids.get(&hi) {
             if self.anim.window_visual(id).is_some() {
@@ -2171,7 +2245,15 @@ impl WmEngine {
                 }
             }
         } else if let Some(t) = &self.workspaces[active_ws].tree {
-            t.compute_rects(bounds, &self.min_sizes, &mut targets);
+            // If >= 5 windows (or unbalanced BSP split would cramp panes below min_pane),
+            // rebalance into a clean balanced grid spanning 100% of `bounds` with zero overlap.
+            let mut leaves = Vec::new();
+            t.collect_leaves(&mut leaves);
+            if leaves.len() >= 5 && !self.workspaces[active_ws].axis_locked {
+                targets = compute_balanced_grid_rects(&leaves, bounds, gap_inner());
+            } else {
+                t.compute_rects(bounds, &self.min_sizes, &mut targets);
+            }
         }
         targets.retain(|&(hi, _)| {
             !self.uipi_blocked.contains(&hi)
@@ -2326,9 +2408,13 @@ impl WmEngine {
         let m = mi.rc_monitor;
         let mw = (m.right - m.left).max(640);
         let mh = (m.bottom - m.top).max(400);
+        let acfg = get_config_snapshot().animations;
+        let speed = acfg.global_speed.clamp(0.25, 3.0);
+        let tile_curve = BezierCurve::new(acfg.tiling.bezier[0], acfg.tiling.bezier[1], acfg.tiling.bezier[2], acfg.tiling.bezier[3]);
+        let ws_curve = BezierCurve::new(acfg.workspace.bezier[0], acfg.workspace.bezier[1], acfg.workspace.bezier[2], acfg.workspace.bezier[3]);
         let (delay_ms, dur_ms, start_op) = match kind {
-            GpuThumbKind::WsSwitch => (WS_ANIM_DELAY_MS, WS_ANIM_DUR_MS, 255u8),
-            GpuThumbKind::Tile => (TILE_ANIM_DELAY_MS, TILE_ANIM_DUR_MS, 225u8),
+            GpuThumbKind::WsSwitch => (0.0, (acfg.workspace.duration_ms / speed).clamp(80.0, 420.0), 160u8),
+            GpuThumbKind::Tile => (0.0, (acfg.tiling.duration_ms / speed).clamp(80.0, 360.0), 210u8),
         };
         let now_inst = std::time::Instant::now();
         let mut created: Vec<GpuThumbItem> = Vec::with_capacity(specs.len().min(8));
@@ -2342,13 +2428,15 @@ impl WmEngine {
                 self.anim.set_window_workspace(anim_id, ws_idx);
                 match kind {
                     GpuThumbKind::WsSwitch => {
-                        // Outgoing WS windows stay fixed locally while `ws_idx` slides/fades them.
+                        // Outgoing WS windows stay fixed locally while `ws_idx` slides/fades them
+                        // crisply using config cubic-bezier curve (no lingering ghost blend).
                         self.anim.snap_window_silent(anim_id, AnimRect::from(from), 1.0);
+                        let _ = ws_curve;
                     }
                     GpuThumbKind::Tile => {
                         let dur_s = (dur_ms / 1000.0) as f32;
-                        self.anim.set_window_move_from(anim_id, AnimRect::from(from), AnimRect::from(to), dur_s, BezierCurve::HYPR_SMOOTH, now_inst);
-                        self.anim.set_window_opacity_from(anim_id, 1.0, 0.0, dur_s, BezierCurve::HYPR_SMOOTH, now_inst);
+                        self.anim.set_window_move_from(anim_id, AnimRect::from(from), AnimRect::from(to), dur_s, tile_curve, now_inst);
+                        self.anim.set_window_opacity_from(anim_id, 1.0, 0.0, dur_s, tile_curve, now_inst);
                     }
                 }
                 let dest = Rect {
@@ -2399,32 +2487,9 @@ impl WmEngine {
             let y = (to.top + (ch - fh) / 2).clamp(min_t, max_t);
             return Rect { left: x, top: y, right: x + fw, bottom: y + fh };
         }
-        let (mw, mh) = self.min_sizes.get(&hi).copied().unwrap_or((0, 0));
-        let full_mw = if mw > 0 { mw + pad.left + pad.right } else { 0 };
-        let full_mh = if mh > 0 { mh + pad.top + pad.bottom } else { 0 };
-        let mut r = Rect {
-            left: to.left - pad.left,
-            top: to.top - pad.top,
-            right: to.right + pad.right,
-            bottom: to.bottom + pad.bottom,
-        };
-        if full_mw > 0 && (r.right - r.left) < full_mw {
-            let max_r = bounds.right + pad.right;
-            let min_l = bounds.left - pad.left;
-            if r.left + full_mw > max_r {
-                r.left = (max_r - full_mw).max(min_l);
-            }
-            r.right = (r.left + full_mw).min(max_r);
-        }
-        if full_mh > 0 && (r.bottom - r.top) < full_mh {
-            let max_b = bounds.bottom + pad.bottom;
-            let min_t = bounds.top - pad.top;
-            if r.top + full_mh > max_b {
-                r.top = (max_b - full_mh).max(min_t);
-            }
-            r.bottom = (r.top + full_mh).min(max_b);
-        }
-        r
+        // Strictly clamp every tiled child to its own cell `to` (never expanding across
+        // sibling columns like `Snipping Tool` in `image_79e176.jpg`).
+        clamp_tile_to_cell(to, pad, bounds)
     }
 
     fn record_actual_min_size(&mut self, hi: isize, req: Rect) -> bool {
@@ -3331,9 +3396,9 @@ impl WmEngine {
                 self.update_border_target(cfg, false);
                 self.enforce_z_order();
                 let now_inst = std::time::Instant::now();
-                self.anim.config.enabled = cfg.enable_animations;
-                self.anim.switch_workspace(wi, Vec2::new((dir as f32).abs() * 160.0, 0.0), now_inst);
-                if !outgoing_specs.is_empty() {
+                self.sync_anim_config();
+                self.anim.switch_workspace(wi, Vec2::new((dir as f32).abs() * 72.0, 0.0), now_inst);
+                if !outgoing_specs.is_empty() && get_config_snapshot().animations.workspace.enabled {
                     self.start_gpu_thumb_anim(GpuThumbKind::WsSwitch, old_ws, &outgoing_specs);
                 }
             }
@@ -4438,6 +4503,27 @@ mod tests {
         assert_eq!(toggle_monocle_state(false, Some(100), 100), (true, 100));
         assert_eq!(toggle_monocle_state(true, Some(100), 100), (false, 100));
         assert_eq!(toggle_monocle_state(true, Some(100), 200), (true, 200));
+
+        // Cross-column overlap regression (`image_79e176.jpg`):
+        // narrow left-column terminal must stay strictly clamped inside its cell `to`.
+        let cell = Rect { left: 46, top: 410, right: 260, bottom: 760 };
+        let pad = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let clamped = clamp_tile_to_cell(cell, pad, work);
+        assert_eq!(clamped.right, 260);
+        assert!(clamped.right <= cell.right);
+
+        // 5-window balanced grid produces 2+3 non-overlapping panes spanning full work_area.
+        let five = compute_balanced_grid_rects(&[1, 2, 3, 4, 5], work, 8);
+        assert_eq!(five.len(), 5);
+        for i in 0..five.len() {
+            for j in (i + 1)..five.len() {
+                let a = five[i].1;
+                let b = five[j].1;
+                let ox = (a.right.min(b.right) - a.left.max(b.left)).max(0);
+                let oy = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0);
+                assert_eq!(ox * oy, 0, "balanced grid cells {} and {} overlapped", i, j);
+            }
+        }
         // Stripped terminals MUST NOT be misclassified as fixed-size dialogs
         assert!(!is_truly_fixed_size(0x1600_0000, true, true));
         assert!(!is_truly_fixed_size(0x1600_0000, true, false));
