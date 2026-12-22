@@ -200,6 +200,20 @@ pub fn pick_newly_connected_output(
     Some(candidates[0].0.clone())
 }
 
+/// Pure fallback picker: if active outputs exist and none is currently default
+/// (e.g. Bluetooth dropped mid-stream), prefer built-in Speakers so audio never
+/// stalls silently on a dead endpoint.
+pub fn fallback_output_when_missing(active: &[(String, String, bool)]) -> Option<String> {
+    if active.is_empty() || active.iter().any(|(_, _, is_def)| *is_def) {
+        return None;
+    }
+    active
+        .iter()
+        .find(|(_, n, _)| n.to_ascii_lowercase().contains("speaker"))
+        .or_else(|| active.first())
+        .map(|(id, _, _)| id.clone())
+}
+
 /// Pure helper: return addresses of connected classic BT audio devices whose
 /// endpoint exists in Windows as `NOTPRESENT`/`UNPLUGGED` while missing from the
 /// active playback list (so Refresh / recovery can cycle A2DP cleanly).
@@ -883,6 +897,14 @@ mod tests {
         ];
         assert_eq!(bt_connected_missing_active_endpoint(&same, &all, &bt), vec![0xE461F42C1E55u64]);
         assert!(bt_connected_missing_active_endpoint(&arrived, &all, &bt).is_empty());
+
+        // Fallback output when no endpoint is marked default
+        let no_def = vec![
+            ("hfp".to_string(), "Headset (Hands-Free)".to_string(), false),
+            ("spk".to_string(), "Speakers / Headphones (Realtek)".to_string(), false),
+        ];
+        assert_eq!(fallback_output_when_missing(&no_def), Some("spk".to_string()));
+        assert_eq!(fallback_output_when_missing(&same), None);
     }
 
     #[test]

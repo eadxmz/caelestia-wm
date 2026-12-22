@@ -52,8 +52,8 @@ use hooks::{
 use popups::{popup_dimensions, popup_dimensions_ext, render_popup_gpu, PopupKind, PopupRenderState, HOME_ITEMS};
 use audio::{
     audio_backend, bt_connected_but_not_default_from_lists, bt_connected_missing_active_endpoint,
-    list_output_devices, list_output_devices_by_state, pick_newly_connected_output,
-    set_default_output, should_emit_external_volume_ui,
+    fallback_output_when_missing, list_output_devices, list_output_devices_by_state,
+    pick_newly_connected_output, set_default_output, should_emit_external_volume_ui,
 };
 use brightness::{last_self_brightness_ms, mark_self_brightness_set, should_emit_external_brightness_ui, spawn_brightness_watcher, stop_brightness_watcher};
 use radios::{bt_forget_ex, bt_pair, bt_query_devices, bt_toggle, bt_toggle_device, forget_cancel, forget_step, format_airplane_failure, format_bt_toggle_status, reset_pending_flags, spawn_snapshot_refresh, wifi_connect_new, wifi_connect_saved, wifi_disconnect, wifi_forget, wifi_scan, wifi_toggle, BtForgetResult, ForgetKind, ForgetPendingGuard, ForgetStep, ScopedStatuses, STATUS_TTL_MS};
@@ -626,6 +626,10 @@ fn sync_output_devices(c: &mut AppCtx, allow_auto_switch: bool) -> bool {
     if allow_auto_switch {
         if let Some(new_id) = pick_newly_connected_output(&c.known_output_ids, &devs) {
             if set_default_output(&new_id) {
+                switched = true;
+            }
+        } else if let Some(fb_id) = fallback_output_when_missing(&devs) {
+            if set_default_output(&fb_id) {
                 switched = true;
             }
         }
@@ -3881,8 +3885,38 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             let d_addr = dev.addr;
                             let d_ble = dev.is_ble;
                             thread::spawn(move || {
-                                let ok = bt_toggle_device(d_addr, nxt_conn);
-                                let st = format_bt_toggle_status(&d_name, nxt_conn, ok, d_ble);
+                                // Multi-tier Bluetooth fallback backend:
+                                //   1) Direct enable-only service connect (or IOCTL disconnect)
+                                //   2) Classic audio: enable-only A2DP + native SCM service restart + retry
+                                //   3) Read-only BTHUSB event diagnosis: auto-cycle radio ONCE on Id=3 timeout,
+                                //      or surface honest auth-mismatch (Id=16) guidance.
+                                let mut ok = bt_toggle_device(d_addr, nxt_conn);
+                                let mut status_override: Option<String> = None;
+                                if !ok && nxt_conn && !d_ble {
+                                    unsafe { let _ = crate::gpu::gpu_bt_reactivate_a2dp(d_addr); }
+                                    let _ = restart_windows_service("BTAGService");
+                                    let _ = restart_windows_service("bthavctpsvc");
+                                    let _ = restart_windows_service("Audiosrv");
+                                    thread::sleep(Duration::from_millis(500));
+                                    ok = bt_toggle_device(d_addr, true);
+                                    if !ok {
+                                        let hint = radios::probe_recent_bthusb_hint(d_addr);
+                                        if hint == radios::BtEventHint::AdapterTimeout {
+                                            let _ = bt_toggle(false);
+                                            thread::sleep(Duration::from_millis(1400));
+                                            let _ = bt_toggle(true);
+                                            thread::sleep(Duration::from_millis(1800));
+                                            ok = bt_toggle_device(d_addr, true);
+                                            if !ok {
+                                                status_override = Some(radios::bt_fallback_status_message(&d_name, hint));
+                                            }
+                                        } else {
+                                            status_override = Some(radios::bt_fallback_status_message(&d_name, hint));
+                                        }
+                                    }
+                                }
+                                let st = status_override
+                                    .unwrap_or_else(|| format_bt_toggle_status(&d_name, nxt_conn, ok, d_ble));
                                 radios::post_radio_status_snapshot(st, false);
                                 if ok {
                                     thread::sleep(Duration::from_millis(700));

@@ -457,6 +457,65 @@ pub fn bt_forget(addr: u64) -> bool {
     bt_forget_ex(addr, "") == BtForgetResult::Removed
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum BtEventHint {
+    None,
+    AuthFailed,
+    AdapterTimeout,
+}
+
+/// Pure parser for recent `BTHUSB` System Event Log text (read-only fallback
+/// diagnostics invoked ONLY when a Bluetooth connect/audio operation fails).
+pub fn classify_bthusb_events(log_text: &str, addr: u64) -> BtEventHint {
+    let low = log_text.to_ascii_lowercase();
+    let mac = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        (addr >> 40) & 0xFF,
+        (addr >> 32) & 0xFF,
+        (addr >> 24) & 0xFF,
+        (addr >> 16) & 0xFF,
+        (addr >> 8) & 0xFF,
+        addr & 0xFF
+    );
+    let has_auth_fail = low.contains("mutual authentication") && (addr == 0 || low.contains(&mac));
+    if has_auth_fail {
+        return BtEventHint::AuthFailed;
+    }
+    if low.contains("command sent to the adapter has timed out") || low.contains("adapter did not respond") {
+        return BtEventHint::AdapterTimeout;
+    }
+    BtEventHint::None
+}
+
+/// Reads the last 2 minutes of `BTHUSB` events only when a connect attempt fails
+/// (zero polling, zero idle CPU, read-only).
+pub fn probe_recent_bthusb_hint(addr: u64) -> BtEventHint {
+    let Ok(out) = std::process::Command::new("wevtutil.exe")
+        .args([
+            "qe",
+            "System",
+            "/q:*[System[Provider[@Name='BTHUSB'] and TimeCreated[timediff(@SystemTime) <= 120000]]]",
+            "/c:8",
+            "/f:text",
+            "/rd:true",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return BtEventHint::None;
+    };
+    classify_bthusb_events(&String::from_utf8_lossy(&out.stdout), addr)
+}
+
+/// Pure user-facing diagnostic message for the multi-tier BT fallback backend.
+pub fn bt_fallback_status_message(name: &str, hint: BtEventHint) -> String {
+    match hint {
+        BtEventHint::AuthFailed => format!("{} auth failed — reset headset / re-pair", name),
+        BtEventHint::AdapterTimeout => format!("BT adapter timed out — retried radio for {}", name),
+        BtEventHint::None => format!("{} unreachable — check power or Settings", name),
+    }
+}
+
 /// Pure cooldown guard for BT audio self-recovery so repeated Refresh clicks
 /// cannot hammer Bluetooth/Audio services back-to-back.
 #[inline]
@@ -1054,6 +1113,14 @@ Instance ID:                BTHENUM\\{0000110b-0000-1000-8000-00805f9b34fb}\\8&1
         let ids = super::extract_pnp_ids_for_bt_addr(sample, 0xE461F42C1E55);
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().all(|s| s.to_ascii_uppercase().contains("E461F42C1E55")));
+
+        // BTHUSB fallback diagnostic classifier
+        let auth_log = "Description:\nThe mutual authentication between the local Bluetooth adapter and a device with Bluetooth adapter address (e4:61:f4:2c:1e:55) failed.\n";
+        assert_eq!(super::classify_bthusb_events(auth_log, 0xE461F42C1E55), super::BtEventHint::AuthFailed);
+        assert_eq!(super::classify_bthusb_events(auth_log, 0x112233445566), super::BtEventHint::None);
+        let to_log = "Description:\nA command sent to the adapter has timed out. The adapter did not respond.\n";
+        assert_eq!(super::classify_bthusb_events(to_log, 0xE461F42C1E55), super::BtEventHint::AdapterTimeout);
+        assert!(super::bt_fallback_status_message("JBL TUNE510BT", super::BtEventHint::AuthFailed).contains("auth failed"));
     }
 
     #[test]
