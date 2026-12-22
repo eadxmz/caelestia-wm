@@ -1157,6 +1157,9 @@ fn finish_close_popup(c: &mut AppCtx) {
     c.bt_scanning = false;
     c.wp_thumbs.clear();
     c.wp_loading = false;
+    if closing_kind == PopupKind::Run {
+        run_dialog::set_run_dialog_open(false);
+    }
     // Clean up tray context menu state
     if closing_kind == PopupKind::Tray || closing_kind == PopupKind::TrayContextMenu {
         close_tray_menu(c);
@@ -1207,7 +1210,11 @@ fn close_popup() {
 
 fn open_run_dialog() {
     let c = ctx_mut();
-    if c.popup == PopupKind::Run && !matches!(c.popup_state, PopupState::Closing(_)) { close_popup(); return; }
+    if c.popup == PopupKind::Run && !matches!(c.popup_state, PopupState::Closing(_)) {
+        close_popup();
+        run_dialog::set_run_dialog_open(false);
+        return;
+    }
     c.run_query.clear();
     c.run_cursor = 0;
     c.run_error.clear();
@@ -1355,7 +1362,7 @@ fn open_popup(kind: PopupKind, anchor_override: Option<bar_ui::RectF>) {
     let pop = POPUP_HWND.load(Ordering::Relaxed) as Hwnd;
     if !pop.is_null() {
         unsafe {
-            let needs_focus = matches!(kind, PopupKind::Search | PopupKind::Wallpapers);
+            let needs_focus = matches!(kind, PopupKind::Search | PopupKind::Wallpapers | PopupKind::Run);
             let ex = GetWindowLongW(pop, GWL_EXSTYLE) as u32;
             let new_ex = if needs_focus { ex & !WS_EX_NOACTIVATE } else { ex | WS_EX_NOACTIVATE };
             let _ = SetWindowLongW(pop, GWL_EXSTYLE, new_ex as i32);
@@ -4004,10 +4011,10 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                             Ok(msg) => { c.run_error = msg; }
                             Err(err) => { c.run_error = err; }
                         }
-                        render_popup();
                     } else {
-                        close_popup();
-                        run_dialog::set_run_dialog_open(false);
+                        // Clicking/tapping inside the Run dialog keeps it open and ensures keyboard focus!
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(hwnd);
                     }
                 }
                 PopupKind::None => {}
@@ -4169,39 +4176,85 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                     _ => {}
                 }
             }
-            // Run dialog key handling
+            // Run dialog key handling (char-safe cursor)
             if c.popup == PopupKind::Run {
+                let char_len = c.run_query.chars().count();
+                let byte_at = |s: &str, ci: usize| -> usize {
+                    s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
+                };
                 match vk {
                     0x0D => {
-                        // Enter: run the command; Ctrl+Shift+Enter for elevated runas
                         let elevated = GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0xA0) < 0;
                         let cmd = c.run_query.trim().to_string();
-                        match run_dialog::run_command(&cmd, elevated) {
-                            Ok(msg) => { c.run_error = msg; c.run_query.clear(); c.run_cursor = 0; render_popup(); }
-                            Err(err) => { c.run_error = err; render_popup(); }
+                        if !cmd.is_empty() {
+                            match run_dialog::run_command(&cmd, elevated) {
+                                Ok(msg) => { c.run_error = msg; c.run_query.clear(); c.run_cursor = 0; render_popup(); }
+                                Err(err) => { c.run_error = err; render_popup(); }
+                            }
                         }
                     }
                     0x1B => { close_popup(); run_dialog::set_run_dialog_open(false); }
-                    0x08 if !c.run_query.is_empty() => {
-                        c.run_cursor = c.run_cursor.saturating_sub(1);
-                        if c.run_cursor < c.run_query.len() {
-                            c.run_query.remove(c.run_cursor);
+                    0x08 if c.run_cursor > 0 && char_len > 0 => {
+                        let rm_ci = c.run_cursor - 1;
+                        let b = byte_at(&c.run_query, rm_ci);
+                        if b < c.run_query.len() {
+                            c.run_query.remove(b);
+                            c.run_cursor = rm_ci;
                         }
                         render_popup();
                     }
-                    0x26 if !c.run_mru.is_empty() => { // Up
-                        c.run_cursor = c.run_cursor.saturating_sub(1);
-                        if let Some(item) = c.run_mru.get(c.run_cursor) {
-                            c.run_query = item.clone();
-                            c.run_cursor = c.run_query.len();
+                    0x2E if c.run_cursor < char_len => { // Delete
+                        let b = byte_at(&c.run_query, c.run_cursor);
+                        if b < c.run_query.len() {
+                            c.run_query.remove(b);
                         }
                         render_popup();
                     }
-                    0x28 if c.run_cursor < c.run_mru.len() => { // Down
-                        c.run_cursor = c.run_cursor.saturating_add(1);
-                        if let Some(item) = c.run_mru.get(c.run_cursor) {
+                    0x25 => { // Left
+                        c.run_cursor = c.run_cursor.saturating_sub(1);
+                        render_popup();
+                    }
+                    0x27 => { // Right
+                        c.run_cursor = (c.run_cursor + 1).min(char_len);
+                        render_popup();
+                    }
+                    0x24 => { c.run_cursor = 0; render_popup(); } // Home
+                    0x23 => { c.run_cursor = char_len; render_popup(); } // End
+                    0x56 if GetAsyncKeyState(0x11) < 0 => { // Ctrl+V paste
+                        if OpenClipboard(hwnd) != 0 {
+                            let hdata = GetClipboardData(13 /* CF_UNICODETEXT */);
+                            if !hdata.is_null() {
+                                let ptr = GlobalLock(hdata) as *const u16;
+                                if !ptr.is_null() {
+                                    let mut len = 0usize;
+                                    while *ptr.add(len) != 0 && len < 512 { len += 1; }
+                                    let clip = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                                    let _ = GlobalUnlock(hdata);
+                                    for ch in clip.chars().filter(|ch| !ch.is_control()) {
+                                        let b = byte_at(&c.run_query, c.run_cursor);
+                                        c.run_query.insert(b, ch);
+                                        c.run_cursor += 1;
+                                    }
+                                    c.run_error.clear();
+                                    render_popup();
+                                }
+                            }
+                            let _ = CloseClipboard();
+                        }
+                    }
+                    0x26 if !c.run_mru.is_empty() => { // Up: cycle MRU safely
+                        let next = c.run_mru.iter().position(|x| x == &c.run_query).map(|i| i.saturating_sub(1)).unwrap_or(0);
+                        if let Some(item) = c.run_mru.get(next) {
                             c.run_query = item.clone();
-                            c.run_cursor = c.run_query.len();
+                            c.run_cursor = c.run_query.chars().count();
+                        }
+                        render_popup();
+                    }
+                    0x28 if !c.run_mru.is_empty() => { // Down: cycle MRU safely
+                        let next = c.run_mru.iter().position(|x| x == &c.run_query).map(|i| (i + 1).min(c.run_mru.len() - 1)).unwrap_or(0);
+                        if let Some(item) = c.run_mru.get(next) {
+                            c.run_query = item.clone();
+                            c.run_cursor = c.run_query.chars().count();
                         }
                         render_popup();
                     }
@@ -4222,7 +4275,8 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
             } else if c.popup == PopupKind::Run {
                 if let Some(ch) = char::from_u32(w_param as u32) {
                     if !ch.is_control() {
-                        c.run_query.insert(c.run_cursor, ch);
+                        let b = c.run_query.char_indices().nth(c.run_cursor).map(|(i, _)| i).unwrap_or(c.run_query.len());
+                        c.run_query.insert(b, ch);
                         c.run_cursor += 1;
                         c.run_error.clear();
                         render_popup();
@@ -4345,14 +4399,19 @@ fn execute_tray_menu_action(c: &mut AppCtx, action: i32) {
             c.wm.pull_tray_pid_to_active(target.hwnd as isize, &cfg, dl);
         }
         TRAY_ACT_NATIVE_MENU => {
-            close_tray_menu(c);
-            close_popup();
             unsafe {
                 let mut pid = target.pid;
                 if pid == 0 && !target.hwnd.is_null() {
                     let _ = GetWindowThreadProcessId(target.hwnd, &mut pid);
                 }
                 if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
+            }
+            // Hide both Caelestia windows synchronously BEFORE dispatching the native
+            // right-click callback so our topmost popup cannot cover or steal focus
+            // from RustyFiles's / app's TrackPopupMenu.
+            close_tray_menu(c);
+            finish_close_popup(c);
+            unsafe {
                 if !target.hwnd.is_null() { let _ = SetForegroundWindow(target.hwnd); }
             }
             activate_tray_item(&target, true);

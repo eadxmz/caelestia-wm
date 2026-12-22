@@ -1142,6 +1142,7 @@ pub fn activate_tray_item(it: &TrayItem, right_click: bool) {
             let xy = (((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF);
             let id_hi = ((it.uid as isize) & 0xFFFF) << 16;
             if right_click {
+                let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x0204);
                 let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x0205);
                 let _ = PostMessageW(it.hwnd, it.cb_msg, xy as usize, id_hi | 0x007B);
             } else {
@@ -1150,6 +1151,7 @@ pub fn activate_tray_item(it: &TrayItem, right_click: bool) {
         } else if right_click {
             let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x0204);
             let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x0205);
+            let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x007B);
         } else {
             let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x0201);
             let _ = PostMessageW(it.hwnd, it.cb_msg, it.uid as usize, 0x0202);
@@ -1893,7 +1895,99 @@ fn write_thumb_bmp_for_matugen(bgra_224x136: &[u8], out_path: &Path) -> bool {
     fs::write(out_path, bmp).is_ok()
 }
 
+static PALETTE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MATUGEN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Applies a resolved Material You palette to ALL shell + terminal config files
+/// (palette JSON, Alacritty TOML, alacritty-init.cmd, fastfetch config.jsonc).
+/// Shared by both cache-hit and fresh matugen paths so returning to a previously
+/// used wallpaper ALWAYS updates Alacritty colors cleanly.
+fn apply_palette_to_files(entry: &PaletteCacheEntry) {
+    let pal_json = format!(
+        "{{\n  \"primary\": \"{}\",\n  \"onPrimary\": \"{}\",\n  \"secondary\": \"{}\",\n  \"tertiary\": \"{}\",\n  \"muted\": \"{}\",\n  \"fg\": \"{}\"\n}}\n",
+        entry.primary, entry.on_primary, entry.secondary, entry.tertiary, entry.muted, entry.fg
+    );
+    let _ = fs::write(config_dir().join("caelestia-palette.json"), pal_json);
+
+    let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
+    if !mh.is_null() {
+        unsafe { let _ = PostMessageW(mh, WM_APP_SYNC_THEME, 0, 0); }
+    }
+
+    // Update Alacritty fast-CMD prompt colors (preserve CRLF)
+    let cmd_init = config_dir().join("alacritty-init.cmd");
+    if let Ok(txt) = fs::read_to_string(&cmd_init) {
+        let (pr, pg, pb) = hex_rgb_tuple(&entry.primary);
+        let (sr, sg, sb) = hex_rgb_tuple(&entry.secondary);
+        let new_prompt = format!(
+            "prompt $E[38;2;127;132;156m\u{256D}\u{2500} $E[38;2;{pr};{pg};{pb}m%USERNAME% $E[38;2;{sr};{sg};{sb}m$P $E[38;2;127;132;156m[$T$H$H$H$H$H$H]$_$E[38;2;127;132;156m\u{2570}\u{2500}$E[38;2;{pr};{pg};{pb}m\u{276F}$E[0m "
+        );
+        let mut lines_out = Vec::new();
+        for line in txt.lines() {
+            if line.trim_start().starts_with("prompt ") {
+                lines_out.push(new_prompt.clone());
+            } else {
+                lines_out.push(line.to_string());
+            }
+        }
+        let _ = fs::write(&cmd_init, lines_out.join("\r\n") + "\r\n");
+    }
+
+    // Update Alacritty TOML colors (live hot-reload)
+    let up = env::var("USERPROFILE").unwrap_or_default();
+    let appdata = env::var("APPDATA").unwrap_or_else(|_| format!(r"{}\AppData\Roaming", up));
+    let ala_path = PathBuf::from(&appdata).join(r"alacritty\alacritty.toml");
+    if let Ok(mut ala) = fs::read_to_string(&ala_path) {
+        ala = replace_toml_kv_in_section(&ala, "[colors.primary]", "foreground", &entry.fg);
+        ala = replace_toml_kv_in_section(&ala, "[colors.cursor]", "cursor", &entry.primary);
+        ala = replace_toml_kv_in_section(&ala, "[colors.selection]", "background", &entry.primary_container);
+        ala = replace_toml_kv_in_section(&ala, "[colors.normal]", "blue", &entry.primary);
+        ala = replace_toml_kv_in_section(&ala, "[colors.normal]", "magenta", &entry.tertiary);
+        ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "blue", &entry.primary);
+        ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "magenta", &entry.tertiary);
+        ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "cyan", &entry.secondary);
+        let _ = fs::write(&ala_path, ala);
+    }
+
+    // Update Fastfetch hex accents without disturbing structure
+    let ff_path = config_dir().join(r"fastfetch\config.jsonc");
+    if let Ok(ff_raw) = fs::read_to_string(&ff_path) {
+        let mut out_ff = String::with_capacity(ff_raw.len() + 32);
+        for line in ff_raw.lines() {
+            let mut nl = line.to_string();
+            let replace_line_hex = |s: &str, key: &str, val: &str| -> String {
+                let kpat = format!("\"{}\"", key);
+                if s.contains(&kpat) {
+                    if let Some(hi) = s.find('#') {
+                        if s.len() >= hi + 7 && s[hi + 1..hi + 7].chars().all(|c| c.is_ascii_hexdigit()) {
+                            let mut r = String::with_capacity(s.len());
+                            r.push_str(&s[..hi]);
+                            r.push_str(val);
+                            r.push_str(&s[hi + 7..]);
+                            return r;
+                        }
+                    }
+                }
+                s.to_string()
+            };
+            nl = replace_line_hex(&nl, "1", &entry.muted);
+            nl = replace_line_hex(&nl, "2", &entry.primary);
+            nl = replace_line_hex(&nl, "3", &entry.tertiary);
+            nl = replace_line_hex(&nl, "keys", &entry.primary);
+            nl = replace_line_hex(&nl, "title", &entry.tertiary);
+            nl = replace_line_hex(&nl, "separator", &entry.muted);
+            nl = replace_line_hex(&nl, "user", &entry.primary);
+            nl = replace_line_hex(&nl, "at", &entry.secondary);
+            nl = replace_line_hex(&nl, "host", &entry.tertiary);
+            out_ff.push_str(&nl);
+            out_ff.push('\n');
+        }
+        let _ = fs::write(&ff_path, out_ff);
+    }
+}
+
 pub fn sync_theme_for_path(hint: Option<PathBuf>) {
+    let my_gen = PALETTE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     thread::spawn(move || {
         let Some(wp_path) = resolve_wallpaper_path(hint) else { return; };
         let Ok(metadata) = fs::metadata(&wp_path) else { return; };
@@ -1902,23 +1996,19 @@ pub fn sync_theme_for_path(hint: Option<PathBuf>) {
             metadata.len(),
             metadata.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
         );
-        // Check cache first
+        // Check cache first — ALWAYS apply to Alacritty/CMD/Fastfetch too, not just palette JSON!
         if let Some(cached) = palette_cache_get(&key) {
-            let _ = fs::write(config_dir().join("caelestia-palette.json"), format!(
-                "{{\n  \"primary\": \"{}\",\n  \"onPrimary\": \"{}\",\n  \"secondary\": \"{}\",\n  \"tertiary\": \"{}\",\n  \"muted\": \"{}\",\n  \"fg\": \"{}\"\n}}\n",
-                cached.primary, cached.on_primary, cached.secondary, cached.tertiary, cached.muted, cached.fg
-            ));
-            let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
-            if !mh.is_null() {
-                unsafe { let _ = PostMessageW(mh, WM_APP_SYNC_THEME, 0, 0); }
+            if PALETTE_GEN.load(Ordering::Acquire) == my_gen {
+                apply_palette_to_files(&cached);
             }
             return;
         }
         let up = env::var("USERPROFILE").unwrap_or_default();
         let cargo_matugen = PathBuf::from(&up).join(r".cargo\bin\matugen.exe");
         let matugen = if cargo_matugen.exists() { cargo_matugen } else { PathBuf::from("matugen.exe") };
-        // Sample palette from a tiny 224x136 BMP thumbnail instead of parsing a full 4K image.
-        let tmp_bmp = env::temp_dir().join(format!("caelestia_matugen_{}.bmp", std::process::id()));
+        // Sample palette from a tiny 224x136 BMP thumbnail with a unique temp filename per invocation.
+        let seq = MATUGEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_bmp = env::temp_dir().join(format!("caelestia_matugen_{}_{}.bmp", std::process::id(), seq));
         let cache_bgra = wall_cache_dir().join(format!("{}_224.bgra", wall_cache_key(&wp_path)));
         let thumb_bytes = fs::read(&cache_bgra)
             .ok()
@@ -1945,101 +2035,20 @@ pub fn sync_theme_for_path(hint: Option<PathBuf>) {
         if !out.status.success() { return; }
         let raw = String::from_utf8_lossy(&out.stdout);
 
-        let primary = extract_matugen_hex(&raw, "primary", "#cba6f7");
-        let on_primary = extract_matugen_hex(&raw, "on_primary", "#181825");
-        let primary_cont = extract_matugen_hex(&raw, "primary_container", "#334479");
-        let secondary = extract_matugen_hex(&raw, "secondary", "#b4befe");
-        let tertiary = extract_matugen_hex(&raw, "tertiary", "#f5c2e7");
-        let muted = extract_matugen_hex(&raw, "outline_variant", "#45475a");
-        let fg = extract_matugen_hex(&raw, "on_surface", "#cdd6f4");
-
-        let pal_json = format!(
-            "{{\n  \"primary\": \"{}\",\n  \"onPrimary\": \"{}\",\n  \"secondary\": \"{}\",\n  \"tertiary\": \"{}\",\n  \"muted\": \"{}\",\n  \"fg\": \"{}\"\n}}\n",
-            primary, on_primary, secondary, tertiary, muted, fg
-        );
-        let _ = fs::write(config_dir().join("caelestia-palette.json"), pal_json);
-
-        // Immediately notify Caelestia UI + WM border to redraw with the new Material You palette
-        let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
-        if !mh.is_null() {
-            unsafe { let _ = PostMessageW(mh, WM_APP_SYNC_THEME, 0, 0); }
-        }
-
-        // Update Alacritty fast-CMD prompt colors (preserve CRLF)
-        let cmd_init = config_dir().join("alacritty-init.cmd");
-        if let Ok(txt) = fs::read_to_string(&cmd_init) {
-            let (pr, pg, pb) = hex_rgb_tuple(&primary);
-            let (sr, sg, sb) = hex_rgb_tuple(&secondary);
-            let new_prompt = format!(
-                "prompt $E[38;2;127;132;156m\u{256D}\u{2500} $E[38;2;{pr};{pg};{pb}m%USERNAME% $E[38;2;{sr};{sg};{sb}m$P $E[38;2;127;132;156m[$T$H$H$H$H$H$H]$_$E[38;2;127;132;156m\u{2570}\u{2500}$E[38;2;{pr};{pg};{pb}m\u{276F}$E[0m "
-            );
-            let mut lines_out = Vec::new();
-            for line in txt.lines() {
-                if line.trim_start().starts_with("prompt ") {
-                    lines_out.push(new_prompt.clone());
-                } else {
-                    lines_out.push(line.to_string());
-                }
-            }
-            let _ = fs::write(&cmd_init, lines_out.join("\r\n") + "\r\n");
-        }
-
-        // Update Alacritty TOML colors (live hot-reload)
-        let appdata = env::var("APPDATA").unwrap_or_else(|_| format!(r"{}\AppData\Roaming", up));
-        let ala_path = PathBuf::from(&appdata).join(r"alacritty\alacritty.toml");
-        if let Ok(mut ala) = fs::read_to_string(&ala_path) {
-            ala = replace_toml_kv_in_section(&ala, "[colors.primary]", "foreground", &fg);
-            ala = replace_toml_kv_in_section(&ala, "[colors.cursor]", "cursor", &primary);
-            ala = replace_toml_kv_in_section(&ala, "[colors.selection]", "background", &primary_cont);
-            ala = replace_toml_kv_in_section(&ala, "[colors.normal]", "blue", &primary);
-            ala = replace_toml_kv_in_section(&ala, "[colors.normal]", "magenta", &tertiary);
-            ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "blue", &primary);
-            ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "magenta", &tertiary);
-            ala = replace_toml_kv_in_section(&ala, "[colors.bright]", "cyan", &secondary);
-            let _ = fs::write(&ala_path, ala);
-        }
-
-        // Update Fastfetch hex accents without disturbing structure
-        let ff_path = config_dir().join(r"fastfetch\config.jsonc");
-        if let Ok(ff_raw) = fs::read_to_string(&ff_path) {
-            let mut out_ff = String::with_capacity(ff_raw.len() + 32);
-            for line in ff_raw.lines() {
-                let mut nl = line.to_string();
-                let replace_line_hex = |s: &str, key: &str, val: &str| -> String {
-                    let kpat = format!("\"{}\"", key);
-                    if s.contains(&kpat) {
-                        if let Some(hi) = s.find('#') {
-                            if s.len() >= hi + 7 && s[hi + 1..hi + 7].chars().all(|c| c.is_ascii_hexdigit()) {
-                                let mut r = String::with_capacity(s.len());
-                                r.push_str(&s[..hi]);
-                                r.push_str(val);
-                                r.push_str(&s[hi + 7..]);
-                                return r;
-                            }
-                        }
-                    }
-                    s.to_string()
-                };
-                nl = replace_line_hex(&nl, "1", &muted);
-                nl = replace_line_hex(&nl, "2", &primary);
-                nl = replace_line_hex(&nl, "3", &tertiary);
-                nl = replace_line_hex(&nl, "keys", &primary);
-                nl = replace_line_hex(&nl, "title", &tertiary);
-                nl = replace_line_hex(&nl, "separator", &muted);
-                nl = replace_line_hex(&nl, "user", &primary);
-                nl = replace_line_hex(&nl, "at", &secondary);
-                nl = replace_line_hex(&nl, "host", &tertiary);
-                out_ff.push_str(&nl);
-                out_ff.push('\n');
-            }
-            let _ = fs::write(&ff_path, out_ff);
-        }
-
-        // Cache the computed palette keyed by (path, size, mtime)
         let entry = PaletteCacheEntry {
-            primary, on_primary, primary_container: primary_cont, secondary, tertiary, muted, fg,
+            primary: extract_matugen_hex(&raw, "primary", "#cba6f7"),
+            on_primary: extract_matugen_hex(&raw, "on_primary", "#181825"),
+            primary_container: extract_matugen_hex(&raw, "primary_container", "#334479"),
+            secondary: extract_matugen_hex(&raw, "secondary", "#b4befe"),
+            tertiary: extract_matugen_hex(&raw, "tertiary", "#f5c2e7"),
+            muted: extract_matugen_hex(&raw, "outline_variant", "#45475a"),
+            fg: extract_matugen_hex(&raw, "on_surface", "#cdd6f4"),
         };
-        palette_cache_put(key, entry);
+        palette_cache_put(key, entry.clone());
+        // Drop stale matugen finishes if a newer wallpaper pick superseded us.
+        if PALETTE_GEN.load(Ordering::Acquire) == my_gen {
+            apply_palette_to_files(&entry);
+        }
     });
 }
 
