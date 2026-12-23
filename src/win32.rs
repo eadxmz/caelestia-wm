@@ -230,6 +230,10 @@ pub const WM_APP_VOLUME_CHANGED: u32 = 0x8042;
 pub const WM_APP_REHOOK: u32 = 0x8043;
 pub const WM_APP_RESET_MODIFIERS: u32 = 0x8044;
 pub const WM_APP_BRIGHTNESS_CHANGED: u32 = 0x8045;
+pub const WM_APP_HEALTH_READY: u32 = 0x8046;
+pub const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+pub const WTS_SESSION_UNLOCK: usize = 0x8;
+pub const PBT_APMRESUMESUSPEND: usize = 0x7;
 pub const PM_REMOVE: u32 = 0x0001;
 
 // WinEvents
@@ -706,6 +710,19 @@ pub fn restart_windows_service(name: &str) -> bool {
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
         started
+    }
+}
+
+/// Registers a window for `WM_WTSSESSION_CHANGE` (unlock/lock notifications)
+/// by dynamically loading `wtsapi32.dll`.
+pub fn register_session_notify(hwnd: Hwnd) {
+    unsafe {
+        let hm = LoadLibraryW(wide("wtsapi32.dll").as_ptr());
+        if hm.is_null() { return; }
+        let pf = GetProcAddress(hm, b"WTSRegisterSessionNotification\0".as_ptr());
+        if pf.is_null() { return; }
+        let f: unsafe extern "system" fn(Hwnd, u32) -> Bool = std::mem::transmute(pf);
+        let _ = f(hwnd, 0 /* NOTIFY_FOR_THIS_SESSION */);
     }
 }
 

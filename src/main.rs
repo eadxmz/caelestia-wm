@@ -6,6 +6,7 @@ mod bar_ui;
 mod config;
 mod dock_ui;
 mod gpu;
+mod health;
 mod hooks;
 mod popups;
 mod radios;
@@ -80,6 +81,8 @@ const TIMER_POST_SPAWN_DRIFT: usize = 25;
 const TIMER_AUDIO_REBIND: usize = 26;
 const TIMER_HOOK_WATCHDOG: usize = 27;
 const TIMER_OSD_SUPPRESS: usize = 28;
+const TIMER_HEALTH_POLL: usize = 29;
+const TIMER_HEALTH_DEBOUNCE: usize = 30;
 
 const TIMER_OUTSIDE_CLICK: usize = 12;
 
@@ -376,6 +379,7 @@ struct AppCtx {
     mic_muted: bool,
     cc_tab: u8, // 0=Quick toggles, 1=Audio output picker
     output_devices: Vec<(String, String, bool)>, // (id, friendly_name, is_default) for cc_tab 1
+    health: health::HealthSnapshot,
     known_output_ids: HashSet<String>,
     bt_mismatch: bool,
     airplane_pending: bool,
@@ -666,7 +670,7 @@ fn trigger_bt_audio_repair_if_stuck(c: &AppCtx) {
     let bt_conn: Vec<(String, u64, bool)> = c
         .bt_devs
         .iter()
-        .filter(|d| d.connected)
+        .filter(|d| d.connected && !health::is_bt_auth_failed(d.addr))
         .map(|d| (d.name.clone(), d.addr, d.is_ble))
         .collect();
     if bt_conn.is_empty() {
@@ -1155,6 +1159,8 @@ fn render_popup() {
     if c.popup == PopupKind::None { return; }
     let (pw, ph) = if c.popup == PopupKind::ControlCenter && c.cc_tab == 1 {
         (390, popups::output_picker_height(c.output_devices.len(), c.bt_mismatch))
+    } else if c.popup == PopupKind::ControlCenter && c.cc_tab == 2 {
+        (390, popups::health_panel_height(c.health.active_fault_count()))
     } else {
         popup_dimensions_ext(
             c.popup,
@@ -1245,6 +1251,7 @@ fn render_popup() {
             bt_connected_cnt: c.bt_devs.iter().filter(|d| d.connected).count(),
             bt_mismatch: c.bt_mismatch,
             output_devices: &c.output_devices,
+            health: &c.health,
             icons: &mut c.icons,
         },
     );
@@ -2364,6 +2371,12 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
             schedule_clock_timer(hwnd);
             schedule_watchdog_timer(hwnd);
             let _ = SetTimer(hwnd, TIMER_METRICS, full.stats.poll_ms.clamp(1000, 15000), null_mut());
+            if full.self_heal.enabled {
+                let ms = full.self_heal.poll_interval_secs.max(15) * 1000;
+                let _ = SetTimer(hwnd, TIMER_HEALTH_POLL, ms, null_mut());
+            } else {
+                let _ = KillTimer(hwnd, TIMER_HEALTH_POLL);
+            }
             apply_work_area(&c.cfg);
             let cfg = c.cfg.clone();
             let dl = dock_reserve_left(c);
@@ -2377,6 +2390,24 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
         WM_APP_RESET_MODIFIERS => {
             recover_mouse_input();
             reset_modifier_state();
+            let _ = SetTimer(hwnd, TIMER_HEALTH_DEBOUNCE, 2500, null_mut());
+            0
+        }
+        WM_APP_HEALTH_READY => {
+            if l_param != 0 {
+                let snap = Box::from_raw(l_param as *mut health::HealthSnapshot);
+                let notify_msg = snap.newly_detected_summary.clone();
+                c.health = *snap;
+                if let Some(msg) = notify_msg {
+                    let hcfg = config::get_config_snapshot().self_heal;
+                    if hcfg.notify_on_detect {
+                        c.statuses.set_airplane(msg, "", qpc_now_ms(), 5000.0);
+                    }
+                }
+                if c.popup == PopupKind::ControlCenter {
+                    render_popup();
+                }
+            }
             0
         }
         WM_APP_REHOOK => {
@@ -2895,11 +2926,21 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 // Refresh BT/Wi-Fi bar badge immediately on device arrival/dropout
                 // instead of waiting up to 30s for TIMER_NET_SLOW.
                 spawn_snapshot_refresh(false);
+                let _ = SetTimer(hwnd, TIMER_HEALTH_DEBOUNCE, 2500, null_mut());
+            }
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            if w_param == WTS_SESSION_UNLOCK {
+                recover_mouse_input();
+                reset_modifier_state();
+                request_rehook();
+                let _ = SetTimer(hwnd, TIMER_HEALTH_DEBOUNCE, 2500, null_mut());
             }
             0
         }
         WM_POWERBROADCAST => {
-            if w_param == PBT_APMRESUMEAUTOMATIC as usize {
+            if w_param == PBT_APMRESUMEAUTOMATIC as usize || w_param == PBT_APMRESUMESUSPEND {
                 // Wake from sleep: recover cursor/capture, reset hotkeys/modifiers,
                 // rescan PnP HID devices, clear stale radio pending flags, refresh SMTC & audio.
                 recover_mouse_input();
@@ -2912,6 +2953,7 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 c.vol_pct = vp;
                 c.vol_muted = vm;
                 spawn_snapshot_refresh(false);
+                let _ = SetTimer(hwnd, TIMER_HEALTH_DEBOUNCE, 3000, null_mut());
                 render_bar();
                 if matches!(c.popup, PopupKind::Media | PopupKind::ControlCenter) {
                     render_popup();
@@ -3066,6 +3108,15 @@ unsafe extern "system" fn main_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l
                 }
                 TIMER_HOOK_WATCHDOG => {
                     request_rehook_if_idle();
+                }
+                TIMER_HEALTH_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_HEALTH_DEBOUNCE);
+                    let hcfg = config::get_config_snapshot().self_heal;
+                    health::schedule_health_scan_debounced(hcfg, false, 0);
+                }
+                TIMER_HEALTH_POLL => {
+                    let hcfg = config::get_config_snapshot().self_heal;
+                    health::schedule_health_scan_debounced(hcfg, false, 0);
                 }
                 TIMER_NET_SLOW => {
                     apply_work_area(&c.cfg);
@@ -3266,6 +3317,8 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
     let fx = mx as f32; let fy = my as f32;
     let (pw, ph) = if c.popup == PopupKind::ControlCenter && c.cc_tab == 1 {
         (390, popups::output_picker_height(c.output_devices.len(), c.bt_mismatch))
+    } else if c.popup == PopupKind::ControlCenter && c.cc_tab == 2 {
+        (390, popups::health_panel_height(c.health.active_fault_count()))
     } else {
         popup_dimensions_ext(
             c.popup,
@@ -3416,7 +3469,21 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
         PopupKind::ControlCenter => {
             let epw = ((pw - 48) as f32) / 4.0;
             let qtw = ((pw - 44) as f32) / 4.0;
-            if c.cc_tab == 1 {
+            if c.cc_tab == 2 {
+                let (back_r, _title_r, ref_r) = popups::output_picker_header_rects(pw);
+                if fy >= back_r.1 && fy <= back_r.1 + back_r.3 && fx >= back_r.0 && fx <= back_r.0 + back_r.2 { return 149; }
+                if fy >= ref_r.1 && fy <= ref_r.1 + ref_r.3 && fx >= ref_r.0 - 8.0 && fx <= ref_r.0 + ref_r.2 { return 160; }
+                let vis_cnt = c.health.active_fault_count().min(3);
+                for vis_i in 0..vis_cnt {
+                    let ry = 304.0 + (vis_i as f32) * 30.0;
+                    if fy >= ry + 3.0 && fy <= ry + 23.0 {
+                        if fx >= (pw - 170) as f32 && fx <= (pw - 78) as f32 { return 170 + vis_i as i32; }
+                        if fx >= (pw - 72) as f32 && fx <= (pw - 20) as f32 { return 180 + vis_i as i32; }
+                    }
+                }
+                let by = (ph - 36) as f32;
+                if fy >= by && fy <= by + 26.0 && fx >= 16.0 && fx <= 146.0 { return 161; }
+            } else if c.cc_tab == 1 {
                 // Output Device Picker: <- Back (149), Refresh (148), device rows (150+).
                 let (back_r, _title_r, ref_r) = popups::output_picker_header_rects(pw);
                 if fy >= back_r.1 && fy <= back_r.1 + back_r.3 && fx >= back_r.0 && fx <= back_r.0 + back_r.2 { return 149; }
@@ -3427,6 +3494,8 @@ fn compute_popup_hover(c: &AppCtx, mx: i32, my: i32) -> i32 {
                     if fx >= 16.0 && fx <= (pw - 16) as f32 && fy >= ry && fy <= ry + 34.0 { return 150 + di as i32; }
                 }
             } else {
+                // System Health header button (hover id 130).
+                if fx >= (pw - 110) as f32 && fx <= (pw - 16) as f32 && fy >= 11.0 && fy <= 33.0 { return 130; }
                 // Bar position pills (top row; hover ids 110-113).
                 if fy >= 58.0 && fy <= 86.0 {
                     for ei in 0..4 { let ex = 16.0 + (ei as f32) * (epw + 4.0); if fx >= ex && fx <= ex + epw { return 110 + ei; } }
@@ -4068,6 +4137,63 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, 
                         }
                         // Picker <- Back header.
                         149 => { c.cc_tab = 0; render_popup(); }
+                        // System Health tab trigger.
+                        130 => {
+                            c.cc_tab = 2;
+                            let hcfg = config::get_config_snapshot().self_heal;
+                            health::schedule_health_scan_debounced(hcfg, true, 0);
+                            render_popup();
+                        }
+                        // System Health: Scan Now.
+                        160 => {
+                            let hcfg = config::get_config_snapshot().self_heal;
+                            health::schedule_health_scan_debounced(hcfg, true, 0);
+                            render_popup();
+                        }
+                        // System Health: Reset Hotkeys.
+                        161 => {
+                            execute_home_action(14);
+                            let hcfg = config::get_config_snapshot().self_heal;
+                            health::schedule_health_scan_debounced(hcfg, true, 0);
+                            render_popup();
+                        }
+                        // System Health: Repair (Admin) / Fix action button.
+                        ri @ 170..=172 => {
+                            let vis_i = (ri - 170) as usize;
+                            let target = c.health.issues.iter()
+                                .filter(|i| !i.dismissed && i.severity.is_active_fault())
+                                .nth(vis_i)
+                                .map(|i| i.action.clone());
+                            if let Some(act) = target {
+                                match act {
+                                    health::RepairAction::Device { .. } | health::RepairAction::ServiceBundle { .. } => {
+                                        let _ = health::launch_elevated_repair(&act);
+                                    }
+                                    health::RepairAction::ResetHooks => execute_home_action(14),
+                                    health::RepairAction::RestartCtfmon | health::RepairAction::BtReconnect { .. } => {
+                                        let hcfg = config::get_config_snapshot().self_heal;
+                                        health::schedule_health_scan_debounced(hcfg, true, 0);
+                                    }
+                                    health::RepairAction::None => {}
+                                }
+                            }
+                            render_popup();
+                        }
+                        // System Health: Dismiss issue.
+                        di @ 180..=182 => {
+                            let vis_i = (di - 180) as usize;
+                            if let Some(key) = c.health.issues.iter()
+                                .filter(|i| !i.dismissed && i.severity.is_active_fault())
+                                .nth(vis_i)
+                                .map(|i| i.key.clone())
+                            {
+                                health::dismiss_issue(&key);
+                                if let Some(it) = c.health.issues.iter_mut().find(|i| i.key == key) {
+                                    it.dismissed = true;
+                                }
+                            }
+                            render_popup();
+                        }
                         // Picker device rows -> 1-click default-output switch (manual choice respected).
                         d @ 150..=199 => {
                             let idx = (d - 150) as usize;
@@ -4898,6 +5024,12 @@ fn reg_class(inst: Hinstance, name: &str, proc_fn: unsafe extern "system" fn(Hwn
 }
 
 fn main() {
+    // Tier 2 one-shot elevated repair / read-only audit CLI mode bypasses the
+    // single-instance mutex and exits immediately without starting the WM UI.
+    if let Some(code) = health::run_cli_repair_if_requested() {
+        std::process::exit(code);
+    }
+
     // Panic hook: always drop the keep-awake execution state and restore the
     // gamma baseline (if Eye Care is active) before the abort. The previous hook
     // is captured *before* set_hook and invoked last; Eye Care state is read
@@ -5056,6 +5188,7 @@ fn main() {
             mic_muted: false,
             cc_tab: 0,
             output_devices: init_outputs,
+            health: health::HealthSnapshot::default(),
             known_output_ids: init_output_ids,
             bt_mismatch: false,
             airplane_pending: false,
@@ -5108,6 +5241,7 @@ fn main() {
         let mh = MAIN_HWND.load(Ordering::Relaxed) as Hwnd;
         if !mh.is_null() {
             let _ = RegisterHotKey(mh, 1, 0x0001 | 0x0004, 0x52); // MOD_ALT | MOD_WIN, 'R'
+            register_session_notify(mh);
         }
         let ev_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let ev_cloak_hook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, null_mut(), win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -5147,6 +5281,12 @@ fn main() {
         let _ = SetTimer(h_main, TIMER_NET_SLOW, 30000, null_mut());
         let _ = SetTimer(h_main, TIMER_HIDE_TRAY, 1500, null_mut());
         let _ = SetTimer(h_main, TIMER_STARTUP_DEFER, 1800, null_mut());
+        if full_init.self_heal.enabled {
+            let ms = full_init.self_heal.poll_interval_secs.max(15) * 1000;
+            let _ = SetTimer(h_main, TIMER_HEALTH_POLL, ms, null_mut());
+            // Debounced initial read-only baseline check after startup settles.
+            let _ = SetTimer(h_main, TIMER_HEALTH_DEBOUNCE, 4000, null_mut());
+        }
         if full_init.weather.enabled {
             weather::maybe_refresh_weather(&full_init.weather);
         }

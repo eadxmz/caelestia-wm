@@ -112,7 +112,14 @@ pub struct PopupRenderState<'a> {
     pub bt_connected_cnt: usize,
     pub bt_mismatch: bool,
     pub output_devices: &'a [(String, String, bool)], // (id, friendly_name, is_default)
+    pub health: &'a crate::health::HealthSnapshot,
     pub icons: &'a mut IconCache,
+}
+
+/// Tight height for Control Center `System Health` tab (`cc_tab == 2`).
+pub fn health_panel_height(visible_issues: usize) -> i32 {
+    let extra = if visible_issues > 0 { 22 + visible_issues.min(3) as i32 * 30 } else { 0 };
+    (52 + 5 * 46 + extra + 46).clamp(320, 480)
 }
 
 /// Pure layout helper for Output Picker header (`cc_tab == 1`) returning
@@ -707,9 +714,18 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
         }
         PopupKind::ControlCenter => {
-            // Header: Control Center title (tab 0 only — tab 1 renders its own Back + Output Device header).
+            // Header: Control Center title + subtle System Health button (tab 0 only).
             if st.cc_tab == 0 {
-                draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 220.0, 22.0, "Control Center");
+                draw_text(13.5, true, Align::Left, accent, 16.0, 12.0, 180.0, 22.0, "Control Center");
+                let h_has = st.health.has_active_fault();
+                let h_hov = st.hover == 130;
+                fill_round((pw - 110) as f32, 11.0, 94.0, 22.0, 7.0, if h_hov { accent_soft } else if h_has { 0x2AF9_E2AF } else { 0x18FF_FFFF });
+                if h_has {
+                    fill_circle((pw - 99) as f32, 22.0, 3.5, 0xFFF9_E2AF);
+                } else {
+                    fill_circle((pw - 99) as f32, 22.0, 3.5, 0xFFA6_E3A1);
+                }
+                draw_text(9.8, h_hov || h_has, Align::Left, if h_has { 0xFFF9_E2AF } else if h_hov { accent } else { fg }, (pw - 91) as f32, 11.0, 72.0, 22.0, "Health");
             }
 
             // T / B / L / R segmented pill (bar position) — hidden in the output picker tab
@@ -768,11 +784,85 @@ pub fn render_popup_gpu(surf: &GpuSurface, st: PopupRenderState<'_>) {
             }
             }
 
-            // Volume slider (cc_tab 0) / Output Device Picker (cc_tab 1)
+            // Volume slider (cc_tab 0) / Output Device Picker (cc_tab 1) / System Health (cc_tab 2)
             let sw = (pw - 32) as f32;
             let pwf = pw as f32;
             let lay = cc_tab0_layout();
-            if st.cc_tab == 1 {
+            if st.cc_tab == 2 {
+                let (back_r, title_r, ref_r) = output_picker_header_rects(pw);
+                let back_hov = st.hover == 149;
+                fill_round(back_r.0, back_r.1, back_r.2, back_r.3, 8.0, if back_hov { accent } else { 0x18FF_FFFF });
+                draw_icon(11.0, Align::Center, if back_hov { accent_on } else { fg }, back_r.0 + 4.0, back_r.1, 16.0, back_r.3, "\u{E72B}");
+                draw_text(10.5, true, Align::Left, if back_hov { accent_on } else { fg }, back_r.0 + 22.0, back_r.1, back_r.2 - 26.0, back_r.3, "Back");
+                draw_text(13.0, true, Align::Left, accent, title_r.0, title_r.1, title_r.2, title_r.3, "System Health");
+                let scan_hov = st.hover == 160;
+                fill_round(ref_r.0 - 8.0, ref_r.1, ref_r.2 + 8.0, ref_r.3, 8.0, if scan_hov { accent_soft } else { 0x18FF_FFFF });
+                draw_text(9.8, scan_hov, Align::Center, if scan_hov { accent } else { fg }, ref_r.0 - 8.0, ref_r.1, ref_r.2 + 8.0, ref_r.3, "Scan Now");
+
+                for (si, sub) in st.health.subsystems.iter().enumerate() {
+                    let ry = 48.0 + (si as f32) * 46.0;
+                    let dot_col = match sub.severity {
+                        crate::health::FaultSeverity::Ok => 0xFFA6_E3A1,
+                        crate::health::FaultSeverity::Recovered => 0xFF89_B4FA,
+                        crate::health::FaultSeverity::Warning => 0xFFF9_E2AF,
+                        crate::health::FaultSeverity::NeedsElevation => 0xFFFAB387,
+                        crate::health::FaultSeverity::UserActionRequired => 0xFFF3_8BA8,
+                        crate::health::FaultSeverity::Critical => 0xFFF3_8BA8,
+                    };
+                    fill_round(16.0, ry, (pw - 32) as f32, 40.0, 9.0, 0x14FF_FFFF);
+                    fill_circle(28.0, ry + 20.0, 4.0, dot_col);
+                    draw_text(10.8, true, Align::Left, fg, 40.0, ry + 4.0, (pw - 132) as f32, 16.0, sub.title);
+                    if !sub.last_recovery_ts.is_empty() {
+                        draw_text(9.0, false, Align::Right, 0xFF8C_92AA, (pw - 110) as f32, ry + 4.0, 86.0, 16.0, &format!("Fixed {}", sub.last_recovery_ts));
+                    } else if !sub.last_error_code.is_empty() {
+                        draw_text(9.0, true, Align::Right, dot_col, (pw - 110) as f32, ry + 4.0, 86.0, 16.0, &sub.last_error_code);
+                    }
+                    draw_text(9.6, false, Align::Left, 0xFFA6_ADC8, 40.0, ry + 21.0, (pw - 64) as f32, 15.0, &sub.status_text);
+                }
+
+                let active_issues: Vec<(usize, &crate::health::HealthIssue)> = st
+                    .health
+                    .issues
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| !i.dismissed && i.severity.is_active_fault())
+                    .take(3)
+                    .collect();
+                let mut fy = 284.0f32;
+                if !active_issues.is_empty() {
+                    draw_text(9.8, true, Align::Left, 0xFFF9_E2AF, 16.0, fy, (pw - 32) as f32, 16.0, "Actionable Issues");
+                    fy += 20.0;
+                    for (vis_i, (_raw_i, iss)) in active_issues.iter().enumerate() {
+                        let ry = fy + (vis_i as f32) * 30.0;
+                        fill_round(16.0, ry, (pw - 32) as f32, 26.0, 7.0, 0x22F9_E2AF);
+                        let has_btn = !matches!(iss.action, crate::health::RepairAction::None);
+                        let txt_w = if has_btn { (pw - 200) as f32 } else { (pw - 108) as f32 };
+                        draw_text(9.5, false, Align::Left, fg, 24.0, ry, txt_w, 26.0, &iss.summary);
+                        if has_btn {
+                            let lbl = match iss.action {
+                                crate::health::RepairAction::Device { .. } | crate::health::RepairAction::ServiceBundle { .. } => "Repair (Admin)",
+                                _ => "Fix",
+                            };
+                            let rhov = st.hover == (170 + vis_i as i32);
+                            fill_round((pw - 170) as f32, ry + 3.0, 92.0, 20.0, 5.0, if rhov { accent } else { accent_soft });
+                            draw_text(9.0, true, Align::Center, if rhov { accent_on } else { accent }, (pw - 170) as f32, ry + 3.0, 92.0, 20.0, lbl);
+                        }
+                        let dhov = st.hover == (180 + vis_i as i32);
+                        fill_round((pw - 72) as f32, ry + 3.0, 52.0, 20.0, 5.0, if dhov { 0x35FF_FFFF } else { 0x18FF_FFFF });
+                        draw_text(9.0, dhov, Align::Center, 0xFFA6_ADC8, (pw - 72) as f32, ry + 3.0, 52.0, 20.0, "Dismiss");
+                    }
+                }
+                let by = (ph - 36) as f32;
+                let r_hov = st.hover == 161;
+                fill_round(16.0, by, 130.0, 26.0, 7.0, if r_hov { accent } else { 0x18FF_FFFF });
+                draw_text(9.8, r_hov, Align::Center, if r_hov { accent_on } else { fg }, 16.0, by, 130.0, 26.0, "Reset Hotkeys");
+                let scan_lbl = if st.health.last_scan_ms > 0.0 {
+                    format!("Scan: {:.0}ms", st.health.last_scan_ms)
+                } else {
+                    "Ready".to_string()
+                };
+                draw_text(9.5, false, Align::Right, 0xFF8C_92AA, 160.0, by, (pw - 176) as f32, 26.0, &scan_lbl);
+            } else if st.cc_tab == 1 {
                 // Non-overlapping <- Back button, Output Device title, and Refresh button.
                 let (back_r, title_r, ref_r) = output_picker_header_rects(pw);
                 let back_hov = st.hover == 149;

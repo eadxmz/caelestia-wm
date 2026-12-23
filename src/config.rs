@@ -537,6 +537,41 @@ impl Default for HardwareKeysConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SelfHealConfig {
+    pub enabled: bool,
+    pub auto_tier1: bool,
+    pub poll_interval_secs: u32,
+    pub event_log_watch: bool,
+    pub recover_keyboard: bool,
+    pub recover_touchpad: bool,
+    pub recover_text_input: bool,
+    pub recover_audio_bt: bool,
+    pub recover_wifi: bool,
+    pub max_attempts_per_hour: u32,
+    pub cooldown_secs: u32,
+    pub notify_on_detect: bool,
+}
+
+impl Default for SelfHealConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_tier1: true,
+            poll_interval_secs: 45,
+            event_log_watch: true,
+            recover_keyboard: true,
+            recover_touchpad: true,
+            recover_text_input: true,
+            recover_audio_bt: true,
+            recover_wifi: false,
+            max_attempts_per_hour: 2,
+            cooldown_secs: 300,
+            notify_on_detect: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CaelestiaConfig {
     pub general: GeneralConfig,
@@ -550,6 +585,7 @@ pub struct CaelestiaConfig {
     pub control_center: ControlCenterConfig,
     pub theme: ThemeConfig,
     pub hotkeys: HotkeysConfig,
+    pub self_heal: SelfHealConfig,
     pub border: BorderConfig,
     pub terminal: TerminalConfig,
     pub hardware_keys: HardwareKeysConfig,
@@ -583,6 +619,7 @@ impl Default for CaelestiaConfig {
             control_center: ControlCenterConfig::default(),
             theme: ThemeConfig::default(),
             hotkeys: HotkeysConfig::default(),
+            self_heal: SelfHealConfig::default(),
             border: BorderConfig::default(),
             terminal: TerminalConfig::default(),
             hardware_keys: hw,
@@ -1250,6 +1287,21 @@ pub fn parse_yaml_config(raw: &str) -> CaelestiaConfig {
                 "auto_rehook_ms" => cfg.hotkeys.auto_rehook_ms = (parse_i32(&val, 15000).clamp(0, 120000)) as u32,
                 _ => {}
             },
+            "self_heal" => match key.as_str() {
+                "enabled" => cfg.self_heal.enabled = parse_bool(&val, true),
+                "auto_tier1" => cfg.self_heal.auto_tier1 = parse_bool(&val, true),
+                "poll_interval_secs" => cfg.self_heal.poll_interval_secs = parse_i32(&val, 45).clamp(15, 600) as u32,
+                "event_log_watch" => cfg.self_heal.event_log_watch = parse_bool(&val, true),
+                "recover_keyboard" => cfg.self_heal.recover_keyboard = parse_bool(&val, true),
+                "recover_touchpad" => cfg.self_heal.recover_touchpad = parse_bool(&val, true),
+                "recover_text_input" => cfg.self_heal.recover_text_input = parse_bool(&val, true),
+                "recover_audio_bt" => cfg.self_heal.recover_audio_bt = parse_bool(&val, true),
+                "recover_wifi" => cfg.self_heal.recover_wifi = parse_bool(&val, false),
+                "max_attempts_per_hour" => cfg.self_heal.max_attempts_per_hour = parse_i32(&val, 2).clamp(1, 10) as u32,
+                "cooldown_secs" => cfg.self_heal.cooldown_secs = parse_i32(&val, 300).clamp(30, 3600) as u32,
+                "notify_on_detect" => cfg.self_heal.notify_on_detect = parse_bool(&val, true),
+                _ => {}
+            },
             "tiling" => match key.as_str() {
                 "gaps_in" => cfg.general.gap_inner = parse_i32(&val, 8).clamp(0, 32),
                 "gaps_out" => cfg.general.gap_outer = parse_i32(&val, 8).clamp(0, 32),
@@ -1428,6 +1480,20 @@ pub fn serialize_yaml(cfg: &CaelestiaConfig) -> String {
     s.push_str(&format!("  fastfetch: {}\n", cfg.terminal.fastfetch));
     s.push_str(&format!("  ipc_reuse: {}\n\n", cfg.terminal.ipc_reuse));
 
+    s.push_str("self_heal:\n");
+    s.push_str(&format!("  enabled: {}\n", cfg.self_heal.enabled));
+    s.push_str(&format!("  auto_tier1: {}\n", cfg.self_heal.auto_tier1));
+    s.push_str(&format!("  poll_interval_secs: {}\n", cfg.self_heal.poll_interval_secs));
+    s.push_str(&format!("  event_log_watch: {}\n", cfg.self_heal.event_log_watch));
+    s.push_str(&format!("  recover_keyboard: {}\n", cfg.self_heal.recover_keyboard));
+    s.push_str(&format!("  recover_touchpad: {}\n", cfg.self_heal.recover_touchpad));
+    s.push_str(&format!("  recover_text_input: {}\n", cfg.self_heal.recover_text_input));
+    s.push_str(&format!("  recover_audio_bt: {}\n", cfg.self_heal.recover_audio_bt));
+    s.push_str(&format!("  recover_wifi: {}\n", cfg.self_heal.recover_wifi));
+    s.push_str(&format!("  max_attempts_per_hour: {}\n", cfg.self_heal.max_attempts_per_hour));
+    s.push_str(&format!("  cooldown_secs: {}\n", cfg.self_heal.cooldown_secs));
+    s.push_str(&format!("  notify_on_detect: {}\n\n", cfg.self_heal.notify_on_detect));
+
     s.push_str("hardware_keys:\n");
     s.push_str(&format!("  fn_lock_detected: {}\n", cfg.hardware_keys.fn_lock_detected));
     s.push_str(&format!("  replace_native_osd: {}\n", cfg.hardware_keys.replace_native_osd));
@@ -1573,6 +1639,14 @@ mod tests {
         assert!(!broken.weather.enabled);
         assert!(broken.animations.enabled);
         assert_eq!(broken.animations.fps_cap, 60);
+        assert!(broken.self_heal.enabled);
+        assert!(!broken.self_heal.recover_wifi);
+        assert_eq!(broken.self_heal.poll_interval_secs, 45);
+
+        let clamped = parse_yaml_config("self_heal:\n  poll_interval_secs: 2\n  max_attempts_per_hour: 99\n  recover_wifi: true\n");
+        assert_eq!(clamped.self_heal.poll_interval_secs, 15);
+        assert_eq!(clamped.self_heal.max_attempts_per_hour, 10);
+        assert!(clamped.self_heal.recover_wifi);
     }
 
     #[test]
