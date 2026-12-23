@@ -6,14 +6,6 @@
 
 A native, ultra-low-memory **Caelestia-shell** desktop environment and **Hyprland-style BSP tiling window manager** for Windows 11 built with **Rust**, **Win32**, **Direct2D/DirectWrite**, and **DirectComposition**.
 
-![Caelestia WM Desktop with Fastfetch & SideDock](assets/desktop-terminal.png)
-
-## Showcase
-
-| Control Center & SMTC Media | Smart Auto-Float & Overflow | Argus Resource Telemetry |
-| :---: | :---: | :---: |
-| ![Control Center](assets/control-center.png) | ![Smart Auto-Float Layout](assets/auto-float-layout.png) | ![Argus System Metrics](assets/argus-metrics.jpg) |
-
 ## Quick Install
 
 ### Option 1: Standalone Windows Installer (Recommended)
